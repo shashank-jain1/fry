@@ -6,5 +6,7 @@ Fry contains no code copied from other projects yet. It depends on these package
 |---|---|---|
 | `@earendil-works/pi-ai` | MIT | Model providers, streaming, prompt caching, usage accounting |
 | `@earendil-works/pi-tui` | MIT | Terminal rendering, editor, Markdown, overlays |
+| `@vscode/ripgrep` | MIT | Ships a ripgrep binary for the `grep` and `glob` tools |
+| ripgrep (binary, via `@vscode/ripgrep`) | MIT or Unlicense | Fast file search |
 
 When code from another project is copied or adapted into Fry, add it here with its source, licence and copyright line.

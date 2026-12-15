@@ -281,10 +281,15 @@ packages/cli/src/auth.ts       `fry auth`
 - **The real binary in a pseudo-terminal:** the demo tour runs six tool calls over four steps; `!` shell mode and Shift+Tab work; zero screen clears; every frame synchronised; `fry replay` draws the same cards.
 - **Size:** system prompt plus the seven tool schemas is about 1,400 tokens, under the 3,000 target.
 
+**Follow-ups done (15 Dec 2026, after Phase 2 merged):**
+- **ripgrep is bundled** through `@vscode/ripgrep` (MIT; ripgrep 15). `grep` and `glob` work with nothing installed. `FRY_RG` or a system `rg` can still be used.
+- **`@path` attachments count as reads** when the whole file was attached, so the model can edit them straight away.
+- **`!` commands stream their output** in a live card and stop on Esc; the result shows "interrupted" or "timed out" rather than an exit code.
+- **Every turn logs `turn.ended`** with its reason. A turn that stops before the model answers (interrupted during tools, step limit, budget, repeated calls) still gets its summary line, live and in replay.
+- **Invalid JSON arguments** from a model now get a clear error naming the problem, instead of arriving as `{}`.
+
 **Open:**
-- **ripgrep.** `grep` and `glob` need it and it is not installed on this machine. Without it they tell the model to use `bash`. Bundling `@vscode/ripgrep` (MIT) would fix this everywhere; it needs approval because its install step downloads a binary.
 - **Real models.** Claude and Gemini have not been run through the loop. pi-ai sends a tool result followed by a typed message as two user turns; both APIs document accepting that, but it is unverified.
-- **Small follow-ups:** `@path` attachments do not yet count as reads (the model re-reads before editing); `!` commands show no live output and cannot be interrupted; a turn that ends without a final reply gets no footer (a logged `turn.ended` event would fix it); invalid JSON arguments from a model arrive as `{}`.
 
 ## 13. Done when
 

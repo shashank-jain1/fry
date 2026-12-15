@@ -3,4 +3,5 @@ packages:
 
 # protobufjs ships a postinstall script that Fry does not need.
 allowBuilds:
+  "@vscode/ripgrep": true
   protobufjs: false

@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { basename, dirname, resolve } from "node:path";
 import { displayPath, resolvePath } from "./files.js";
 import { type Tool, ToolError } from "./types.js";
@@ -179,9 +181,24 @@ export interface RgResult {
   overflow: boolean;
 }
 
-/** The ripgrep binary: `FRY_RG` if set, else `rg` on the PATH. */
+let bundled: string | null | undefined;
+
+/** The ripgrep that ships with Fry (@vscode/ripgrep), if its binary is present for this platform. */
+function bundledRipgrep(): string | undefined {
+  if (bundled === undefined) {
+    try {
+      const { rgPath } = createRequire(import.meta.url)("@vscode/ripgrep") as { rgPath: string };
+      bundled = existsSync(rgPath) ? rgPath : null;
+    } catch {
+      bundled = null;
+    }
+  }
+  return bundled ?? undefined;
+}
+
+/** The ripgrep binary: `FRY_RG` if set, else the bundled one, else `rg` on the PATH. */
 export function rgCommand(): string {
-  return process.env.FRY_RG || "rg";
+  return process.env.FRY_RG || bundledRipgrep() || "rg";
 }
 
 /** Run ripgrep in `cwd`. Exit 1 means no matches; 2 means an error. */

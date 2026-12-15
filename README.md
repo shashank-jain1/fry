@@ -49,7 +49,7 @@ Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/ses
 
 ## Tools and permissions
 
-Fry has seven tools: `read`, `write`, `edit`, `grep`, `glob`, `bash` and `todo`. Calls that only read run in parallel; edits to different files run together; shell commands run one at a time.
+Fry has seven tools: `read`, `write`, `edit`, `grep`, `glob`, `bash` and `todo`. Search uses a bundled copy of ripgrep, so nothing extra needs installing (set `FRY_RG` to use another binary). Calls that only read run in parallel; edits to different files run together; shell commands run one at a time.
 
 | Mode | Reads | Edits | Commands |
 |---|---|---|---|

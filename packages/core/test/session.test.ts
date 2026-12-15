@@ -22,7 +22,9 @@ describe("Session", () => {
       "context.snapshot",
       "user.message",
       "assistant.message",
+      "turn.ended",
     ]);
+    expect(session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "done" });
     const types = seen.map((e) => e.type);
     expect(types[0]).toBe("context.snapshot");
     expect(types.indexOf("assistant.started")).toBeLessThan(types.indexOf("assistant.delta"));
@@ -31,7 +33,7 @@ describe("Session", () => {
 
     const streamed = seen.filter((e) => e.type === "assistant.delta" && e.kind === "text").map((e) => (e as { text: string }).text).join("");
     expect(streamed).toBe("Hello there, friend.");
-    const final = session.events().at(-1);
+    const final = session.events().filter((e) => e.type !== "turn.ended").at(-1);
     expect(final?.type === "assistant.message" && final.parts).toEqual([
       { type: "thinking", text: "let me think" },
       { type: "text", text: "Hello there, friend." },
@@ -100,7 +102,7 @@ describe("Session", () => {
     void session.prompt("queued");
     await running;
 
-    const final = session.events().at(-1);
+    const final = session.events().filter((e) => e.type !== "turn.ended").at(-1);
     expect(final?.type).toBe("assistant.message");
     if (final?.type !== "assistant.message") return;
     expect(final.stopReason).toBe("aborted");
@@ -113,7 +115,7 @@ describe("Session", () => {
     const { session, provider } = setup();
     provider.queue({ text: "this breaks", throwAfter: 1 });
     await session.prompt("one");
-    const final = session.events().at(-1);
+    const final = session.events().filter((e) => e.type !== "turn.ended").at(-1);
     expect(final?.type === "assistant.message" && [final.stopReason, final.error]).toEqual(["error", "connection reset"]);
   });
 

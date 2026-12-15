@@ -4,13 +4,17 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  
+
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
-  "dependencies": {}
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@vscode/ripgrep": "1.18.0"
+  }
 }

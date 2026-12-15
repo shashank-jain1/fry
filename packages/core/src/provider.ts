@@ -35,6 +35,8 @@ export interface ToolCallPart {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  /** Set when the model's arguments were not a valid JSON object; `args` is then empty. */
+  argsError?: string;
 }
 
 /**

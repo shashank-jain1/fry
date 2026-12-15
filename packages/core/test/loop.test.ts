@@ -89,6 +89,7 @@ describe("agent loop", () => {
       "assistant.message",
       "tool.result",
       "assistant.message",
+      "turn.ended",
     ]);
     const second = provider.requests[1]!;
     const tool = second.messages.find((m) => m.role === "tool");
@@ -205,7 +206,7 @@ describe("agent loop", () => {
 
     provider.queue({ text: "carrying on" });
     await session.prompt("never mind");
-    const last = session.events().at(-1);
+    const last = session.events().filter((e) => e.type !== "turn.ended").at(-1);
     expect(last?.type === "assistant.message" && last.stopReason).toBe("stop");
     expect(projectConversation(session.events()).map((m) => m.role)).toEqual(["user", "assistant", "tool", "user", "assistant"]);
   });
@@ -249,7 +250,8 @@ describe("agent loop", () => {
     expect(contents).toHaveLength(6);
     expect(contents[1]).not.toMatch(/Try a different approach/);
     expect(contents[2]).toMatch(/call number 3/);
-    expect(session.events().at(-1)).toMatchObject({ type: "notice", level: "warning" });
+    expect(session.events().filter((e) => e.type !== "turn.ended").at(-1)).toMatchObject({ type: "notice", level: "warning" });
+    expect(session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "repeated" });
     expect(provider.requests).toHaveLength(6);
   });
 
@@ -259,7 +261,8 @@ describe("agent loop", () => {
     provider.queue({ calls: [{ name: "slow", args: { ms: 1, tag: "a" } }] }, { calls: [{ name: "slow", args: { ms: 1, tag: "b" } }] });
     await session.prompt("go");
     expect(provider.requests).toHaveLength(2);
-    expect(session.events().at(-1)).toMatchObject({ type: "notice", text: expect.stringMatching(/2 steps/) });
+    expect(session.events().filter((e) => e.type !== "turn.ended").at(-1)).toMatchObject({ type: "notice", text: expect.stringMatching(/2 steps/) });
+    expect(session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "step-limit" });
   });
 
   it("answers unknown tools and bad arguments with errors the model can fix", async () => {
@@ -323,11 +326,68 @@ describe("agent loop", () => {
   it("sends a user's ! command with the next message", async () => {
     const { session, provider } = setup();
     await session.runShell("echo hello-from-shell");
-    expect(session.events().at(-1)).toMatchObject({ type: "user.shell", command: "echo hello-from-shell", exitCode: 0 });
+    expect(session.events().filter((e) => e.type !== "turn.ended").at(-1)).toMatchObject({ type: "user.shell", command: "echo hello-from-shell", exitCode: 0 });
     provider.queue({ text: "saw it" });
     await session.prompt("did you see that?");
     const first = provider.requests[0]!.messages[0];
     expect(first?.role === "user" && first.text).toMatch(/hello-from-shell[\s\S]*did you see that\?$/);
+  });
+
+  it("answers a call with invalid JSON arguments with an error naming the problem", async () => {
+    const { session, provider } = setup();
+    provider.queue({ calls: [{ name: "read", args: {} }] }, { text: "retrying" });
+    // The scripted provider cannot produce bad JSON, so mark the call the way pi-ai would.
+    const original = provider.stream.bind(provider);
+    provider.stream = async function* (request) {
+      for await (const event of original(request)) {
+        if (event.type === "toolcall") yield { type: "toolcall", call: { ...event.call, argsError: "Unexpected end of JSON input" } };
+        else if (event.type === "done") {
+          const parts = event.result.parts.map((p) => (p.type === "toolCall" ? { ...p, argsError: "Unexpected end of JSON input" } : p));
+          yield { type: "done", result: { ...event.result, parts } };
+        } else yield event;
+      }
+    };
+    await session.prompt("go");
+    const r = results(session.events())[0];
+    expect(r?.type === "tool.result" && r.content).toMatch(/not valid JSON \(Unexpected end of JSON input\)/);
+  });
+
+  it("logs why each turn ended", async () => {
+    const { session, provider } = setup();
+    session.subscribe((e) => {
+      if (e.type === "permission.requested") session.abort();
+    });
+    provider.queue({ calls: [{ name: "bash", args: { command: "touch q" } }] });
+    await session.prompt("one");
+    expect(session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "interrupted" });
+  });
+
+  it("streams a ! command's output and stops it on abort", async () => {
+    const { session, seen } = setup();
+    const t0 = Date.now();
+    const run = session.runShell("echo first-line; sleep 5; echo never");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(session.shellRunning).toBe(true);
+    session.abort();
+    await run;
+    expect(Date.now() - t0).toBeLessThan(4000);
+    expect(session.shellRunning).toBe(false);
+    expect(seen.some((e) => e.type === "shell.started")).toBe(true);
+    const progress = seen.filter((e) => e.type === "shell.progress").map((e) => (e.type === "shell.progress" ? e.text : "")).join("");
+    expect(progress).toContain("first-line");
+    const logged = session.events().at(-1);
+    expect(logged?.type === "user.shell" && logged.output).not.toContain("never");
+  });
+
+  it("lets the model edit a file the user attached whole without reading it first", async () => {
+    const { cwd, session, provider } = setup({ mode: "auto-edit" });
+    writeFileSync(join(cwd, "a.txt"), "old\n");
+    session.markRead([join(cwd, "a.txt")]);
+    provider.queue({ calls: [{ name: "edit", args: { path: "a.txt", old_string: "old", new_string: "new" } }] }, { text: "done" });
+    await session.prompt("change it");
+    const r = results(session.events())[0];
+    expect(r).toMatchObject({ isError: false });
+    expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("new\n");
   });
 
   it("keeps the system prompt and tool schemas under the token budget", () => {

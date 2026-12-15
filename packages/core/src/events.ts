@@ -56,6 +56,8 @@ export type LoggedEventData =
   | { type: "mode.changed"; mode: PermissionMode }
   /** A command the user ran with "!"; the model sees it with the next message. */
   | { type: "user.shell"; command: string; output: string; exitCode: number | null }
+  /** A turn finished, for whatever reason. Lets every turn get a summary, even one that stopped early. */
+  | { type: "turn.ended"; reason: TurnEndReason }
   /** A notice from Fry itself, such as a limit being reached. Shown to the user, not the model. */
   | { type: "notice"; level: "info" | "warning" | "error"; text: string };
 
@@ -79,6 +81,9 @@ export type TransientEvent =
   | { type: "turn.queued"; sessionId: string; text: string; queueLength: number }
   | { type: "turn.idle"; sessionId: string }
   | { type: "turn.step"; sessionId: string; step: number }
+  /** A command the user typed with "!" started; its output follows as shell.progress. */
+  | { type: "shell.started"; sessionId: string; command: string }
+  | { type: "shell.progress"; sessionId: string; text: string }
   /** The model began writing a tool call. */
   | { type: "tool.pending"; sessionId: string; callId: string; name: string }
   /** A tool call is complete and has been accepted for running (it may still wait for approval or its turn). */
@@ -92,6 +97,9 @@ export type TransientEvent =
   /** Fry is summarising or handing off; shown in the working indicator. */
   | { type: "context.working"; sessionId: string; what: "compacting" | "handing off" }
   | { type: "budget.warning"; sessionId: string; share: number; detail: string };
+
+/** Why a turn ended. "done" means the model answered without asking for more tools. */
+export type TurnEndReason = "done" | "interrupted" | "error" | "step-limit" | "budget" | "repeated";
 
 /** A tool call waiting for the user's approval. */
 export interface PermissionRequest {

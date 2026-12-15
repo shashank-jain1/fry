@@ -1,6 +1,6 @@
 import type { EventOf, LoggedEvent, ToolCallPart } from "@fry/core";
 import { type Component, Container } from "@earendil-works/pi-tui";
-import { AssistantMessageView, ModeNoticeView, NoticeView, ShellView, turnSummary, UserMessageView } from "./components.js";
+import { AssistantMessageView, ModeNoticeView, NoticeView, ShellView, TurnFooterView, turnSummary, UserMessageView } from "./components.js";
 import { modelLabel } from "./format.js";
 import type { Theme } from "./theme.js";
 import { ToolCardView } from "./tools.js";
@@ -24,6 +24,7 @@ export class TranscriptBuilder {
   private readonly cards = new Map<string, ToolCardView>();
   private step?: { view: AssistantMessageView; cards: ToolCardView[] };
   private model?: string;
+  private liveShell?: ToolCardView;
 
   constructor(
     private readonly theme: Theme,
@@ -62,7 +63,16 @@ export class TranscriptBuilder {
         break;
       }
       case "user.shell":
+        if (this.liveShell) {
+          // The live card for a "!" command gives way to the logged result, as in a replay.
+          const live = this.liveShell;
+          this.container.children = this.container.children.filter((c) => c !== live);
+          this.liveShell = undefined;
+        }
         this.add(new ShellView(t, event.command, event.output, event.exitCode));
+        break;
+      case "turn.ended":
+        this.turnEnded(this.events.length - 1);
         break;
       default:
         // context.snapshot, context.instructions and permission.decided draw nothing.
@@ -106,6 +116,27 @@ export class TranscriptBuilder {
     return card;
   }
 
+  /** A "!" command started: show it as a running bash card until its result is logged. */
+  shellStarted(command: string): void {
+    const card = new ToolCardView(this.theme, {
+      callId: "user-shell",
+      name: "bash",
+      call: { type: "toolCall", id: "user-shell", name: "bash", args: { command } },
+    });
+    this.liveShell = card;
+    this.add(card);
+    card.spaced = true;
+  }
+
+  shellProgress(text: string): void {
+    this.liveShell?.appendProgress(text);
+  }
+
+  /** Whether a running "!" command's card needs its spinner advanced. */
+  get shellCard(): ToolCardView | undefined {
+    return this.liveShell;
+  }
+
   toolProgress(callId: string, text: string): void {
     this.cards.get(callId)?.appendProgress(text);
   }
@@ -120,6 +151,8 @@ export class TranscriptBuilder {
    * screen would force a full redraw on every tick.
    */
   tick(view?: { width: number; rows: number }): void {
+    // A running "!" command is always the newest thing in the transcript, so it is on screen.
+    if (this.liveShell?.running) this.liveShell.tick();
     let running = 0;
     for (const card of this.cards.values()) if (card.running) running++;
     if (running === 0) return;
@@ -206,6 +239,19 @@ export class TranscriptBuilder {
     ordered.forEach((card, i) => {
       card.spaced = this.needsSpace(start + i);
     });
+  }
+
+  /** A turn that stopped before the model answered still gets its summary line. */
+  private turnEnded(index: number): void {
+    for (let i = index - 1; i >= 0; i--) {
+      const e = this.events[i]!;
+      if (e.type === "user.message") return;
+      if (e.type !== "assistant.message") continue;
+      if (e.stopReason !== "toolUse") return; // the reply already drew the summary
+      const footer = turnSummary(this.events, index);
+      if (footer) this.add(new TurnFooterView(this.theme, footer));
+      return;
+    }
   }
 
   private toolResult(event: EventOf<"tool.result">): void {

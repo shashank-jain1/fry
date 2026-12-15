@@ -426,7 +426,7 @@ describe("budgets and background jobs", () => {
     await session.prompt("one");
     await session.prompt("two");
     expect(provider.requests).toHaveLength(1);
-    expect(session.events().at(-1)).toMatchObject({ type: "notice", text: expect.stringMatching(/budget is used up/) });
+    expect(session.events().filter((e) => e.type !== "turn.ended").at(-1)).toMatchObject({ type: "notice", text: expect.stringMatching(/budget is used up/) });
   });
 
   it("starts a turn with the result when a background job ends while idle", async () => {

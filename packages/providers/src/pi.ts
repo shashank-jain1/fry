@@ -343,7 +343,7 @@ function toPart(block: Block): Part {
 }
 
 function toToolCallPart(call: ToolCall): ToolCallPart {
-  return { type: "toolCall", id: call.id, name: call.name, args: call.arguments };
+  return { type: "toolCall", id: call.id, name: call.name, args: call.arguments, ...(call.argumentsError ? { argsError: call.argumentsError } : {}) };
 }
 
 function toStopReason(reason: AssistantMessage["stopReason"]): StopReason {

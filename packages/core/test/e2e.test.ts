@@ -62,7 +62,7 @@ describe("seeded bug, scripted model", () => {
     expect(results.find((e) => e.type === "tool.result" && e.name === "glob")?.type === "tool.result").toBe(true);
     expect(approvals).toEqual(["$ node --test", "Edit stats.js", "$ node --test"]);
     expect(session.todos.every((t) => t.status === "completed")).toBe(true);
-    const final = session.events().at(-1);
+    const final = session.events().filter((e) => e.type !== "turn.ended").at(-1);
     expect(final?.type === "assistant.message" && final.stopReason).toBe("stop");
   }, 30_000);
 });

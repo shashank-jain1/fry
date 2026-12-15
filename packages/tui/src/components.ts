@@ -89,6 +89,8 @@ export interface AssistantFooter {
   /** Model calls in the turn. */
   steps?: number;
   toolCalls?: number;
+  /** Set when the turn stopped before the model answered, e.g. "interrupted". */
+  ended?: string;
 }
 
 /** What a finished reply needs from its `assistant.message` event. */
@@ -246,7 +248,29 @@ function countToolCalls(parts: readonly Part[]): number {
  * Pure, so the live view and a replay draw the same footer.
  */
 export function turnSummary(events: readonly LoggedEvent[], finalIndex: number): AssistantFooter | undefined {
-  const final = events[finalIndex];
+  const at = events[finalIndex];
+  if (at?.type === "turn.ended") {
+    // A turn that stopped early: sum its steps up to the last reply, time it to the end.
+    let last = -1;
+    for (let i = finalIndex - 1; i >= 0 && events[i]!.type !== "user.message"; i--) {
+      if (events[i]!.type === "assistant.message") {
+        last = i;
+        break;
+      }
+    }
+    const summary = last >= 0 ? turnSummary(events, last) : undefined;
+    if (!summary) return undefined;
+    const startTs = events[last]!.ts - 0;
+    let userTs = startTs;
+    for (let i = last - 1; i >= 0; i--) {
+      if (events[i]!.type === "user.message") {
+        userTs = events[i]!.ts;
+        break;
+      }
+    }
+    return { ...summary, durationMs: Math.max(0, at.ts - userTs), ended: END_LABELS[at.reason] ?? at.reason };
+  }
+  const final = at;
   if (final?.type !== "assistant.message") return undefined;
   let start = -1;
   for (let i = finalIndex - 1; i >= 0; i--) {
@@ -269,6 +293,28 @@ export function turnSummary(events: readonly LoggedEvent[], finalIndex: number):
   return { model: final.model, usage, durationMs: Math.max(0, final.ts - events[start]!.ts), steps, toolCalls };
 }
 
+const END_LABELS: Record<string, string> = {
+  interrupted: "interrupted",
+  error: "stopped by an error",
+  "step-limit": "stopped at the step limit",
+  budget: "stopped by the budget",
+  repeated: "stopped: repeated calls",
+};
+
+/** The summary line for a turn that ended without a final reply. */
+export class TurnFooterView extends Cached {
+  constructor(
+    private readonly theme: Theme,
+    private readonly footer: AssistantFooter,
+  ) {
+    super();
+  }
+
+  protected draw(): string[] {
+    return ["", `  ${this.theme.fg("faint", footerText(this.footer))}`];
+  }
+}
+
 function footerText(f: AssistantFooter): string {
   const parts = [modelLabel(f.model), formatDuration(f.durationMs)];
   if (f.steps !== undefined && f.steps > 1) parts.push(plural(f.steps, "step"));
@@ -279,6 +325,7 @@ function footerText(f: AssistantFooter): string {
     if (prompt > 0) parts.push(`cache ${formatPercent(f.usage.cacheRead / prompt)}`);
   }
   if (f.usage.cost > 0) parts.push(formatCost(f.usage.cost));
+  if (f.ended) parts.push(f.ended);
   return parts.join(" · ");
 }
 
@@ -376,7 +423,10 @@ export class ShellView extends Cached {
     const g = gutter(t);
     if (lines.length > tail.length) out.push(g + t.fg("faint", `… ${plural(lines.length - tail.length, "earlier line")}`));
     for (const l of tail) out.push(g + t.fg("muted", l));
-    if (!ok) out.push(g + t.fg("error", this.exitCode === null ? "failed" : `exit code ${this.exitCode}`));
+    if (!ok) {
+      const why = this.exitCode !== null ? `exit code ${this.exitCode}` : /\[interrupted\]\s*$/.test(this.output) ? "interrupted" : /\[timed out[^\]]*\]\s*$/.test(this.output) ? "timed out" : "failed";
+      out.push(g + t.fg("error", why));
+    }
     return out;
   }
 }

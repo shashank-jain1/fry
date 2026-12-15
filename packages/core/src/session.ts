@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { environmentSnapshot, snapshotsEqual } from "./environment.js";
-import type { LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent } from "./events.js";
+import type { LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent, TurnEndReason } from "./events.js";
 import { type InstructionFile, loadInstructions } from "./instructions.js";
 import type { EventLog } from "./log.js";
 import { checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "./permissions.js";
@@ -160,6 +160,7 @@ export class Session {
   private listeners = new Set<Listener>();
   private queue: string[] = [];
   private controller: AbortController | undefined;
+  private shellController: AbortController | undefined;
   private running: Promise<void> | undefined;
   private readonly tools: AnyTool[];
   private readonly toolsByName: Map<string, AnyTool>;
@@ -374,6 +375,7 @@ export class Session {
   abort(): void {
     this.queue = [];
     this.controller?.abort();
+    this.shellController?.abort();
   }
 
   /** Answer a permission request. */
@@ -407,6 +409,8 @@ export class Session {
     const trimmed = command.trim();
     if (!bash || !trimmed) return;
     const controller = new AbortController();
+    this.shellController = controller;
+    this.emit({ type: "shell.started", sessionId: this.id, command: trimmed });
     let output: string;
     let exitCode: number | null = null;
     try {
@@ -414,16 +418,32 @@ export class Session {
         state: this.state,
         callId: `shell-${Date.now()}`,
         signal: controller.signal,
-        progress: () => {},
+        progress: (text) => this.emit({ type: "shell.progress", sessionId: this.id, text }),
       });
       output = out.content;
       const code = out.details?.exitCode;
-      exitCode = typeof code === "number" ? code : out.isError ? 1 : 0;
+      // A stopped or timed-out command has no exit code; its output says why.
+      exitCode = typeof code === "number" ? code : out.details?.interrupted || out.details?.timedOut ? null : out.isError ? 1 : 0;
     } catch (error) {
       output = error instanceof Error ? error.message : String(error);
       exitCode = null;
+    } finally {
+      if (this.shellController === controller) this.shellController = undefined;
     }
     this.record({ type: "user.shell", command: trimmed, output: this.redactor.redact(output), exitCode });
+  }
+
+  /** Whether a "!" command is running. */
+  get shellRunning(): boolean {
+    return this.shellController !== undefined;
+  }
+
+  /**
+   * Record that the user attached these files in full, so the model may edit them without
+   * reading them again. Files that change afterwards still need a fresh read.
+   */
+  markRead(paths: readonly string[]): void {
+    for (const p of paths) this.state.files.mark(p);
   }
 
   // ── turns ──────────────────────────────────────────────────────
@@ -463,18 +483,26 @@ export class Session {
     this.repeats.clear();
     const maxSteps = this.opts.subagent ? Math.min(this.opts.maxSteps ?? SUBAGENT_STEPS, SUBAGENT_STEPS) : (this.opts.maxSteps ?? DEFAULT_MAX_STEPS);
     let retriedOverflow = false;
+    let reason: TurnEndReason = "done";
     try {
       for (let step = 1; ; step++) {
         if (step > maxSteps) {
           this.record({ type: "notice", level: "warning", text: `Stopped after ${maxSteps} steps. Say "continue" to carry on.` });
+          reason = "step-limit";
           break;
         }
-        if (this.budgetExceeded()) break;
+        if (this.budgetExceeded()) {
+          reason = "budget";
+          break;
+        }
         await this.manageContext(controller.signal);
         if (controller.signal.aborted) break;
         this.emit({ type: "turn.step", sessionId: this.id, step });
         const outcome = await this.step(controller.signal);
-        if (controller.signal.aborted || outcome.halt) break;
+        if (controller.signal.aborted || outcome.halt) {
+          reason = controller.signal.aborted ? "interrupted" : "repeated";
+          break;
+        }
         if (outcome.overflow && !retriedOverflow) {
           retriedOverflow = true;
           const ok = await this.compact({ trigger: "overflow", signal: controller.signal });
@@ -483,7 +511,10 @@ export class Session {
             continue;
           }
         }
-        if (outcome.stopReason === "error") break;
+        if (outcome.stopReason === "error") {
+          reason = "error";
+          break;
+        }
         if (outcome.calls.length === 0) {
           if (outcome.stopReason === "length") {
             this.record({ type: "notice", level: "warning", text: 'The reply hit the output limit. Say "continue" for the rest.' });
@@ -495,6 +526,8 @@ export class Session {
       }
     } finally {
       this.controller = undefined;
+      if (controller.signal.aborted) reason = "interrupted";
+      this.record({ type: "turn.ended", reason });
     }
   }
 
@@ -635,6 +668,7 @@ export class Session {
 
     const tool = this.toolsByName.get(call.name);
     if (!tool) return fail(`There is no tool called "${call.name}". Available tools: ${this.toolNames.join(", ")}.`);
+    if (call.argsError) return fail(`The arguments for ${tool.name} were not valid JSON (${call.argsError}). Send the call again with a valid JSON object.`);
     const args = coerceArgs(tool.parameters, call.args);
     const problem = validateArgs(tool.parameters, args);
     if (problem) return fail(`Invalid arguments for ${tool.name}: ${problem}.`);

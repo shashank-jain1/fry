@@ -154,7 +154,7 @@ describe("ChatApp", () => {
     await done;
     await settle(terminal);
 
-    const last = session.events().at(-1);
+    const last = session.events().filter((e) => e.type !== "turn.ended").at(-1);
     expect(last?.type === "assistant.message" && last.stopReason).toBe("aborted");
     expect(terminal.lines().join("\n")).toContain("Interrupted");
     app.stop();
@@ -629,6 +629,25 @@ describe("ChatApp with tools", () => {
     expect(app.fullRedraws).toBe(before);
     gate.open();
     await done;
+    app.stop();
+  });
+
+  it("gives a turn interrupted during its tools a summary line, live and in replay", async () => {
+    const { app, session, provider, terminal, log, theme } = setupScripted();
+    provider.queue({ text: "Running it.", calls: [{ name: "bash", args: { command: "make deploy" } }] });
+    void app.run();
+    const done = idle(session);
+    const off = session.subscribe((e) => {
+      if (e.type === "permission.requested") session.abort();
+    });
+    app.submit("deploy it");
+    await done;
+    off();
+    await settle(terminal);
+    const live = app.transcriptLines(100);
+    expect(renderTranscript(theme, log.events(session.id), 100, { showThinking: () => false })).toEqual(live);
+    const footer = plain(live).find((l) => l.includes("scripted ·"));
+    expect(footer).toMatch(/1 tool call .* · interrupted$/);
     app.stop();
   });
 

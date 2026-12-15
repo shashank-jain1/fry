@@ -171,7 +171,9 @@ export class ChatApp {
       void this.shell(trimmed.slice(1));
       return;
     }
-    void this.session.prompt(this.withAttachments(trimmed));
+    const { text: message, read } = this.withAttachments(trimmed);
+    this.session.markRead(read);
+    void this.session.prompt(message);
   }
 
   stop(): void {
@@ -239,6 +241,13 @@ export class ChatApp {
         break;
       case "tool.progress":
         this.builder.toolProgress(event.callId, event.text);
+        break;
+      case "shell.started":
+        this.builder.shellStarted(event.command);
+        this.startTicker();
+        break;
+      case "shell.progress":
+        this.builder.shellProgress(event.text);
         break;
       case "tool.result":
         if (event.name === "todo") this.updateTodos();
@@ -403,8 +412,9 @@ export class ChatApp {
   }
 
   /** Append the files named by "@path" mentions. The transcript still shows the message as typed. */
-  private withAttachments(text: string): string {
+  private withAttachments(text: string): { text: string; read: string[] } {
     const blocks: string[] = [];
+    const read: string[] = [];
     const seen = new Set<string>();
     for (const m of text.matchAll(/(?:^|\s)@(?:"([^"]+)"|(\S+))/g)) {
       const token = m[1] ?? m[2] ?? "";
@@ -416,11 +426,13 @@ export class ChatApp {
         if (!seen.has(file.path)) {
           seen.add(file.path);
           blocks.push(file.block);
+          // A file attached whole counts as read, so the model can edit it straight away.
+          if (file.complete) read.push(file.abs);
         }
         break;
       }
     }
-    return blocks.length > 0 ? `${text}\n\n${blocks.join("\n\n")}` : text;
+    return { text: blocks.length > 0 ? `${text}\n\n${blocks.join("\n\n")}` : text, read };
   }
 
   private cycleMode(): void {
@@ -438,7 +450,7 @@ export class ChatApp {
     if (matchesKey(data, Key.escape)) {
       // With an approval on screen, esc belongs to the panel: it denies, or leaves the feedback input.
       if (this.approvals.length > 0) return undefined;
-      if (this.session.busy) {
+      if (this.session.busy || this.session.shellRunning) {
         this.session.abort();
         return { consume: true };
       }
@@ -663,7 +675,7 @@ function isLogged(event: SessionEvent): event is LoggedEvent {
 const MAX_ATTACHMENT_BYTES = 100 * 1024;
 
 /** Read a file named by an "@" mention: it must be a text file inside `cwd`. */
-function readAttachment(cwd: string, token: string): { path: string; block: string } | undefined {
+function readAttachment(cwd: string, token: string): { path: string; abs: string; block: string; complete: boolean } | undefined {
   const abs = resolve(cwd, token);
   const rel = relative(cwd, abs);
   if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
@@ -695,5 +707,5 @@ function readAttachment(cwd: string, token: string): { path: string; block: stri
     text += `\n… (cut: the first ${Math.round(MAX_ATTACHMENT_BYTES / 1024)} KB of ${Math.round(size / 1024)} KB)`;
   }
   const path = rel.split(sep).join("/");
-  return { path, block: attachmentBlock(path, text) };
+  return { path, abs, block: attachmentBlock(path, text), complete: size <= MAX_ATTACHMENT_BYTES };
 }
