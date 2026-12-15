@@ -2,6 +2,8 @@
 
 A coding agent and personal assistant for the terminal. Fry is at **Phase 0** of [PLAN.md](PLAN.md): it streams chat with any major model and logs every message so a session can be resumed and replayed. It has no tools yet, so it cannot read files or run commands.
 
+The design is in [PLAN.md](PLAN.md); the checklist for each phase is in [docs/phases](docs/phases/).
+
 ## Run it
 
 Needs Node 24.11 or later and pnpm.

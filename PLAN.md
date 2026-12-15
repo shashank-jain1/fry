@@ -106,7 +106,7 @@ Message roles stay typed through summarisation; research found planted instructi
 - **As a model choice:** pick "Claude Agent" or "Codex" in the model picker and the whole turn runs on that backend, with Fry's UI, todos and permissions on top.
 - **As a manager:** Fry plans the work, gives each task to an agent in its own git worktree, streams progress into a task board, and answers each agent's permission requests through Fry's own policy engine.
 - **Verification is done by Fry, not the worker:** diff review, test and lint runs, and an optional second-model reviewer before anything merges.
-- Workflow scripts (`agent()`, `parallel()`, `pipeline()`) cover repeatable multi-agent jobs.
+- Repeatable multi-agent jobs are saved as workflows (4.12).
 
 ### 4.9 Personal assistant
 - **Gateway:** one adapter interface (connect, send, edit, typing, approval card, media). Telegram first, then Slack, WhatsApp Cloud API and Discord, then email, Matrix, Signal and webhooks. New platforms are plugins, so the list can keep growing. Unofficial WhatsApp Web (Baileys) is opt-in because of ban risk.
@@ -146,7 +146,7 @@ Everything in 4.1–4.10 is in scope. These are the further features worth havin
 - **Proactive briefs** — a scheduled daily summary, built on cron. [5]
 - **Webhook triggers** — a GitHub, Linear or any HTTP event starts a session. [5]
 - **Voice** — transcribed voice notes in, spoken replies out. [5]
-- **Computer use** — desktop control through screenshots for apps with no API, opt-in. [6]
+- **Live computer control** — Fry operates the desktop while you talk or type to it; see 4.13. [8]
 - **Image generation** tool. [5]
 - **Personality** — a `SOUL.md` identity file, output styles, and per-platform tone. [5]
 - **Taste learning** — preferences learned from accepted and rejected edits, kept in a file you can read and edit. [5]
@@ -157,7 +157,7 @@ Everything in 4.1–4.10 is in scope. These are the further features worth havin
 - **Agent teams** — a shared task board with ownership, and mailboxes between agents. [4]
 - **Kanban view** of tasks across agents, in the TUI and later the GUI. [4, 7]
 - **Council** — ask several models the same question and synthesise the answers. [4]
-- **Recipes** — shareable packaged workflows: prompt, tools, skills and schedule in one file. [3]
+- **Recipes** — a workflow (4.12) packaged with its skills and schedule for sharing. [3]
 - **Fry as a worker** — Fry exposes itself over ACP and MCP so editors and other agents can delegate to it. A2A is added if local agents adopt it. [4]
 
 **Reliability and cost**
@@ -178,6 +178,84 @@ Everything in 4.1–4.10 is in scope. These are the further features worth havin
 - **API server mode** — an OpenAI-compatible endpoint so other apps can use Fry as a model. [5]
 - **VS Code extension** through ACP. [7]
 - **Custom keybindings and a scriptable status line.** [6]
+
+### 4.12 Workflows: multi-agent, multi-model, multi-tool
+
+A workflow is a saved, repeatable job made of steps, where every step chooses its own **agent**, **model** and **tools**. It is the one place where the multi-agent features (4.8), model routing (4.3, 4.7) and the tool system (4.2) meet, and it runs on the same engine whether started by hand, on a schedule or from chat.
+
+```yaml
+# .fry/workflows/ship-feature.yaml
+name: ship-feature
+inputs: { task: string }
+budget: { usd: 5, minutes: 60 }
+steps:
+  - id: plan
+    agent: fry                 # a Fry subagent, or an external agent
+    model: opus                # strong model for planning
+    tools: [read, grep, glob, web_search]
+    prompt: "Write an implementation plan for: {{task}}"
+    output: { plan: string, files: string[] }
+
+  - id: implement
+    needs: [plan]
+    agent: fry
+    model: sonnet              # faster model for the edits
+    tools: [read, edit, bash]
+    worktree: true
+
+  - id: review
+    needs: [implement]
+    parallel:                  # two reviewers, two vendors, at once
+      - { agent: fry, model: gemini, role: reviewer }
+      - { agent: claude-agent, role: security-reviewer }
+
+  - id: test
+    run: pnpm test             # a plain tool step: no model, no tokens
+    on_fail: { retry_from: implement, max: 3 }
+
+  - id: approve
+    gate: human                # waits for approval in the TUI or in chat
+```
+
+**Multi-agent**
+- A step runs as a Fry subagent (built-in or a custom agent from `.fry/agents/`) or as any external agent backend — Claude Agent, Codex, opencode, Gemini, or anything in the ACP registry.
+- Steps run in sequence, in parallel, as a fan-out over a list, in a loop until a condition holds, or behind a condition.
+- Agents share a task board and can message each other; a manager step can hand out and re-assign work.
+- Each writing step can get its own git worktree, so parallel agents never touch the same files.
+
+**Multi-model**
+- Every step or role names its model. A routing file maps roles to models once (`planner`, `editor`, `reviewer`, `summariser`, `guardian`), so workflows stay portable across setups.
+- Built-in step types for common multi-model patterns: **council** (several models answer, one synthesises), **arena** (compare outputs side by side), **architect/editor** (one plans, one edits) and **second opinion** (a stronger model reviews).
+- Fallback chains apply per step: if a provider is down or rate-limited, the step moves to the next model and says so.
+
+**Multi-tool**
+- Every step has its own tool allowlist, including MCP servers, skills and connectors. A reviewer can be read-only while the implementer can edit and run commands.
+- Deterministic steps call a tool directly with no model at all: run a command, call an MCP tool, make an HTTP request, send a chat message.
+- `run_code` steps script many tool calls in one go; model steps still call tools in parallel as usual.
+
+**Engine**
+- **Typed hand-offs.** A step declares its output shape; only that output flows to later steps, so each step starts with a small, clean context.
+- **Durable.** Every step is recorded in the session event log. A crashed or stopped run resumes where it left off, and finished steps are not re-run.
+- **Gates.** Human approval, test and lint checks, and reviewer verdicts can each block the next step.
+- **Budgets.** Money, time and step limits per run and per step; the run halts when one is hit.
+- **Visible.** The TUI shows the run as a live step list: who is working, on which model, with which tools, tokens and cost per step.
+- **Triggers.** A slash command, `fry workflow run`, a cron schedule, a webhook, or a chat message through the gateway.
+- **Two ways to write one.** YAML for most jobs; a script (`agent()`, `parallel()`, `pipeline()`) when the logic needs real code. Fry can also draft a workflow from a description and save it.
+- **Shareable.** A recipe (4.11) is a workflow packaged with its skills and schedule.
+- **Built in:** plan → implement → review → test; research fan-out with synthesis; council; bug-fix loop that runs until tests pass.
+
+Lands in stages: the engine with Fry subagents, per-step models and tools in Phase 3; external agents as step runners and the multi-model step types in Phase 4; cron, webhook and chat triggers in Phase 5; a visual editor in Phase 7.
+
+### 4.13 Live computer control
+
+Fry's answer to ChatGPT's Skydive, which launched on 14 December 2026: you speak or type while the agent operates your whole desktop in front of you, and you can interrupt or take over at any moment.
+
+- **What is copied:** the experience — live voice, barge-in, an on-screen overlay showing each action before it happens, instant takeover on mouse or keyboard input, and review gates before anything irreversible.
+- **What cannot be copied:** the engine. Skydive streams live video into one proprietary model through a serving mode with no API. Fry's speed comes from the loop instead: reading the accessibility tree before pixels, sending only what changed, several actions per model call, local verification, and a fast "driver" model with a stronger "navigator" on call.
+- **What is better:** any model instead of one; Linux and Windows as well as macOS; chosen apps instead of the whole desktop; blackout rules that hide sensitive windows before anything leaves the machine; and Fry's shell, file tools and workflows for when a command beats the mouse.
+- Live mode is an ordinary Fry session: observations are tool results, actions are tool calls, and both pass through the permission engine and the event log.
+
+The full design, stages and targets are in [docs/phases/phase-8-live-control.md](docs/phases/phase-8-live-control.md).
 
 ## 5. Tech stack
 
@@ -209,13 +287,14 @@ Reuse is practical for self-contained modules, not wholesale. opencode v2 is wri
 | **0. Foundations** ✅ | Repo, event log, provider interface, one-day TUI spike | A streamed reply renders flicker-free and is replayable from the log |
 | **1. Coding agent** | Loop, eight core tools, permission modes, tool cards, todo panel, AGENTS.md, resume, cost display | Fry can fix a real bug in a repo end to end |
 | **2. Context engine** | Cache discipline, spill, prune, compaction, session handoff, checkpoints, sandbox, subagents | A multi-hour session keeps ≥90% cache hits and survives handoff with the task intact |
-| **3. Extensibility** | Skills, commands, hooks, custom agents, MCP with deferred tools and code mode, plugins, LSP | An existing Claude Code skill and hook run unchanged |
-| **4. Models and agents** | models.dev catalog, ChatGPT and Copilot sign-in, Claude Agent and Codex backends, ACP client and server, manager mode | Fry delegates two tasks to two different agents and verifies both |
-| **5. Assistant** | Gateway daemon, Telegram then others, pairing, cron, memory, self-improving skills, browser | A scheduled job delivers to Telegram and an approval works from the phone |
+| **3. Extensibility** | Skills, commands, hooks, custom agents, MCP with deferred tools and code mode, plugins, LSP, workflow engine | An existing Claude Code skill and hook run unchanged; a three-step workflow with different models and tools per step runs and resumes |
+| **4. Models and agents** | models.dev catalog, ChatGPT and Copilot sign-in, Claude Agent and Codex backends, ACP client and server, manager mode, external agents and multi-model steps in workflows | Fry delegates two tasks to two different agents and verifies both |
+| **5. Assistant** | Gateway daemon, Telegram then others, pairing, cron, memory, self-improving skills, browser, workflow triggers | A scheduled job delivers to Telegram and an approval works from the phone |
 | **6. Hardening** | Guardian auto mode, benchmark runs, themes, packaging, docs | Published Terminal-Bench result; one-line install |
 | **7. GUI** | Desktop and web client on the same protocol | Feature parity with the TUI |
+| **8. Live computer control** | Screen and UI-tree perception, input control, live loop, overlay, voice with barge-in, safety gates | A task is completed by voice alone, including one spoken correction, with takeover in under 100 ms |
 
-The features in §4.11 land in the phase shown in brackets beside each one.
+The features in §4.11 land in the phase shown in brackets beside each one. Each phase has its own checklist in [docs/phases](docs/phases/).
 
 **Phase 0 result (15 Dec 2026).** Four packages (`core`, `providers`, `tui`, `cli`), a SQLite event log, a provider interface implemented with `pi-ai`, and an interactive TUI with banner, streaming Markdown, thinking display, working indicator, status line, model and session pickers, message queueing and interrupt. `fry -p`, `-c`, `-r`, `sessions`, `replay` and `models` work. 27 tests pass, including terminal tests on a headless xterm. Verified only with the offline demo model: no API key was available, so Claude and Gemini replies are untested.
 
@@ -233,6 +312,7 @@ The features in §4.11 land in the phase shown in brackets beside each one.
 - **TUI choice (settled in Phase 0):** `pi-tui` met the targets — about 140 ms to first paint and no screen clears while streaming, measured in a pseudo-terminal. OpenTUI was not tried because it needs Node 26 or Bun, which this machine does not have.
 - **Scope.** Hermes shows where "everything" leads. Each phase ships something usable, and the plugin API carries the long tail.
 - **Decided (15 Dec 2026):** Fry is open source for now; Telegram is the first chat platform, with Slack, WhatsApp, Discord and others after; testing uses Claude and Gemini API keys and subscriptions.
+- **Live control speed** depends on the model. Without a realtime model API that accepts screen frames, Fry Live will be slower than Skydive.
 - **Still open:** the final product name, and confirming MIT as the licence.
 
 ## 10. Research caveats
