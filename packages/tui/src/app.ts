@@ -21,7 +21,9 @@ import {
   type WorkflowEvent,
   type WorkflowRun,
 } from "@fry/core";
-import { type AgentSpec, agentParts } from "@fry/core";
+import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, providerRecipe, shellText } from "@fry/core";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { CONTEXT_COMMANDS, runContextCommand } from "./context-commands.js";
 import {
   CombinedAutocompleteProvider,
@@ -84,6 +86,15 @@ export interface ChatAppOptions {
   onModelChange?: (ref: string) => void;
   /** Every agent Fry knows, installed or not, for /model. */
   agents?: () => AgentSpec[];
+  /** Look at PATH again after an install, so a new agent shows up at once. */
+  refreshAgents?: () => void;
+  /**
+   * Runs a setup command (an install, an agent's own login) with the terminal handed over to
+   * it. Tests pass their own; by default the command is spawned with inherited stdio.
+   */
+  runCommand?: (command: string[], cwd: string) => Promise<number>;
+  /** How packages are installed for this user (npm, no sudo); tests pass their own. */
+  installPlan?: (packages: string[]) => InstallPlan;
   /** An agent's own models, for the second level of /model. May start the agent briefly. */
   agentModels?: (agentId: string) => Promise<{ id: string; name?: string; description?: string }[]>;
   /**
@@ -132,7 +143,7 @@ const COMMANDS = [
   { name: "workflow", description: "Run a workflow: /workflow <name> key=value …, or list them", argumentHint: "<name> [key=value …]" },
   { name: "delegate", description: "Hand a goal to agents in git worktrees; verify, then merge what passes", argumentHint: "<goal> [--agents a,b] [--check cmd]" },
   { name: "goal", description: "Keep working until a goal is met: /goal <condition> [--check cmd] [--max n]", argumentHint: "<condition>" },
-  { name: "agents", description: "Coding agents Fry can drive (use one with /model agent/<id>)" },
+  { name: "agents", description: "Set up coding agents: install, sign in, choose one as the model" },
   { name: "exit", description: "Quit Fry" },
   ...CONTEXT_COMMANDS,
 ];
@@ -715,7 +726,14 @@ export class ChatApp {
   }
 
   private handleKey(data: string): { consume: boolean } | undefined {
-    if (this.panel && this.approvals.length === 0) return undefined;
+    if (this.panel && this.approvals.length === 0) {
+      // ctrl+c closes a picker like esc does; a second and third press then quit as usual.
+      if (matchesKey(data, Key.ctrl("c"))) {
+        this.closePanel();
+        return { consume: true };
+      }
+      return undefined;
+    }
     if (matchesKey(data, Key.shift("tab"))) {
       this.cycleMode();
       return { consume: true };
@@ -798,7 +816,7 @@ export class ChatApp {
       case "goal":
         return this.delegateCommand(name, arg);
       case "agents":
-        return this.notice("info", this.opts.agentsReport?.() ?? "No agent backends are set up.");
+        return this.agentsHub();
       default: {
         if (CONTEXT_COMMANDS.some((c) => c.name === name)) {
           const out = await runContextCommand(this.session, name, arg, this.theme);
@@ -893,7 +911,10 @@ export class ChatApp {
     const missing: SelectItem[] = [];
     for (const [p, models] of [...byProvider].sort(([a], [b]) => a.localeCompare(b))) {
       const here = current.provider === p ? " · current" : "";
+      const recipe = providerRecipe(p);
       if (configured.has(p)) ready.push({ value: `provider:${p}`, label: p, description: `${count(models.length)} · ready${here}` });
+      else if (recipe?.agent) missing.push({ value: `setup:${p}`, label: p, description: `${count(models.length)} · signs in through agent/${recipe.agent} · enter to set up` });
+      else if (recipe && !recipe.keyWorks) missing.push({ value: `setup:${p}`, label: p, description: `${count(models.length)} · needs a cloud login · enter to set up` });
       else missing.push({ value: `key:${p}`, label: p, description: `${count(models.length)} · needs an API key${this.opts.saveKey ? " · enter to add one" : ""}` });
     }
     const agents = this.opts.agents?.() ?? all.filter((m) => m.provider === "agent").map((m) => ({ id: m.id, name: m.name, status: "ready" }) as AgentSpec);
@@ -904,7 +925,7 @@ export class ChatApp {
       const ref = `agent/${a.id}`;
       const here = current.provider === "agent" && agentParts(current).agentId === a.id ? " · current" : "";
       if (a.status === "ready") agentReady.push({ value: ref, label: ref, description: `agent · ${a.name}${a.description ? ` — ${a.description}` : ""}${here}` });
-      else agentMissing.push({ value: `install:${a.id}`, label: ref, description: `agent · not installed${a.installHint ? ` · ${a.installHint}` : ""}` });
+      else agentMissing.push({ value: `install:${a.id}`, label: ref, description: `agent · not installed · ${agentRecipe(a.id)?.packages ? "enter to install" : "enter for how to install"}` });
     }
     const items = [...ready, ...agentReady, ...missing, ...agentMissing];
     if (items.length === 0) return this.notice("warning", "No models or agents found.");
@@ -916,14 +937,11 @@ export class ChatApp {
       (value) => {
         if (value.startsWith("provider:")) return this.pickProviderModel(value.slice(9), byProvider.get(value.slice(9)) ?? []);
         if (value.startsWith("key:")) return this.askForKey(value.slice(4), byProvider.get(value.slice(4)) ?? []);
+        if (value.startsWith("setup:")) return void this.setupProvider(value.slice(6), byProvider.get(value.slice(6)) ?? []);
         if (value.startsWith("install:")) {
           const agent = agents.find((a) => a.id === value.slice(8));
-          const lines = [
-            `${agent?.name ?? value.slice(8)} is not installed. Fry never installs agents itself.`,
-            ...(agent?.installHint ? [`To install it: ${agent.installHint}`] : []),
-            "Once its command is on your PATH it shows here as ready, without restarting Fry.",
-          ];
-          return this.notice("info", lines.join("\n"));
+          if (agent) return void this.setupAgent(agent);
+          return;
         }
         if (value.startsWith("agent/")) {
           const agent = agents.find((a) => `agent/${a.id}` === value);
@@ -959,6 +977,152 @@ export class ChatApp {
       hint: "↑↓ move · enter choose · esc back to providers",
       onBack: () => void this.pickModel(),
     });
+  }
+
+  // ── setting agents and providers up ──────────────────────────────
+
+  /** /agents: every agent, what state it is in, and enter for what can be done about it. */
+  private agentsHub(): void {
+    const agents = (this.opts.agents?.() ?? []).filter((a) => a.status !== "unavailable");
+    if (agents.length === 0) return this.notice("info", this.opts.agentsReport?.() ?? "No agent backends are known.");
+    const current = this.session.model.provider === "agent" ? agentParts(this.session.model).agentId : undefined;
+    const items: SelectItem[] = agents.map((a) => {
+      const recipe = agentRecipe(a.id);
+      const state =
+        a.status === "ready"
+          ? `ready${a.id === current ? " · current" : ""}${recipe?.setup ? " · enter to use or sign in" : " · enter to use"}`
+          : recipe?.packages
+            ? "not installed · enter to install"
+            : "not installed · enter for how to install";
+      return { value: a.id, label: a.name, description: `agent/${a.id} · ${state}` };
+    });
+    const ready = agents.filter((a) => a.status === "ready").length;
+    this.showPicker(items, `Agents · ${ready} ready · ${agents.length - ready} not installed`, (id) => {
+      const agent = agents.find((a) => a.id === id);
+      if (agent) void this.setupAgent(agent, () => this.agentsHub());
+    });
+  }
+
+  /** What can be done with one agent: install it, sign in, or use it as the model. */
+  private async setupAgent(agent: AgentSpec, back: () => void = () => void this.pickModel()): Promise<void> {
+    const recipe = agentRecipe(agent.id);
+    const fresh = this.findAgent(agent.id) ?? agent;
+    const items: SelectItem[] = [];
+    if (fresh.status === "ready") {
+      items.push({ value: "use", label: "Use it", description: `make agent/${fresh.id} the model${this.opts.agentModels ? ", then pick its model" : ""}` });
+      if (recipe?.setup) items.push({ value: "setup", label: recipe.setup.short, description: `${recipe.setup.label} · runs: ${shellText(recipe.setup.command)}` });
+      if (recipe?.packages) items.push({ value: "install", label: "Update it", description: `runs: ${shellText(this.plan(recipe.packages).command)}` });
+    } else if (recipe?.packages) {
+      const plan = this.plan(recipe.packages);
+      if (recipe.setup) items.push({ value: "install+setup", label: `Install, then ${recipe.setup.short.toLowerCase()}`, description: `${recipe.setup.label} · runs: ${shellText(plan.command)}, then ${shellText(recipe.setup.command)}` });
+      items.push({ value: "install", label: "Install only", description: `runs: ${shellText(plan.command)}` });
+    } else {
+      const how = recipe?.installUrl ?? fresh.installHint;
+      return this.notice("info", [`${fresh.name} has no package Fry can install.`, ...(how ? [`How to install it: ${how}`] : []), "Once its command is on your PATH, open /agents again: it shows as ready without restarting Fry."].join("\n"));
+    }
+    this.showPicker(items, `${fresh.name} · ${fresh.status === "ready" ? "ready" : "not installed"}`, (choice) => void this.runAgentSetup(fresh, choice, back), {
+      hint: "↑↓ move · enter run · esc back",
+      onBack: back,
+    });
+  }
+
+  private async runAgentSetup(agent: AgentSpec, choice: string, back: () => void): Promise<void> {
+    const recipe = agentRecipe(agent.id);
+    if (choice === "use") {
+      if (this.opts.agentModels) return void this.pickAgentModel(agent);
+      return void this.selectModel(`agent/${agent.id}`);
+    }
+    if ((choice === "install" || choice === "install+setup") && recipe?.packages) {
+      const plan = this.plan(recipe.packages);
+      const code = await this.handOver(plan.command, [`Installing ${agent.name}.`, ...plan.notes]);
+      this.opts.refreshAgents?.();
+      const now = this.findAgent(agent.id);
+      if (code !== 0 || now?.status !== "ready") {
+        return this.notice("warning", code === 0 ? `${agent.name} installed, but its command is not on your PATH yet. ${plan.notes.at(-1) ?? ""}`.trim() : `The install did not finish (exit code ${code ?? "unknown"}). Nothing in Fry changed.`);
+      }
+      this.notice("success", `${agent.name} is installed.`);
+      if (choice === "install+setup" && recipe.setup) return this.runAgentSetup(now, "setup", back);
+      return void this.setupAgent(now, back);
+    }
+    if (choice === "setup" && recipe?.setup) {
+      const code = await this.handOver(recipe.setup.command, [`${recipe.setup.label}.`, ...(recipe.setup.note ? [recipe.setup.note] : []), `This is ${agent.name}'s own sign-in: what you type goes to it, not to Fry.`]);
+      this.notice(code === 0 ? "success" : "warning", code === 0 ? `${agent.name} is set up. Choose "Use it" to make it the model.` : `${agent.name}'s setup ended with exit code ${code ?? "unknown"}.`);
+      const now = this.findAgent(agent.id) ?? agent;
+      return void this.setupAgent(now, back);
+    }
+  }
+
+  /** Providers that need a login or more than a key: say what, and offer the login. */
+  private async setupProvider(providerId: string, models: ModelInfo[]): Promise<void> {
+    const recipe = providerRecipe(providerId);
+    if (!recipe) return this.askForKey(providerId, models);
+    if (recipe.agent) {
+      const agent = this.findAgent(recipe.agent);
+      this.notice("info", recipe.note);
+      if (agent) return void this.setupAgent(agent);
+      return;
+    }
+    const items: SelectItem[] = [];
+    if (recipe.login) items.push({ value: "login", label: recipe.login.label, description: `runs: ${shellText(recipe.login.command)}` });
+    if (recipe.keyWorks && this.opts.saveKey) items.push({ value: "key", label: "Enter an API key", description: "saved to Fry's key file" });
+    items.push({ value: "check", label: "Check again", description: "after setting it up outside Fry" });
+    this.notice("info", recipe.note);
+    this.showPicker(items, `${providerId} · needs setup`, async (choice) => {
+      if (choice === "key") return this.askForKey(providerId, models);
+      if (choice === "login" && recipe.login) {
+        const code = await this.handOver(recipe.login.command, [recipe.login.label, recipe.note]);
+        if (code === undefined) return this.notice("warning", `${recipe.login.command[0]} is not installed, so Fry cannot run it.`);
+      }
+      const ok = models[0] ? await this.opts.provider.isConfigured(models[0]) : false;
+      if (ok) return this.pickProviderModel(providerId, models);
+      this.notice("warning", `${providerId} is not set up yet. ${recipe.note}`);
+    }, { hint: "↑↓ move · enter run · esc back", onBack: () => void this.pickModel() });
+  }
+
+  private findAgent(id: string): AgentSpec | undefined {
+    return this.opts.agents?.().find((a) => a.id === id);
+  }
+
+  private plan(packages: string[]): InstallPlan {
+    return (this.opts.installPlan ?? installPlan)(packages);
+  }
+
+  /**
+   * Give the terminal to a setup command: Fry's screen steps aside, the command talks to the
+   * user directly, and Fry comes back when it ends (after Enter, so its output can be read).
+   * Resolves with the exit code, or undefined when the command could not start.
+   */
+  private async handOver(command: string[], intro: string[]): Promise<number | undefined> {
+    if (this.session.busy) {
+      this.notice("warning", "Wait for the current reply, or press esc first.");
+      return undefined;
+    }
+    if (this.opts.runCommand) return this.opts.runCommand(command, this.opts.cwd);
+    this.stopTicker();
+    this.tui.stop({ preserveScreen: true });
+    const out = process.stdout;
+    out.write(`\n\x1b[1;38;5;209mfry\x1b[0m · ${intro[0] ?? ""}\n`);
+    for (const line of intro.slice(1)) out.write(`    ${line}\n`);
+    out.write(`\x1b[2m$ ${shellText(command)}\x1b[0m\n\n`);
+    const code = await new Promise<number | undefined>((resolve) => {
+      const child = spawn(command[0]!, command.slice(1), { cwd: this.opts.cwd, stdio: "inherit" });
+      child.once("error", (error: NodeJS.ErrnoException) => {
+        out.write(`\n${error.code === "ENOENT" ? `${command[0]} was not found on your PATH.` : error.message}\n`);
+        resolve(undefined);
+      });
+      child.once("exit", (status) => resolve(status ?? 1));
+    });
+    out.write(`\n\x1b[2m${code === 0 ? "Done." : `Ended with exit code ${code ?? "unknown"}.`} Press Enter to return to Fry.\x1b[0m`);
+    await new Promise<void>((resolve) => {
+      const rl = createInterface({ input: process.stdin });
+      rl.once("line", () => {
+        rl.close();
+        resolve();
+      });
+    });
+    this.tui.start();
+    this.tui.requestRender(true);
+    return code;
   }
 
   private pickProviderModel(providerId: string, models: ModelInfo[]): void {

@@ -72,3 +72,4 @@ export * from "./agents/discovery.js";
 export { type AcpHostOptions, type AgentTransport, createAcpHost, loginMessage, mapSessionUpdate, mergeToolCall, spawnTransport, type TransportFactory } from "./agents/acp-client.js";
 export { chooseOption, fryKindOf, splitFileBlocks } from "./agents/session-bridge.js";
 export { claudeCodeArgs, claudeToolKind, openClaudeCode } from "./agents/claude-code.js";
+export * from "./agents/setup.js";

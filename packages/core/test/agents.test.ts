@@ -335,7 +335,7 @@ describe("ACP client (in memory)", () => {
   it("refuses to log in for the agent", async () => {
     const closed = { count: 0 };
     const host = memoryHost({ auth: true, turns: [] }, closed);
-    await expect(host.open({ agentId: "fixture", cwd: "/repo", callbacks: recorder().callbacks })).rejects.toThrow("Log in to Fixture Agent with its own CLI first, then try again.");
+    await expect(host.open({ agentId: "fixture", cwd: "/repo", callbacks: recorder().callbacks })).rejects.toThrow("Fixture Agent needs you to sign in first. Open /agents");
     expect(closed.count).toBe(1);
     await expect(host.open({ agentId: "nobody", cwd: "/repo", callbacks: recorder().callbacks })).rejects.toThrow(/no agent called "nobody"/);
   });
@@ -662,7 +662,7 @@ describe("Session on an agent backend", () => {
   it("ends the turn with the login message when the agent wants authentication", async () => {
     const { session } = agentSession(memoryHost({ auth: true, turns: [] }));
     await session.prompt("hi");
-    expect(session.events().findLast((e) => e.type === "assistant.message")).toMatchObject({ stopReason: "error", error: "Log in to Fixture Agent with its own CLI first, then try again." });
+    expect(session.events().findLast((e) => e.type === "assistant.message")).toMatchObject({ stopReason: "error", error: expect.stringContaining("Fixture Agent needs you to sign in first. Open /agents") });
     expect(session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "error" });
   });
 
@@ -915,5 +915,20 @@ describe("an agent's own model", () => {
       findModelControl({ configOptions: [{ id: "model", currentValue: "a/x", options: [{ value: "a/x", name: "X" }, { value: "b/y" }] }] }),
     ).toEqual({ id: "model", current: "a/x", initial: "a/x", choices: [{ id: "a/x", name: "X" }, { id: "b/y", name: "b/y" }] });
     expect(findModelControl({})).toBeUndefined();
+  });
+});
+
+describe("setting agents up", () => {
+  it("installs globally when npm's folder is writable, else into ~/.local without sudo", async () => {
+    const { installPlan, shellText, agentRecipe, providerRecipe } = await import("../src/agents/setup.js");
+    expect(installPlan(["@github/copilot"], { npmPrefix: "/home/u/.npm-global", writable: () => true, env: { PATH: "/usr/bin" } })).toEqual({ command: ["npm", "install", "-g", "@github/copilot"], notes: [] });
+    const local = installPlan(["@github/copilot"], { npmPrefix: "/usr/local", writable: () => false, home: "/home/u", env: { PATH: "/usr/bin" } });
+    expect(local.command).toEqual(["npm", "install", "-g", "--prefix", "/home/u/.local", "@github/copilot"]);
+    expect(local.notes.join(" ")).toMatch(/needs admin rights.*no sudo.*Add \/home\/u\/\.local\/bin to your PATH/);
+    expect(installPlan(["x"], { npmPrefix: "/usr/local", writable: () => false, home: "/home/u", env: { PATH: "/home/u/.local/bin:/usr/bin" } }).notes).toHaveLength(1);
+    expect(shellText(["gemini", "it's"])).toBe("gemini 'it'\\''s'");
+    expect(agentRecipe("copilot")?.setup?.command).toEqual(["copilot", "login"]);
+    expect(agentRecipe("claude")?.setup?.command).toEqual(["claude", "auth", "login"]);
+    expect(providerRecipe("github-copilot")).toMatchObject({ agent: "copilot", keyWorks: false });
   });
 });

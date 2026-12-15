@@ -305,6 +305,7 @@ async function main(): Promise<number> {
       },
       agents: () => agentHost.list(),
       agentModels: async (agentId) => (await agentHost.models?.(agentId, cwd)) ?? [],
+      refreshAgents: () => agentHost.refresh?.(),
       ...(hint ? { hint } : {}),
       onModelChange: (ref) => {
         // A model picked in the app is the default next time, unless --model or config says otherwise.
@@ -376,7 +377,7 @@ async function chooseModel(provider: ModelProvider, wanted: string | undefined, 
     const model = provider.resolveModel(wanted);
     if (!model) return { notice: `Unknown model "${wanted}". Run \`fry models\` to see the options.` };
     if (!(await provider.isConfigured(model))) {
-      if (isAgentModel(model)) return { notice: `The ${model.name} agent is not installed. Run \`fry agents\` to see how to install it.` };
+      if (isAgentModel(model)) return { notice: `The ${model.name} agent is not installed. Open /agents (or run \`fry agents install ${model.id.split("/")[0]}\`) to install it.` };
       return { notice: `${modelRef(model)} needs an API key for ${model.provider}. Run \`fry auth set ${model.provider}\`, or use --model demo.` };
     }
     return { model };

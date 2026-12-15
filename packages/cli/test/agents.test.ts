@@ -18,7 +18,7 @@ describe("fry agents", () => {
     expect(code).toBe(0);
     const out = lines.join("\n");
     expect(out).toMatch(/Ready\n {2}✓ opencode\s+opencode {2}opencode acp {2}agent\/opencode/);
-    expect(out).toContain("npm i -g @anthropic-ai/claude-code");
+    expect(out).toContain("fry agents install claude  (or /agents in the app)");
     expect(out).toMatch(/mine\s+mine\s+Check the command in your config/);
     expect(out).toContain("ACP registry not downloaded");
     expect(out).toContain("outside Fry's sandbox");
@@ -54,5 +54,34 @@ describe("claude.tools", () => {
     expect(withClaudeTools([claude], "full")[0]?.args).toEqual([]);
     expect(withClaudeTools([claude], ["Read", "Bash"])[0]?.args).toEqual(["--tools", "Read,Bash"]);
     expect(withClaudeTools([other], "full")[0]).toEqual(other);
+  });
+});
+
+describe("fry agents install and login", () => {
+  it("prints the command, then runs it with the terminal", async () => {
+    const ran: string[][] = [];
+    const lines: string[] = [];
+    const ctx = {
+      config: {},
+      dataDir: mkdtempSync(join(tmpdir(), "fry-agents-")),
+      print: (l: string) => void lines.push(l),
+      run: async (command: string[]) => {
+        ran.push(command);
+        return 0;
+      },
+      installPlan: (packages: string[]) => ({ command: ["npm", "install", "-g", "--prefix", "/home/u/.local", ...packages], notes: ["npm's global folder needs admin rights."] }),
+    };
+    expect(await agentsCommand(["install", "copilot"], ctx)).toBe(0);
+    expect(await agentsCommand(["login", "copilot"], ctx)).toBe(0);
+    expect(ran).toEqual([
+      ["npm", "install", "-g", "--prefix", "/home/u/.local", "@github/copilot"],
+      ["copilot", "login"],
+    ]);
+    const out = lines.join("\n");
+    expect(out).toContain("$ npm install -g --prefix /home/u/.local @github/copilot");
+    expect(out).toContain("Next: fry agents login copilot");
+    expect(out).toContain("$ copilot login");
+    expect(await agentsCommand(["install", "nope"], ctx)).toBe(2);
+    expect(await agentsCommand(["install", "hermes"], ctx)).toBe(1);
   });
 });

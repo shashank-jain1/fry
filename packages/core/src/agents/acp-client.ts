@@ -20,6 +20,7 @@ import {
   type ToolCallUpdate,
 } from "@agentclientprotocol/sdk";
 import { CLAUDE_MODELS, openClaudeCode } from "./claude-code.js";
+import { AGENT_RECIPES } from "./setup.js";
 import type { Usage } from "../provider.js";
 import { diffLines } from "../tools/diff.js";
 import { renderPreview } from "../tools/write.js";
@@ -170,8 +171,9 @@ export function spawnTransport(spec: AgentSpec, cwd: string): AgentTransport {
 
 /** The message shown when an agent wants its own login first. Fry never runs the login. */
 export function loginMessage(spec: Pick<AgentSpec, "id" | "name">): string {
-  const login = knownAgent(spec.id)?.loginCommand;
-  return `Log in to ${spec.name} with its own CLI first${login ? ` (\`${login}\`)` : ""}, then try again.`;
+  const setup = AGENT_RECIPES[spec.id]?.setup;
+  const login = setup ? setup.command.join(" ") : knownAgent(spec.id)?.loginCommand;
+  return `${spec.name} needs you to sign in first. Open /agents, pick ${spec.name} and choose "${setup?.label ?? "sign in"}"${login ? ` (or run \`${login}\` yourself)` : ""}, then try again.`;
 }
 
 function errorText(error: unknown): string {

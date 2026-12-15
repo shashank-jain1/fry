@@ -607,7 +607,7 @@ describe("ChatApp with tools", () => {
     expect(text).toMatch(/test\s+1 model · ready · current/);
     expect(text).toMatch(/agent\/claude\s+agent · Claude Agent/);
     expect(text).toMatch(/openai\s+1 model · needs an API key/);
-    expect(text).toMatch(/agent\/codex\s+agent · not installed · npm i -g codex/);
+    expect(text).toMatch(/agent\/codex\s+agent · not installed · enter to install/);
     // The picker sits at the bottom, where the input box was, above the status line.
     const title = lines.findIndex((l) => l.includes("Models ·"));
     expect(title).toBeGreaterThan(lines.length / 2);
@@ -670,9 +670,103 @@ describe("ChatApp with tools", () => {
     app.stop();
   });
 
-  it("/model shows how to install an agent that is missing", async () => {
+  it("/agents installs an agent, signs it in, then offers to use it", async () => {
+    let installed = false;
+    const ran: string[][] = [];
+    const agents = () => [
+      { id: "copilot", name: "GitHub Copilot", command: "copilot", args: ["--acp"], source: "known" as const, status: installed ? ("ready" as const) : ("installable" as const) },
+    ];
     const { app, terminal } = setupScripted({
-      app: { agents: () => [{ id: "codex", name: "Codex", command: "codex-acp", args: [], source: "known", status: "installable", installHint: "npm i -g codex" }] },
+      app: {
+        agents,
+        refreshAgents: () => {},
+        installPlan: (packages) => ({ command: ["npm", "install", "-g", ...packages], notes: [] }),
+        runCommand: async (command) => {
+          ran.push(command);
+          if (command[0] === "npm") installed = true;
+          return 0;
+        },
+      },
+    });
+    void app.run();
+    app.submit("/agents");
+    await settle(terminal);
+    let text = plain(terminal.lines()).join("\n");
+    expect(text).toContain("Agents · 0 ready · 1 not installed");
+    expect(text).toMatch(/GitHub Copilot\s+agent\/copilot · not installed · enter to install/);
+    terminal.input("\r");
+    await settle(terminal);
+    text = plain(terminal.lines()).join("\n");
+    expect(text).toMatch(/Install, then sign in\s+Sign in to GitHub/);
+    expect(text).toMatch(/Install only\s+runs: npm install -g @github\/copilot/);
+    // Install, then sign in, in one go: the first choice.
+    terminal.input("\r");
+    await settle(terminal);
+    await settle(terminal);
+    expect(ran).toEqual([
+      ["npm", "install", "-g", "@github/copilot"],
+      ["copilot", "login"],
+    ]);
+    text = plain(terminal.lines()).join("\n");
+    expect(text).toContain("GitHub Copilot is installed.");
+    expect(text).toContain('GitHub Copilot is set up. Choose "Use it" to make it the model.');
+    expect(text).toMatch(/Use it\s+make agent\/copilot the model/);
+    app.stop();
+  });
+
+  it("ctrl+c closes a picker, then quits as usual", async () => {
+    const { app, terminal } = setupScripted({ app: { agents: () => [{ id: "claude", name: "Claude Agent", command: "claude", args: [], source: "known", status: "ready" }] } });
+    const done = app.run();
+    app.submit("/agents");
+    await settle(terminal);
+    expect(screenText(terminal)).toContain("Agents · 1 ready");
+    terminal.input("\x03");
+    await settle(terminal);
+    expect(screenText(terminal)).not.toContain("Agents · 1 ready");
+    terminal.input("\x03");
+    terminal.input("\x03");
+    await done;
+  });
+
+  it("/model sends GitHub Copilot to the Copilot agent instead of asking for a key", async () => {
+    class WithCopilot extends ScriptedProvider {
+      override listModels(): ModelInfo[] {
+        return [SCRIPTED, { provider: "github-copilot", id: "gpt-x", name: "GPT X", contextWindow: 100_000, maxOutput: 8_000, reasoning: false }];
+      }
+      override async isConfigured(model?: ModelInfo): Promise<boolean> {
+        return model?.provider !== "github-copilot";
+      }
+    }
+    const { app, terminal } = setupScripted({
+      provider: new WithCopilot(),
+      app: {
+        agents: () => [{ id: "copilot", name: "GitHub Copilot", command: "copilot", args: ["--acp"], source: "known", status: "installable" }],
+        saveKey: () => "x",
+        installPlan: (packages) => ({ command: ["npm", "install", "-g", ...packages], notes: [] }),
+      },
+    });
+    void app.run();
+    app.submit("/model");
+    await settle(terminal);
+    let text = plain(terminal.lines()).join("\n");
+    expect(text).toMatch(/github-copilot\s+1 model · signs in through agent\/copilot · enter to set up/);
+    terminal.input("github-copilot");
+    await settle(terminal);
+    terminal.input("\r");
+    await settle(terminal);
+    text = plain(terminal.lines()).join("\n");
+    expect(text).toContain("Copilot signs in through GitHub, not with a key.");
+    expect(text).toContain("GitHub Copilot · not installed");
+    expect(text).not.toContain("API key for github-copilot");
+    app.stop();
+  });
+
+  it("/model offers to install an agent that is missing", async () => {
+    const { app, terminal } = setupScripted({
+      app: {
+        agents: () => [{ id: "codex", name: "Codex", command: "codex-acp", args: [], source: "known", status: "installable", installHint: "npm i -g codex" }],
+        installPlan: (packages) => ({ command: ["npm", "install", "-g", ...packages], notes: [] }),
+      },
     });
     void app.run();
     app.submit("/model");
@@ -682,10 +776,12 @@ describe("ChatApp with tools", () => {
     terminal.input("\r");
     await settle(terminal);
     const text = plain(terminal.lines()).join("\n");
-    expect(text).toContain("Codex is not installed. Fry never installs agents itself.");
-    expect(text).toContain("To install it: npm i -g codex");
+    expect(text).toContain("Codex · not installed");
+    expect(text).toMatch(/Install, then sign in\s+Sign in to your ChatGPT or OpenAI account/);
+    expect(text).toMatch(/Install only\s+runs: npm install -g @openai\/codex/);
     app.stop();
   });
+
 
   it("draws a logged notice once", async () => {
     const { app, session, provider, terminal } = setupScripted();

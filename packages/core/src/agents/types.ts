@@ -131,4 +131,6 @@ export interface AgentBackendHost {
    * start the agent briefly (no prompt is sent); the answer is cached.
    */
   models?(agentId: string, cwd: string): Promise<AgentModelChoice[]>;
+  /** Look at PATH again now, e.g. right after the user installed an agent. */
+  refresh?(): void;
 }
