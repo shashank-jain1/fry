@@ -1,0 +1,92 @@
+import type { FileTracker } from "./files.js";
+import type { Spill } from "./spill.js";
+
+/**
+ * How a tool is scheduled.
+ * - read: runs in parallel with other reads
+ * - write: admitted by path; writes to different files run together
+ * - exec: a barrier; waits for everything before it and holds everything after
+ * - meta: touches no files; runs at once
+ */
+export type ToolKind = "read" | "write" | "exec" | "meta";
+
+/** State that lasts for a whole session and that tools share. */
+export interface ToolSessionState {
+  /** The session's working directory. Relative paths resolve against it. */
+  readonly root: string;
+  /** The shell's current directory; `cd` in one bash call carries to the next. */
+  shellCwd: string;
+  readonly files: FileTracker;
+  readonly spill: Spill;
+  /** Background shell jobs started in this session. */
+  readonly jobs: Map<string, BackgroundJob>;
+  /** The latest todo list. */
+  todos: TodoItem[];
+}
+
+export interface BackgroundJob {
+  id: string;
+  command: string;
+  logPath: string;
+  pid: number | undefined;
+  exitCode: number | null | undefined;
+  kill(): void;
+}
+
+export interface TodoItem {
+  content: string;
+  status: "pending" | "in_progress" | "completed";
+}
+
+export interface ToolContext {
+  readonly state: ToolSessionState;
+  readonly callId: string;
+  readonly signal: AbortSignal;
+  /** Report live output, e.g. shell output as it arrives. */
+  progress(text: string): void;
+}
+
+export interface ToolOutput {
+  /** What the model reads. */
+  content: string;
+  /** Structured data for the UI. Never sent to the model. */
+  details?: Record<string, unknown>;
+  isError?: boolean;
+}
+
+/** What a call does, for permission checks and the approval prompt. */
+export interface ToolAction {
+  /** The thing permission rules match against: a command for bash, a workspace-relative path for file tools. */
+  subject: string;
+  /** Absolute paths the call reads or writes. Used for scheduling and the workspace check. */
+  paths: string[];
+  /** One line for the approval prompt, e.g. "$ pnpm test" or "Edit src/a.ts". */
+  title: string;
+}
+
+export interface Tool<A = Record<string, unknown>> {
+  name: string;
+  description: string;
+  /** JSON Schema of the arguments. */
+  parameters: Record<string, unknown>;
+  kind: ToolKind;
+  /** Describe a call before it runs. Arguments are already validated. */
+  describe(args: A, state: ToolSessionState): ToolAction;
+  /** A preview for the approval prompt, such as the diff an edit would make. */
+  preview?(args: A, state: ToolSessionState): Promise<string | undefined>;
+  execute(args: A, ctx: ToolContext): Promise<ToolOutput>;
+}
+
+/** A failure the model should see as a plain message, not a stack trace. */
+export class ToolError extends Error {
+  constructor(
+    message: string,
+    readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "ToolError";
+  }
+}
+
+// biome-ignore lint: tools have differently typed arguments
+export type AnyTool = Tool<any>;

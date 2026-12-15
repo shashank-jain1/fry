@@ -4,7 +4,7 @@ import { ScriptedProvider, TEST_MODEL } from "./helpers.js";
 
 function setup(provider = new ScriptedProvider(), snapshot: () => Record<string, string> = () => ({ cwd: "/repo", date: "2026-12-15" })) {
   const log = new EventLog(":memory:");
-  const opts: SessionOptions = { log, provider, model: TEST_MODEL, cwd: "/repo", version: "test", snapshot };
+  const opts: SessionOptions = { log, provider, model: TEST_MODEL, cwd: "/repo", version: "test", snapshot, instructions: false };
   const session = Session.create(opts);
   const seen: SessionEvent[] = [];
   session.subscribe((e) => seen.push(e));
@@ -48,7 +48,7 @@ describe("Session", () => {
     expect(first!.system).toBe(second!.system);
     expect(first!.system).not.toMatch(/2026|\/repo/);
     expect(second!.messages).toEqual([
-      { role: "user", text: "<environment>\ncwd: /repo\ndate: 2026-12-15\n</environment>\n\none" },
+      { role: "user", text: "<environment>\ncwd: /repo\ndate: 2026-12-15\npermission mode: ask\n</environment>\n\none" },
       { role: "assistant", parts: [{ type: "text", text: "first answer" }], native: { adapter: "test", data: { id: 1 } } },
       { role: "user", text: "two" },
     ]);
@@ -68,7 +68,7 @@ describe("Session", () => {
     const snapshots = session.events().filter((e) => e.type === "context.snapshot");
     expect(snapshots).toHaveLength(2);
     const last = provider.requests.at(-1)!.messages.at(-1);
-    expect(last).toEqual({ role: "user", text: "<environment>\ncwd: /repo\ndate: 2026-12-16\n</environment>\n\nthree" });
+    expect(last).toEqual({ role: "user", text: "<environment>\ncwd: /repo\ndate: 2026-12-16\npermission mode: ask\n</environment>\n\nthree" });
   });
 
   it("queues messages sent while busy and runs them in order", async () => {
@@ -104,7 +104,8 @@ describe("Session", () => {
     expect(final?.type).toBe("assistant.message");
     if (final?.type !== "assistant.message") return;
     expect(final.stopReason).toBe("aborted");
-    expect(final.parts[0]?.text.length).toBeGreaterThan(0);
+    const first = final.parts[0];
+    expect(first?.type !== "toolCall" && first?.text.length).toBeGreaterThan(0);
     expect(session.events().filter((e) => e.type === "user.message")).toHaveLength(1);
   });
 

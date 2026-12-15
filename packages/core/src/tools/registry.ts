@@ -1,0 +1,37 @@
+import type { ToolSchema } from "../provider.js";
+import { bashTool } from "./bash.js";
+import { editTool } from "./edit.js";
+import { FileTracker } from "./files.js";
+import { globTool } from "./glob.js";
+import { grepTool } from "./grep.js";
+import { readTool } from "./read.js";
+import { Spill } from "./spill.js";
+import { todoTool } from "./todo.js";
+import type { AnyTool, ToolSessionState } from "./types.js";
+import { writeTool } from "./write.js";
+
+/**
+ * The built-in tools, sorted by name. The list never changes during a session, so the
+ * tool block of the prompt stays byte-identical and cacheable.
+ */
+export function builtinTools(): AnyTool[] {
+  const tools: AnyTool[] = [bashTool, editTool, globTool, grepTool, readTool, todoTool, writeTool];
+  return tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/** What the model is told about each tool. */
+export function toolSchemas(tools: AnyTool[]): ToolSchema[] {
+  return tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
+}
+
+/** Fresh shared state for one session's tools. */
+export function createToolState(root: string, spillDir: string): ToolSessionState {
+  return {
+    root,
+    shellCwd: root,
+    files: new FileTracker(),
+    spill: new Spill(spillDir),
+    jobs: new Map(),
+    todos: [],
+  };
+}

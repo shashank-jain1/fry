@@ -1,0 +1,289 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, openSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type BackgroundJob, type Tool, type ToolContext, ToolError, type ToolOutput } from "./types.js";
+
+interface Args {
+  command: string;
+  timeout?: number;
+  background?: boolean;
+  description?: string;
+}
+
+const DEFAULT_TIMEOUT_S = 120;
+const MAX_TIMEOUT_S = 600;
+const OUTPUT_LIMIT = 30_000;
+const KILL_GRACE_MS = 2000;
+/** After the shell exits, how long to wait for children that still hold the output pipe. */
+const DRAIN_MS = 250;
+/** Output kept in memory: this much from the start and this much from the end. */
+const CAPTURE_HALF = 4_000_000;
+
+const SHELL_ENV = { NO_COLOR: "1", FORCE_COLOR: "0", PAGER: "cat", GIT_PAGER: "cat", FRY: "1" };
+
+export const bashTool: Tool<Args> = {
+  name: "bash",
+  kind: "exec",
+  description:
+    "Run a bash command. The working directory persists between calls. stdout and stderr are merged. Timeout 120 s by default, 600 max. Use background for servers and watchers; you get a job id and a log file. Prefer read, grep, glob and edit to cat, grep, find and sed.",
+  parameters: {
+    type: "object",
+    properties: {
+      command: { type: "string" },
+      timeout: { type: "number", description: "Seconds; default 120, max 600" },
+      background: { type: "boolean", description: "Start it and return at once" },
+      description: { type: "string", description: "A few words on what it does, shown to the user" },
+    },
+    required: ["command"],
+  },
+  describe(args) {
+    return { subject: args.command, paths: [], title: `$ ${args.command}` };
+  },
+  async execute(args, ctx) {
+    const { state } = ctx;
+    let cwd = state.shellCwd;
+    let note: string | undefined;
+    if (!isDirectory(cwd)) {
+      note = `${cwd} no longer exists; ran in ${state.root}.`;
+      cwd = state.shellCwd = state.root;
+    }
+    if (args.background) return startBackground(args.command, cwd, ctx);
+    return runForeground(args, cwd, ctx, note);
+  },
+};
+
+async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: string | undefined): Promise<ToolOutput> {
+  const { state } = ctx;
+  const timeout = Math.min(Math.max(args.timeout ?? DEFAULT_TIMEOUT_S, 1), MAX_TIMEOUT_S);
+  const base = { command: args.command, cwd, timedOut: false };
+  if (ctx.signal.aborted) {
+    return { content: "[interrupted]", isError: true, details: { ...base, exitCode: null, interrupted: true } };
+  }
+
+  // After the command, record where the shell ended up so the next call starts there.
+  const cwdFile = join(tmpdir(), `fry-cwd-${randomUUID()}`);
+  const script = `exec 2>&1\n${args.command}\n__fry_status=$?\npwd -P >| ${shellQuote(cwdFile)} 2>/dev/null\nexit $__fry_status\n`;
+  let child: ChildProcess;
+  try {
+    child = spawn("bash", ["-c", script], {
+      cwd,
+      env: { ...process.env, ...SHELL_ENV },
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true, // its own process group, so the whole tree can be stopped
+    });
+  } catch (error) {
+    throw new ToolError(`Could not start bash: ${(error as Error).message}`);
+  }
+
+  const capture = new Capture();
+  const onData = (chunk: string) => {
+    capture.add(chunk);
+    ctx.progress(stripAnsi(chunk));
+  };
+  child.stdout?.setEncoding("utf8").on("data", onData);
+  child.stderr?.setEncoding("utf8").on("data", onData);
+
+  let timedOut = false;
+  let interrupted = false;
+  const stop = () => {
+    killGroup(child.pid, "SIGTERM");
+    setTimeout(() => killGroup(child.pid, "SIGKILL"), KILL_GRACE_MS).unref();
+  };
+  const timer = setTimeout(() => {
+    if (interrupted) return;
+    timedOut = true;
+    stop();
+  }, timeout * 1000);
+  const onAbort = () => {
+    if (timedOut) return;
+    interrupted = true;
+    stop();
+  };
+  ctx.signal.addEventListener("abort", onAbort, { once: true });
+
+  let exit: { code: number | null; signal: NodeJS.Signals | null };
+  try {
+    exit = await new Promise((done, fail) => {
+      let drain: NodeJS.Timeout | undefined;
+      child.on("error", fail);
+      child.on("close", (code, signal) => {
+        clearTimeout(drain);
+        done({ code, signal });
+      });
+      // A process left running in the background can hold the pipe open; do not wait for it.
+      child.on("exit", (code, signal) => {
+        drain = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          done({ code, signal });
+        }, DRAIN_MS);
+      });
+    });
+  } catch (error) {
+    throw new ToolError(`Could not start bash: ${(error as Error).message}`);
+  } finally {
+    clearTimeout(timer);
+    ctx.signal.removeEventListener("abort", onAbort);
+  }
+
+  const notes: string[] = note ? [note] : [];
+  const moved = readCwd(cwdFile, cwd);
+  if (moved) {
+    state.shellCwd = moved;
+    notes.push(`Working directory is now ${moved}.`);
+  }
+  if (timedOut) notes.push(`[timed out after ${timeout}s]`);
+  else if (interrupted) notes.push("[interrupted]");
+  else if (exit.code === null) notes.push(`[killed by ${exit.signal ?? "a signal"}]`);
+  else if (exit.code !== 0) notes.push(`[exit code ${exit.code}]`);
+
+  const output = cleanOutput(capture.text()) || "(no output)";
+  const fit = state.spill.fit(output, OUTPUT_LIMIT, `bash-${ctx.callId}`);
+  const content = notes.length > 0 ? `${fit.text}\n\n${notes.join("\n")}` : fit.text;
+  return {
+    content,
+    isError: timedOut || interrupted || exit.code !== 0,
+    details: { ...base, exitCode: exit.code, timedOut, interrupted, ...(fit.path ? { spilledPath: fit.path } : {}) },
+  };
+}
+
+function startBackground(command: string, cwd: string, ctx: ToolContext): ToolOutput {
+  const { state } = ctx;
+  let n = state.jobs.size + 1;
+  while (state.jobs.has(`job${n}`)) n++;
+  const id = `job${n}`;
+  // The log lives in the session's spill folder, named by call id so it never overwrites another.
+  const logPath = state.spill.save("", `job-${ctx.callId}`);
+  const fd = openSync(logPath, "a");
+  let child: ChildProcess;
+  try {
+    child = spawn("bash", ["-c", command], {
+      cwd,
+      env: { ...process.env, ...SHELL_ENV },
+      stdio: ["ignore", fd, fd],
+      detached: true,
+    });
+  } catch (error) {
+    throw new ToolError(`Could not start bash: ${(error as Error).message}`);
+  } finally {
+    closeSync(fd);
+  }
+  child.unref();
+  const pid = child.pid;
+  const job: BackgroundJob = {
+    id,
+    command,
+    logPath,
+    pid,
+    exitCode: undefined,
+    kill() {
+      killGroup(pid, "SIGTERM");
+      setTimeout(() => killGroup(pid, "SIGKILL"), KILL_GRACE_MS).unref();
+    },
+  };
+  child.on("exit", (code) => {
+    job.exitCode = code;
+  });
+  child.on("error", () => {
+    job.exitCode = 127;
+  });
+  state.jobs.set(id, job);
+  return {
+    content: `Started background job ${id} (pid ${pid}). Output goes to ${logPath}. Read it with read or tail; stop it with kill -- -${pid}.`,
+    details: { command, exitCode: null, timedOut: false, interrupted: false, cwd, background: true, jobId: id, logPath },
+  };
+}
+
+function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined) return;
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // already gone
+  }
+}
+
+/** The shell's final directory, if the command changed it. */
+function readCwd(file: string, before: string): string | undefined {
+  try {
+    const now = readFileSync(file, "utf8").trim();
+    if (!now || !isDirectory(now)) return undefined;
+    return now === realpath(before) ? undefined : now;
+  } catch {
+    return undefined;
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+
+function realpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function shellQuote(s: string): string {
+  return `'${s.replaceAll("'", `'\\''`)}'`;
+}
+
+/** Keeps the start and the end of very long output, so a runaway command cannot fill memory. */
+class Capture {
+  private head = "";
+  private tail = "";
+  private dropped = 0;
+
+  add(chunk: string): void {
+    let rest = chunk;
+    if (this.head.length < CAPTURE_HALF) {
+      const room = CAPTURE_HALF - this.head.length;
+      this.head += rest.slice(0, room);
+      rest = rest.slice(room);
+    }
+    if (rest === "") return;
+    this.tail += rest;
+    if (this.tail.length > CAPTURE_HALF) {
+      const cut = this.tail.length - CAPTURE_HALF;
+      this.dropped += cut;
+      this.tail = this.tail.slice(cut);
+    }
+  }
+
+  text(): string {
+    if (this.dropped === 0) return this.head + this.tail;
+    return `${this.head}\n[… ${this.dropped} characters not kept …]\n${this.tail}`;
+  }
+}
+
+// CSI, OSC, DCS/SOS/PM/APC strings, and two-character escapes.
+const ANSI =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching terminal escapes is the point
+  /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b[PX^_][^\u001b]*(?:\u001b\\)?|\u001b[@-Z\\-_]/g;
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI, "");
+}
+
+/** What the model sees: no escapes, and only the final state of lines redrawn with \r (progress bars). */
+function cleanOutput(text: string): string {
+  return stripAnsi(text)
+    .split("\n")
+    .map((line) => {
+      const trimmed = line.replace(/\r+$/, "");
+      return trimmed.slice(trimmed.lastIndexOf("\r") + 1);
+    })
+    .join("\n")
+    .replace(/^\n+/, "")
+    .trimEnd();
+}

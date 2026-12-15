@@ -1,7 +1,26 @@
-import { EventLog, type ModelInfo, Session, type SessionOptions } from "@fry/core";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type AnyTool,
+  EventLog,
+  type LoggedEvent,
+  type ModelInfo,
+  type ModelProvider,
+  type Part,
+  type PermissionMode,
+  Session,
+  type SessionEvent,
+  type SessionOptions,
+  type StreamEvent,
+  type StreamRequest,
+  type TodoItem,
+} from "@fry/core";
 import { PiProvider } from "@fry/providers";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
-import { ChatApp, PALETTE, renderTranscript, Theme } from "../src/index.js";
+import { Container } from "@earendil-works/pi-tui";
+import { ChatApp, PALETTE, renderTranscript, splitAttachments, Theme, ToolCardView, TranscriptBuilder, turnSummary } from "../src/index.js";
 import { CaptureTerminal } from "./capture-terminal.js";
 
 const CLEAR_SCREEN = "\x1b[2J";
@@ -81,7 +100,7 @@ describe("ChatApp", () => {
     expect(screen).toContain("› show me what you can render");
     expect(screen).toContain("Hello from Fry");
     expect(screen).toContain("│ Claude │");
-    expect(screen).toMatch(/fry-demo · [\d.]+m?s · \d+ in · \d+ out/);
+    expect(screen).toMatch(/fry-demo · [\d.]+m?s · [\d.]+k? in · [\d.]+k? out/);
     app.stop();
   });
 
@@ -183,5 +202,539 @@ describe("ChatApp", () => {
     terminal.input("\x03");
     terminal.input("\x03");
     await expect(running).resolves.toBeUndefined();
+  });
+});
+
+// ── tool calls, approvals and input modes, with a scripted model and fake tools ──
+
+const SCRIPTED: ModelInfo = { provider: "test", id: "scripted", name: "Scripted", contextWindow: 100_000, maxOutput: 8_000, reasoning: false };
+
+interface Step {
+  thinking?: string;
+  text?: string;
+  calls?: { name: string; args: Record<string, unknown> }[];
+  /** Keep the reply open until this resolves, after its text and calls. */
+  hold?: Promise<void>;
+}
+
+/** Plays back one scripted reply per model call. */
+class ScriptedProvider implements ModelProvider {
+  readonly requests: StreamRequest[] = [];
+  private steps: Step[] = [];
+  private seq = 0;
+
+  queue(...steps: Step[]): this {
+    this.steps.push(...steps);
+    return this;
+  }
+
+  listModels(): ModelInfo[] {
+    return [SCRIPTED];
+  }
+
+  resolveModel(ref: string): ModelInfo | undefined {
+    return ref === "test/scripted" || ref === "scripted" ? SCRIPTED : undefined;
+  }
+
+  async isConfigured(): Promise<boolean> {
+    return true;
+  }
+
+  async *stream(request: StreamRequest): AsyncIterable<StreamEvent> {
+    this.requests.push(request);
+    const step = this.steps.shift() ?? { text: "(no script)" };
+    const parts: Part[] = [];
+    const pause = () => new Promise((r) => setTimeout(r, 1));
+    for (const kind of ["thinking", "text"] as const) {
+      const body = step[kind];
+      if (!body) continue;
+      parts.push({ type: kind, text: body });
+      for (const chunk of body.match(/.{1,8}/gs) ?? []) {
+        await pause();
+        yield { type: kind, delta: chunk };
+      }
+    }
+    for (const c of step.calls ?? []) {
+      const id = `call_${++this.seq}`;
+      yield { type: "toolcall.start", id, name: c.name };
+      await pause();
+      const part = { type: "toolCall" as const, id, name: c.name, args: c.args };
+      parts.push(part);
+      yield { type: "toolcall", call: part };
+    }
+    if (step.hold) await step.hold;
+    const usage = { input: 100, output: 20, cacheRead: 300, cacheWrite: 0, cost: 0.001 };
+    yield { type: "done", result: { parts, usage, stopReason: step.calls?.length ? "toolUse" : "stop" } };
+  }
+}
+
+/** Released by the test, to hold a tool call while the screen is checked. */
+class Gate {
+  private release?: () => void;
+  readonly opened = new Promise<void>((r) => {
+    this.release = r;
+  });
+  open(): void {
+    this.release?.();
+  }
+}
+
+function fakeTools(gate?: Gate): AnyTool[] {
+  const object = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required });
+  return [
+    {
+      name: "read",
+      description: "Read a file",
+      kind: "read",
+      parameters: object({ path: { type: "string" } }, ["path"]),
+      describe: (args: { path: string }, state) => ({ subject: args.path, paths: [join(state.root, args.path)], title: `Read ${args.path}` }),
+      execute: async (args: { path: string }) => {
+        if (args.path.startsWith("slow")) await gate?.opened;
+        return { content: "1\tconst a = 1;", details: { path: args.path, lines: 84, total: 84, offset: 1 } };
+      },
+    },
+    {
+      name: "edit",
+      description: "Edit a file",
+      kind: "write",
+      parameters: object({ path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } }, ["path", "old_string", "new_string"]),
+      describe: (args: { path: string }, state) => ({ subject: args.path, paths: [join(state.root, args.path)], title: `Edit ${args.path}` }),
+      preview: async (args: { old_string: string; new_string: string }) => `- ${args.old_string}\n+ ${args.new_string}`,
+      execute: async (args: { path: string; old_string: string; new_string: string }) => ({
+        content: `Edited ${args.path}.`,
+        details: {
+          path: args.path,
+          replacements: 1,
+          diff: { hunks: [[{ kind: "del", oldNo: 41, text: args.old_string }, { kind: "add", newNo: 41, text: args.new_string }]], added: 1, removed: 1, truncated: false },
+        },
+      }),
+    },
+    {
+      name: "bash",
+      description: "Run a command",
+      kind: "exec",
+      parameters: object({ command: { type: "string" } }, ["command"]),
+      describe: (args: { command: string }) => ({ subject: args.command, paths: [], title: `$ ${args.command}` }),
+      execute: async (args: { command: string }, ctx) => {
+        ctx.progress("compiling\n");
+        ctx.progress("step 1 of 2\nstep 2 of 2\n");
+        if (args.command === "wait") await gate?.opened;
+        const code = args.command.startsWith("false") ? 1 : 0;
+        return { content: `ran ${args.command}${code ? "\n\n[exit code 1]" : ""}`, isError: code !== 0, details: { command: args.command, exitCode: code, timedOut: false, interrupted: false } };
+      },
+    },
+    {
+      name: "todo",
+      description: "Keep a task list",
+      kind: "meta",
+      parameters: object({ todos: { type: "array" } }, ["todos"]),
+      describe: () => ({ subject: "", paths: [], title: "Update tasks" }),
+      execute: async (args: { todos: TodoItem[] }, ctx) => {
+        ctx.state.todos = args.todos;
+        return { content: "Tasks updated.", details: { todos: args.todos } };
+      },
+    },
+  ] as AnyTool[];
+}
+
+function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: number; rows?: number } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "fry-tui-"));
+  const provider = new ScriptedProvider();
+  const log = new EventLog(":memory:");
+  const base: Omit<SessionOptions, "model"> = {
+    log,
+    provider,
+    cwd: dir,
+    version: "test",
+    snapshot: () => ({ cwd: dir }),
+    tools: fakeTools(options.gate),
+    instructions: false,
+    spillRoot: join(dir, ".spill"),
+    ...(options.mode ? { mode: options.mode } : {}),
+  };
+  const session = Session.create({ ...base, model: SCRIPTED });
+  const terminal = new CaptureTerminal(options.columns ?? 100, options.rows ?? 40);
+  const theme = new Theme(PALETTE, "truecolor");
+  const app = new ChatApp({
+    terminal,
+    session,
+    provider,
+    log,
+    version: "test",
+    cwd: dir,
+    theme,
+    approvalDelayMs: 0,
+    newSession: (m: ModelInfo) => Session.create({ ...base, model: m }),
+    openSession: (id: string, m: ModelInfo) => Session.resume(id, { ...base, model: m }),
+  });
+  return { app, session, provider, terminal, log, theme, dir };
+}
+
+/** Resolves with the first event of a type. */
+function next<T extends SessionEvent["type"]>(session: Session, type: T): Promise<Extract<SessionEvent, { type: T }>> {
+  return new Promise((resolve) => {
+    const off = session.subscribe((e) => {
+      if (e.type === type) {
+        off();
+        resolve(e as Extract<SessionEvent, { type: T }>);
+      }
+    });
+  });
+}
+
+const screenText = (terminal: CaptureTerminal) => terminal.lines().join("\n");
+const plain = (lines: string[]) => lines.map((l) => stripTerminalSequences(l).trimEnd());
+
+describe("ChatApp with tools", () => {
+  it("draws tool cards as they run, and replays them exactly", async () => {
+    const { app, session, provider, terminal, log, theme } = setupScripted();
+    provider.queue(
+      { text: "Let me look.", calls: [{ name: "read", args: { path: "src/a.ts" } }, { name: "read", args: { path: "src/b.ts" } }] },
+      { calls: [{ name: "todo", args: { todos: [{ content: "Read", status: "completed" }, { content: "Fix", status: "in_progress" }] } }] },
+      { calls: [{ name: "bash", args: { command: "ls" } }] },
+      { text: "All done." },
+    );
+    void app.run();
+    await settle(terminal);
+    const startIndex = terminal.writes.length;
+    const done = idle(session);
+    app.submit("fix the bug");
+    await done;
+    await settle(terminal);
+
+    const streamed = terminal.writes.slice(startIndex).join("");
+    expect(streamed).not.toContain(CLEAR_SCREEN);
+    const live = app.transcriptLines(100);
+    expect(renderTranscript(theme, log.events(session.id), 100, { showThinking: () => false })).toEqual(live);
+
+    const lines = plain(live);
+    const first = lines.findIndex((l) => l.startsWith(" ✓ read  src/a.ts"));
+    expect(lines[first - 1]).toBe("");
+    // Cards of consecutive steps form one compact list: the tool-only replies draw nothing.
+    expect(lines.slice(first, first + 4).map((l) => l.replace(/ +\d+ms$/, ""))).toEqual([
+      " ✓ read  src/a.ts · 84 lines",
+      " ✓ read  src/b.ts · 84 lines",
+      " ✓ todo  2 tasks · 1 done",
+      "   │ ▸ Fix",
+    ]);
+    expect(lines[first + 4]).toMatch(/^ ✓ bash {2}ls +\d+ms$/);
+    expect(lines.some((l) => l.includes("● All done."))).toBe(true);
+    // One footer for the whole turn, under the last reply only.
+    const footers = lines.filter((l) => l.includes("scripted ·"));
+    expect(footers).toHaveLength(1);
+    expect(footers[0]).toMatch(/scripted · [\d.]+m?s · 4 steps · 4 tool calls · 1\.6k in · 80 out · cache 75% · \$0\.004/);
+    app.stop();
+  });
+
+  it("shows live shell output and keeps one working indicator across steps", async () => {
+    const gate = new Gate();
+    const { app, session, provider, terminal } = setupScripted({ mode: "full", gate });
+    provider.queue({ calls: [{ name: "read", args: { path: "a.ts" } }] }, { calls: [{ name: "bash", args: { command: "wait" } }] }, { text: "Built." });
+    void app.run();
+    const done = idle(session);
+    const running = new Promise<void>((resolve) => {
+      const off = session.subscribe((e) => {
+        if (e.type === "tool.progress" && e.text.includes("step 2 of 2")) {
+          off();
+          resolve();
+        }
+      });
+    });
+    app.submit("build it");
+    await running;
+    await settle(terminal);
+    const visible = terminal.visible().join("\n");
+    expect(visible).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] bash {2}wait/);
+    expect(visible).toContain("│ compiling");
+    expect(visible).toContain("│ step 2 of 2");
+    expect(visible).toMatch(/· step 2 · .*esc to interrupt/);
+    gate.open();
+    await done;
+    await settle(terminal);
+    const screen = screenText(terminal);
+    expect(screen).toMatch(/✓ bash {2}wait/);
+    expect(screen).not.toContain("│ compiling");
+    expect(screen).toContain("Built.");
+    app.stop();
+  });
+
+  it("asks for approval in place of the editor, then runs the call", async () => {
+    const { app, session, provider, terminal } = setupScripted();
+    provider.queue({ calls: [{ name: "edit", args: { path: "src/a.ts", old_string: "const d = new Date(s)", new_string: "const d = parse(s)" } }] }, { text: "Edited." });
+    void app.run();
+    const asked = next(session, "permission.requested");
+    const done = idle(session);
+    app.submit("fix the date");
+    await asked;
+    await settle(terminal);
+    let visible = terminal.visible().join("\n");
+    expect(visible).toContain("Fry wants to edit a file");
+    expect(visible).toContain("Edit src/a.ts");
+    expect(visible).toContain("- const d = new Date(s)");
+    expect(visible).toContain('2. Yes, and allow "edit(src/a.ts)" for this session');
+    expect(visible).toContain("edit  src/a.ts · awaiting approval");
+
+    terminal.input("\r");
+    await done;
+    await settle(terminal);
+    visible = terminal.visible().join("\n");
+    expect(visible).not.toContain("Fry wants to");
+    expect(visible).toMatch(/✓ edit {2}src\/a\.ts · \+1 −1/);
+    expect(visible).toContain("41 + const d = parse(s)");
+    const decided = session.events().find((e) => e.type === "permission.decided");
+    expect(decided).toMatchObject({ decision: "allow", by: "user" });
+    // The editor has focus again.
+    app.submit("/help");
+    await settle(terminal);
+    expect(screenText(terminal)).toContain("/mode");
+    app.stop();
+  });
+
+  it("denies with feedback typed into the approval panel", async () => {
+    const { app, session, provider, terminal } = setupScripted();
+    provider.queue({ calls: [{ name: "edit", args: { path: "a.ts", old_string: "x", new_string: "y" } }] }, { text: "OK, I will use a regex." });
+    void app.run();
+    const asked = next(session, "permission.requested");
+    const done = idle(session);
+    app.submit("change it");
+    await asked;
+    await settle(terminal);
+    terminal.input("3");
+    terminal.input("\r");
+    await settle(terminal);
+    expect(terminal.visible().join("\n")).toContain("↳ what should Fry do instead?");
+    for (const ch of "use a regex") terminal.input(ch);
+    terminal.input("\r");
+    await done;
+    await settle(terminal);
+    const result = session.events().find((e): e is Extract<LoggedEvent, { type: "tool.result" }> => e.type === "tool.result");
+    expect(result?.isError).toBe(true);
+    expect(result?.content).toContain('said: "use a regex"');
+    expect(session.events().find((e) => e.type === "permission.decided")).toMatchObject({ decision: "deny", by: "user", feedback: "use a regex" });
+    const screen = screenText(terminal);
+    expect(screen).toMatch(/✗ edit {2}a\.ts/);
+    expect(screen).toContain('│ The user declined this call and said: "use a regex"');
+    expect(screen).toContain("OK, I will use a regex.");
+    app.stop();
+  });
+
+  it("denies on esc instead of interrupting the turn, and can allow for the session", async () => {
+    const { app, session, provider, terminal } = setupScripted();
+    provider.queue(
+      { calls: [{ name: "edit", args: { path: "a.ts", old_string: "x", new_string: "y" } }] },
+      { calls: [{ name: "edit", args: { path: "b.ts", old_string: "x", new_string: "y" } }] },
+      { text: "Done." },
+    );
+    void app.run();
+    const done = idle(session);
+    let asks = 0;
+    session.subscribe((e) => {
+      if (e.type !== "permission.requested") return;
+      asks++;
+      // First: esc denies. Second: down, enter allows for the session.
+      setTimeout(() => {
+        if (asks === 1) terminal.input("\x1b");
+        else {
+          terminal.input("\x1b[B");
+          terminal.input("\r");
+        }
+      }, 20);
+    });
+    app.submit("edit both");
+    await done;
+    const last = session.events().filter((e) => e.type === "assistant.message").at(-1);
+    expect(last?.type === "assistant.message" && last.stopReason).toBe("stop");
+    const results = session.events().filter((e) => e.type === "tool.result");
+    expect(results.map((r) => r.type === "tool.result" && r.isError)).toEqual([true, false]);
+    expect(session.allowedThisSession).toContain("edit(b.ts)");
+    app.stop();
+  });
+
+  it("cycles the permission mode with shift+tab, in the status line and the transcript", async () => {
+    const { app, session, terminal, log, theme } = setupScripted();
+    void app.run();
+    await settle(terminal);
+    expect(terminal.visible().join("\n")).toContain("» ask");
+    terminal.input("\x1b[Z");
+    expect(session.mode).toBe("auto-edit");
+    terminal.input("\x1b[Z");
+    expect(session.mode).toBe("full");
+    await settle(terminal);
+    const screen = screenText(terminal);
+    expect(screen).toContain("◆ scripted  » full");
+    // Consecutive changes share one line.
+    const modeLines = plain(app.transcriptLines(100)).filter((l) => l.includes(" mode · "));
+    expect(modeLines).toEqual(["» full mode · runs everything without asking"]);
+    expect(renderTranscript(theme, log.events(session.id), 100, { showThinking: () => false })).toEqual(app.transcriptLines(100));
+
+    app.submit("/mode plan");
+    app.submit("/mode nonsense");
+    await settle(terminal);
+    expect(session.mode).toBe("plan");
+    expect(screenText(terminal)).toContain("Mode must be one of: ask, auto-edit, full, plan.");
+    app.stop();
+  });
+
+  it("places a mode change made while a reply streams where a replay puts it", async () => {
+    const gate = new Gate();
+    const { app, session, provider, terminal, log, theme } = setupScripted();
+    provider.queue({ calls: [{ name: "read", args: { path: "a.ts" } }] }, { text: "Still thinking", calls: [{ name: "read", args: { path: "b.ts" } }], hold: gate.opened }, { text: "Done." });
+    void app.run();
+    const done = idle(session);
+    const streaming = new Promise<void>((resolve) => {
+      const off = session.subscribe((e) => {
+        if (e.type === "tool.started" && e.call.args.path === "b.ts") {
+          off();
+          resolve();
+        }
+      });
+    });
+    app.submit("go");
+    await streaming;
+    terminal.input("\x1b[Z");
+    gate.open();
+    await done;
+    const live = app.transcriptLines(100);
+    expect(renderTranscript(theme, log.events(session.id), 100, { showThinking: () => false })).toEqual(live);
+    const lines = plain(live);
+    const mode = lines.findIndex((l) => l.startsWith("» auto-edit mode"));
+    expect(mode).toBeGreaterThan(lines.findIndex((l) => l.includes("read  a.ts")));
+    expect(mode).toBeLessThan(lines.findIndex((l) => l.includes("Still thinking")));
+    app.stop();
+  });
+
+  it("never redraws the whole screen for spinners that scrolled off it", async () => {
+    const gate = new Gate();
+    const { app, session, provider, terminal } = setupScripted({ gate, rows: 20 });
+    const calls = Array.from({ length: 30 }, (_, i) => ({ name: "read", args: { path: `slow${i}.ts` } }));
+    provider.queue({ calls }, { text: "Read them all." });
+    void app.run();
+    const done = idle(session);
+    const started = new Promise<void>((resolve) => {
+      let n = 0;
+      const off = session.subscribe((e) => {
+        if (e.type === "tool.started" && ++n === 30) {
+          off();
+          resolve();
+        }
+      });
+    });
+    app.submit("read everything");
+    await started;
+    await settle(terminal);
+    const before = app.fullRedraws;
+    const frames = terminal.writes.length;
+    await new Promise((r) => setTimeout(r, 400));
+    expect(terminal.writes.length).toBeGreaterThan(frames); // the visible spinners still move
+    expect(app.fullRedraws).toBe(before);
+    gate.open();
+    await done;
+    app.stop();
+  });
+
+  it("runs !commands without the model", async () => {
+    const { app, session, provider, terminal } = setupScripted();
+    void app.run();
+    const shell = next(session, "user.shell");
+    app.submit("!false && echo hi");
+    await shell;
+    await settle(terminal);
+    const screen = screenText(terminal);
+    expect(screen).toContain("! false && echo hi");
+    expect(screen).toContain("│ ran false && echo hi");
+    expect(screen).toContain("│ exit code 1");
+    expect(screen).not.toContain("[exit code 1]");
+    expect(provider.requests).toHaveLength(0);
+    expect(session.events().some((e) => e.type === "user.message")).toBe(false);
+    app.stop();
+  });
+
+  it("attaches @files to the message but shows it as typed", async () => {
+    const { app, session, provider, terminal, dir } = setupScripted();
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "src", "notes.txt"), "alpha\nbeta\n");
+    writeFileSync(join(dir, "blob.bin"), Buffer.from([1, 2, 0, 3]));
+    writeFileSync(join(dir, "..", "outside.txt"), "secret");
+    provider.queue({ text: "Read them." });
+    void app.run();
+    const done = idle(session);
+    app.submit("summarize @src/notes.txt, @blob.bin, @../outside.txt and @missing.md");
+    await done;
+    await settle(terminal);
+    const message = session.events().find((e) => e.type === "user.message");
+    const text = message?.type === "user.message" ? message.text : "";
+    expect(text).toBe('summarize @src/notes.txt, @blob.bin, @../outside.txt and @missing.md\n\n<file path="src/notes.txt">\nalpha\nbeta\n</file>');
+    expect(splitAttachments(text)).toEqual({ text: "summarize @src/notes.txt, @blob.bin, @../outside.txt and @missing.md", files: [{ path: "src/notes.txt", lines: 2 }] });
+    const screen = screenText(terminal);
+    expect(screen).toContain("› summarize @src/notes.txt, @blob.bin, @../outside.txt and @missing.md");
+    expect(screen).toContain("⎿ src/notes.txt · 2 lines");
+    expect(screen).not.toContain("alpha");
+    app.stop();
+  });
+
+  it("pins the task list above the editor and folds it when everything is done", async () => {
+    const { app, session, provider, terminal } = setupScripted();
+    const todo = (statuses: TodoItem["status"][]) => ({
+      name: "todo",
+      args: { todos: statuses.map((status, i) => ({ content: `Task ${i + 1}`, status })) },
+    });
+    provider.queue({ calls: [todo(["completed", "in_progress", "pending"])] }, { text: "Working on it." });
+    void app.run();
+    let done = idle(session);
+    app.submit("do three things");
+    await done;
+    await settle(terminal);
+    let visible = plain(terminal.visible());
+    const editorTop = visible.findIndex((l) => /^─+$/.test(l));
+    expect(visible.slice(editorTop - 4, editorTop)).toEqual([" Tasks 1/3", "   ✓ Task 1", "   ▸ Task 2", "   ○ Task 3"]);
+
+    provider.queue({ calls: [todo(["completed", "completed", "completed"])] }, { text: "All three done." });
+    done = idle(session);
+    app.submit("finish");
+    await done;
+    await settle(terminal);
+    visible = plain(terminal.visible());
+    expect(visible).toContain(" ✓ 3 tasks done");
+    expect(visible).not.toContain(" Tasks 3/3");
+
+    app.submit("/todos");
+    await settle(terminal);
+    expect(screenText(terminal)).toContain("Tasks · 3 of 3 done");
+    app.stop();
+  });
+});
+
+describe("TranscriptBuilder", () => {
+  it("advances only the spinners within the visible rows", () => {
+    const container = new Container();
+    const builder = new TranscriptBuilder(new Theme(PALETTE, "truecolor"), container, { showThinking: () => false });
+    builder.assistantStarted();
+    const cards = Array.from({ length: 6 }, (_, i) => builder.toolStarted({ type: "toolCall", id: `c${i}`, name: "read", args: { path: `f${i}` } }));
+    const frame = (card: ToolCardView) => stripTerminalSequences(card.render(80)[card.spaced ? 1 : 0]!).trim()[0];
+    builder.tick({ width: 80, rows: 2 });
+    expect(cards.map(frame)).toEqual(["⠋", "⠋", "⠋", "⠋", "⠙", "⠙"]);
+    builder.tick();
+    expect(cards.map(frame)).toEqual(["⠙", "⠙", "⠙", "⠙", "⠹", "⠹"]);
+  });
+});
+
+describe("turnSummary", () => {
+  it("sums every reply since the last user message", () => {
+    const base = { sessionId: "s", model: "test/scripted", parts: [] as Part[], durationMs: 5 };
+    const usage = { input: 10, output: 5, cacheRead: 30, cacheWrite: 0, cost: 0.01 };
+    const events = [
+      { ...base, seq: 1, ts: 1000, type: "user.message", text: "hi" },
+      { ...base, seq: 2, ts: 1500, type: "assistant.message", usage, stopReason: "toolUse", parts: [{ type: "toolCall", id: "a", name: "read", args: {} }] },
+      { ...base, seq: 3, ts: 1600, type: "tool.result", callId: "a", name: "read", content: "", isError: false },
+      { ...base, seq: 4, ts: 4000, type: "assistant.message", usage, stopReason: "stop", parts: [{ type: "text", text: "ok" }] },
+    ] as unknown as LoggedEvent[];
+    expect(turnSummary(events, 3)).toEqual({
+      model: "test/scripted",
+      usage: { input: 20, output: 10, cacheRead: 60, cacheWrite: 0, cost: 0.02 },
+      durationMs: 3000,
+      steps: 2,
+      toolCalls: 1,
+    });
+    expect(turnSummary(events, 2)).toBeUndefined();
   });
 });

@@ -1,11 +1,235 @@
-import type { LoggedEvent } from "@fry/core";
-import type { Component } from "@earendil-works/pi-tui";
-import { AssistantMessageView, NoticeView, UserMessageView } from "./components.js";
+import type { EventOf, LoggedEvent, ToolCallPart } from "@fry/core";
+import { type Component, Container } from "@earendil-works/pi-tui";
+import { AssistantMessageView, ModeNoticeView, NoticeView, ShellView, turnSummary, UserMessageView } from "./components.js";
 import { modelLabel } from "./format.js";
 import type { Theme } from "./theme.js";
+import { ToolCardView } from "./tools.js";
 
 export interface TranscriptOptions {
   showThinking: () => boolean;
+}
+
+/**
+ * Turns session events into transcript views. Replay feeds it logged events only; the live
+ * app feeds it the same logged events plus the transient ones (streaming deltas, tool
+ * progress) as they happen. Because both go through the same code, a finished live session
+ * draws exactly what its replay draws.
+ *
+ * Order: each assistant reply is followed by one card per tool call it made, in the order the
+ * model made them; a card is finished by the matching `tool.result`.
+ */
+export class TranscriptBuilder {
+  /** Every logged event seen so far, for turn summaries. */
+  readonly events: LoggedEvent[] = [];
+  private readonly cards = new Map<string, ToolCardView>();
+  private step?: { view: AssistantMessageView; cards: ToolCardView[] };
+  private model?: string;
+
+  constructor(
+    private readonly theme: Theme,
+    private readonly container: Container,
+    private readonly options: TranscriptOptions,
+  ) {}
+
+  /** Add a logged event. */
+  logged(event: LoggedEvent): void {
+    this.events.push(event);
+    const t = this.theme;
+    switch (event.type) {
+      case "session.started":
+        this.model = event.model;
+        break;
+      case "model.changed":
+        if (this.model !== undefined && this.model !== event.model) this.add(new NoticeView(t, "info", `Model changed to ${modelLabel(event.model)}`));
+        this.model = event.model;
+        break;
+      case "user.message":
+        this.add(new UserMessageView(t, event.text));
+        break;
+      case "assistant.message":
+        this.assistantMessage(event);
+        break;
+      case "tool.result":
+        this.toolResult(event);
+        break;
+      case "notice":
+        this.add(new NoticeView(t, event.level, event.text));
+        break;
+      case "mode.changed": {
+        const before = this.container.children[this.insertionPoint() - 1];
+        if (before instanceof ModeNoticeView) before.setMode(event.mode);
+        else this.add(new ModeNoticeView(t, event.mode));
+        break;
+      }
+      case "user.shell":
+        this.add(new ShellView(t, event.command, event.output, event.exitCode));
+        break;
+      default:
+        // context.snapshot, context.instructions and permission.decided draw nothing.
+        break;
+    }
+  }
+
+  // ── live-only events ───────────────────────────────────────────
+
+  /** A model call began: its reply streams into a new view. */
+  assistantStarted(): AssistantMessageView {
+    const view = new AssistantMessageView(this.theme, this.options);
+    this.step = { view, cards: [] };
+    this.container.addChild(view);
+    return view;
+  }
+
+  assistantDelta(kind: "text" | "thinking", text: string): void {
+    const view = this.step?.view;
+    if (!view) return;
+    if (kind === "text") view.appendText(text);
+    else view.appendThinking(text);
+  }
+
+  /** The model began writing a tool call: show a card with just its name. */
+  toolPending(callId: string, name: string): ToolCardView {
+    const existing = this.cards.get(callId);
+    if (existing) return existing;
+    const card = new ToolCardView(this.theme, { callId, name });
+    this.cards.set(callId, card);
+    this.step?.cards.push(card);
+    this.container.addChild(card);
+    card.spaced = this.needsSpace(this.container.children.length - 1);
+    return card;
+  }
+
+  /** A tool call is complete and accepted. */
+  toolStarted(call: ToolCallPart): ToolCardView {
+    const card = this.cards.get(call.id) ?? this.toolPending(call.id, call.name);
+    card.setCall(call);
+    return card;
+  }
+
+  toolProgress(callId: string, text: string): void {
+    this.cards.get(callId)?.appendProgress(text);
+  }
+
+  awaitingApproval(callId: string, awaiting: boolean): void {
+    this.cards.get(callId)?.setAwaitingApproval(awaiting);
+  }
+
+  /**
+   * Advance the spinners of running cards. With `view`, only cards whose header is within the
+   * last `view.rows` lines of the transcript move: changing a line that has scrolled off the
+   * screen would force a full redraw on every tick.
+   */
+  tick(view?: { width: number; rows: number }): void {
+    let running = 0;
+    for (const card of this.cards.values()) if (card.running) running++;
+    if (running === 0) return;
+    if (!view) {
+      for (const card of this.cards.values()) card.tick();
+      return;
+    }
+    const children = this.container.children;
+    const heights = children.map((c) => c.render(view.width).length);
+    let offset = heights.reduce((a, b) => a + b, 0);
+    const top = offset - view.rows;
+    for (let i = children.length - 1; i >= 0 && running > 0; i--) {
+      offset -= heights[i]!;
+      const card = children[i];
+      if (!(card instanceof ToolCardView) || !card.running) continue;
+      running--;
+      if (offset + (card.spaced ? 1 : 0) >= top) card.tick();
+    }
+  }
+
+  /** At the end of a replay: calls that never got a result are shown as unfinished. */
+  finishReplay(): void {
+    for (const card of this.cards.values()) card.markUnfinished();
+    this.cards.clear();
+    this.step = undefined;
+  }
+
+  // ── internals ──────────────────────────────────────────────────
+
+  /**
+   * Where a view for a logged event goes. While a reply is streaming, events logged meanwhile
+   * (a mode change, a "!" command) come before that reply in the log, so they go before its
+   * view and cards, which is where a replay puts them.
+   */
+  private insertionPoint(): number {
+    const children = this.container.children;
+    const at = this.step ? children.indexOf(this.step.view) : -1;
+    return at >= 0 ? at : children.length;
+  }
+
+  private add(view: Component): void {
+    this.container.children.splice(this.insertionPoint(), 0, view);
+  }
+
+  private assistantMessage(event: EventOf<"assistant.message">): void {
+    const footer = event.stopReason === "toolUse" ? undefined : turnSummary(this.events, this.events.length - 1);
+    const step = this.step;
+    this.step = undefined;
+    let view: AssistantMessageView;
+    if (step) {
+      view = step.view;
+      view.finish(event, footer);
+    } else {
+      view = AssistantMessageView.fromEvent(this.theme, event, this.options, footer);
+      this.add(view);
+    }
+
+    // One card per tool call, right after the reply, in the order the model made them.
+    const calls = event.parts.filter((p): p is ToolCallPart => p.type === "toolCall");
+    const ordered = calls.map((call) => {
+      let card = this.cards.get(call.id);
+      if (!card) {
+        card = new ToolCardView(this.theme, { callId: call.id, name: call.name, call });
+        this.cards.set(call.id, card);
+      }
+      card.setCall(call);
+      return card;
+    });
+    const keep = new Set(ordered);
+    for (const card of step?.cards ?? []) {
+      // A call the model started but never finished writing is not in the reply.
+      if (!keep.has(card)) this.cards.delete(card.callId);
+    }
+    const children = this.container.children;
+    const at = children.indexOf(view);
+    const inPlace = ordered.every((card, i) => children[at + 1 + i] === card) && (step?.cards ?? []).every((c) => keep.has(c));
+    if (!inPlace) {
+      const moving = new Set<Component>([...ordered, ...(step?.cards ?? [])]);
+      const rest = children.filter((c) => !moving.has(c));
+      rest.splice(rest.indexOf(view) + 1, 0, ...ordered);
+      this.container.children = rest;
+    }
+    const start = this.container.children.indexOf(view) + 1;
+    ordered.forEach((card, i) => {
+      card.spaced = this.needsSpace(start + i);
+    });
+  }
+
+  private toolResult(event: EventOf<"tool.result">): void {
+    let card = this.cards.get(event.callId);
+    if (!card) {
+      // A result without a call in view: show it on its own.
+      card = new ToolCardView(this.theme, { callId: event.callId, name: event.name });
+      this.add(card);
+      card.spaced = this.needsSpace(this.container.children.indexOf(card));
+    }
+    card.finish(event);
+    this.cards.delete(event.callId);
+  }
+
+  /** A card starts with a blank line unless the nearest visible view before it is another card. */
+  private needsSpace(index: number): boolean {
+    const children = this.container.children;
+    for (let i = index - 1; i >= 0; i--) {
+      const c = children[i];
+      if (c instanceof AssistantMessageView && c.empty) continue;
+      return !(c instanceof ToolCardView);
+    }
+    return true;
+  }
 }
 
 /**
@@ -13,30 +237,11 @@ export interface TranscriptOptions {
  * so a replay draws exactly what the live session drew.
  */
 export function viewsForEvents(theme: Theme, events: readonly LoggedEvent[], options: TranscriptOptions): Component[] {
-  const views: Component[] = [];
-  let model: string | undefined;
-  for (const event of events) {
-    switch (event.type) {
-      case "session.started":
-        model = event.model;
-        break;
-      case "model.changed":
-        if (model !== undefined && model !== event.model) {
-          views.push(new NoticeView(theme, "info", `Model changed to ${modelLabel(event.model)}`));
-        }
-        model = event.model;
-        break;
-      case "user.message":
-        views.push(new UserMessageView(theme, event.text));
-        break;
-      case "assistant.message":
-        views.push(AssistantMessageView.fromEvent(theme, event, options));
-        break;
-      default:
-        break;
-    }
-  }
-  return views;
+  const container = new Container();
+  const builder = new TranscriptBuilder(theme, container, options);
+  for (const event of events) builder.logged(event);
+  builder.finishReplay();
+  return container.children;
 }
 
 /** Render a whole session to plain lines at a fixed width, without a live terminal. */

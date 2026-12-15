@@ -26,7 +26,16 @@ export function modelRef(model: Pick<ModelInfo, "provider" | "id">): string {
 
 export type Part =
   | { type: "text"; text: string }
-  | { type: "thinking"; text: string; redacted?: boolean };
+  | { type: "thinking"; text: string; redacted?: boolean }
+  | ToolCallPart;
+
+/** A tool call made by the model. `args` is the parsed JSON object of its arguments. */
+export interface ToolCallPart {
+  type: "toolCall";
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
 
 /**
  * A provider-native copy of a message. Kept so a later request to the same backend can
@@ -40,7 +49,15 @@ export interface NativeMessage {
 
 export type ConversationMessage =
   | { role: "user"; text: string }
-  | { role: "assistant"; parts: Part[]; native?: NativeMessage };
+  | { role: "assistant"; parts: Part[]; native?: NativeMessage }
+  | { role: "tool"; callId: string; name: string; content: string; isError: boolean };
+
+/** What the model is told about a tool: its name, what it does, and a JSON Schema of its arguments. */
+export interface ToolSchema {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
 
 export interface Usage {
   /** Uncached input tokens. */
@@ -69,12 +86,14 @@ export function promptTokens(u: Usage): number {
   return u.input + u.cacheRead + u.cacheWrite;
 }
 
-export type StopReason = "stop" | "length" | "aborted" | "error";
+export type StopReason = "stop" | "toolUse" | "length" | "aborted" | "error";
 
 export interface StreamRequest {
   model: ModelInfo;
   system: string;
   messages: ConversationMessage[];
+  /** Tools the model may call, in a fixed order. */
+  tools?: ToolSchema[];
   /** Stable per session; providers use it for prompt caching and request affinity. */
   sessionId: string;
   effort?: Effort;
@@ -93,6 +112,10 @@ export interface StreamResult {
 export type StreamEvent =
   | { type: "text"; delta: string }
   | { type: "thinking"; delta: string }
+  /** The model started writing a tool call; arguments are not complete yet. */
+  | { type: "toolcall.start"; id: string; name: string }
+  /** A tool call whose arguments are complete. Emitted before the reply ends, so the tool can start early. */
+  | { type: "toolcall"; call: ToolCallPart }
   | { type: "done"; result: StreamResult };
 
 export interface ModelProvider {

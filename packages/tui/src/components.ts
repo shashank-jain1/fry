@@ -1,8 +1,9 @@
-import type { EventOf, Part, StopReason, Usage } from "@fry/core";
-import { promptTokens } from "@fry/core";
+import type { EventOf, LoggedEvent, Part, PermissionMode, StopReason, Usage } from "@fry/core";
+import { addUsage, promptTokens, ZERO_USAGE } from "@fry/core";
 import { type Component, Markdown, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { formatCost, formatDuration, formatPercent, formatTokens, modelLabel } from "./format.js";
-import type { Theme } from "./theme.js";
+import type { Palette, Theme } from "./theme.js";
+import { gutter, plural, SPINNER, shellOutputLines } from "./tools.js";
 
 /** Pad or cut a styled line to exactly `width` columns. */
 function fit(line: string, width: number): string {
@@ -27,6 +28,37 @@ abstract class Cached implements Component {
   }
 }
 
+// ── attachments ─────────────────────────────────────────────────
+
+const ATTACHMENT_START = '\n\n<file path="';
+
+/** The block an `@path` mention adds to a message. `splitAttachments` reads it back. */
+export function attachmentBlock(path: string, content: string): string {
+  return `<file path="${path.replace(/"/g, "&quot;")}">\n${content.replace(/\n$/, "")}\n</file>`;
+}
+
+export interface Attachment {
+  path: string;
+  lines: number;
+}
+
+/**
+ * Split a logged user message into what the user typed and the files attached with `@path`,
+ * so the transcript shows the message as typed.
+ */
+export function splitAttachments(text: string): { text: string; files: Attachment[] } {
+  const start = text.indexOf(ATTACHMENT_START);
+  if (start < 0) return { text, files: [] };
+  const files: Attachment[] = [];
+  const blocks = text.slice(start + 2).split(/\n\n(?=<file path=")/);
+  for (const block of blocks) {
+    const m = /^<file path="([^"\n]*)">\n([\s\S]*)\n<\/file>$/.exec(block);
+    if (!m) return { text, files: [] };
+    files.push({ path: m[1]!.replace(/&quot;/g, '"'), lines: m[2] ? m[2].split("\n").length : 0 });
+  }
+  return { text: text.slice(0, start), files };
+}
+
 export class UserMessageView extends Cached {
   constructor(
     private readonly theme: Theme,
@@ -38,28 +70,35 @@ export class UserMessageView extends Cached {
   protected draw(width: number): string[] {
     const t = this.theme;
     const inner = Math.max(width - 4, 10);
-    const wrapped = this.text.split("\n").flatMap((line) => (line ? wrapTextWithAnsi(line, inner) : [""]));
+    const { text, files } = splitAttachments(this.text);
+    const wrapped = text.split("\n").flatMap((line) => (line ? wrapTextWithAnsi(line, inner) : [""]));
     const bg = (s: string) => t.style(fit(s, width), { bg: t.palette.userBg });
     return [
       "",
       ...wrapped.map((line, i) => bg(`${i === 0 ? t.fg("user", " › ", { bold: true }) : "   "}${t.fg("text", line)}`)),
+      ...files.map((f) => bg(`   ${t.fg("muted", `⎿ ${f.path}`)}${t.fg("faint", ` · ${plural(f.lines, "line")}`)}`)),
     ];
   }
 }
 
+/** The footer under the last reply of a turn: the whole turn's time, steps, tokens and cost. */
 export interface AssistantFooter {
   model: string;
   usage: Usage;
   durationMs: number;
-  stopReason: StopReason;
-  error?: string;
-  thinkingMs?: number;
+  /** Model calls in the turn. */
+  steps?: number;
+  toolCalls?: number;
 }
+
+/** What a finished reply needs from its `assistant.message` event. */
+export type AssistantResult = Pick<EventOf<"assistant.message">, "parts" | "stopReason" | "error" | "thinkingMs">;
 
 /**
  * One assistant reply. While streaming it shows the live tail of the model's thinking,
- * then the Markdown answer; when finished, a one-line footer with timing, tokens,
- * cache hits and cost.
+ * then the Markdown answer. Tool calls are drawn as separate cards. The last reply of a turn
+ * gets a one-line footer with timing, tokens, cache hits and cost for the whole turn; a reply
+ * that only called tools draws nothing at all.
  */
 export class AssistantMessageView implements Component {
   private thinking = "";
@@ -67,6 +106,7 @@ export class AssistantMessageView implements Component {
   private renderedText = "";
   private readonly markdown: Markdown;
   private footer?: AssistantFooter;
+  private stop?: { reason: StopReason; error?: string };
   private thinkingStarted?: number;
   private thinkingMs?: number;
   private cache?: { width: number; lines: string[] };
@@ -78,17 +118,17 @@ export class AssistantMessageView implements Component {
     this.markdown = new Markdown("", 0, 0, theme.markdown(), { color: (s) => theme.fg("text", s) });
   }
 
-  static fromEvent(theme: Theme, event: EventOf<"assistant.message">, options: { showThinking: () => boolean }): AssistantMessageView {
+  /** A finished reply. Pass the turn's footer for the last reply of a turn. */
+  static fromEvent(theme: Theme, event: AssistantResult, options: { showThinking: () => boolean }, footer?: AssistantFooter): AssistantMessageView {
     const view = new AssistantMessageView(theme, options);
-    view.load(event.parts);
-    view.finish(footerFromEvent(event));
+    view.finish(event, footer);
     return view;
   }
 
   private load(parts: Part[]): void {
     for (const part of parts) {
       if (part.type === "thinking") this.thinking += part.text;
-      else this.text += part.text;
+      else if (part.type === "text") this.text += part.text;
     }
   }
 
@@ -106,24 +146,28 @@ export class AssistantMessageView implements Component {
     this.invalidate();
   }
 
-  finish(footer: AssistantFooter, finalParts?: Part[]): void {
-    if (finalParts) {
-      // The provider's final message is authoritative; deltas may have been partial.
-      this.thinking = "";
-      this.text = "";
-      this.load(finalParts);
-    }
-    // The logged duration wins over the local estimate, so replays draw the same line.
-    if (footer.thinkingMs !== undefined) this.thinkingMs = footer.thinkingMs;
-    else if (this.thinkingStarted !== undefined && this.thinkingMs === undefined) {
-      this.thinkingMs = Math.round(performance.now() - this.thinkingStarted);
-    }
-    this.footer = footer;
+  /**
+   * The reply is complete. The logged parts replace what was streamed, and the logged
+   * thinking time replaces the local estimate, so a replay draws the same lines.
+   */
+  finish(result: AssistantResult, footer?: AssistantFooter): void {
+    this.thinking = "";
+    this.text = "";
+    this.load(result.parts);
+    this.thinkingMs = result.thinkingMs;
+    this.stop = { reason: result.stopReason, ...(result.error ? { error: result.error } : {}) };
+    if (footer) this.footer = footer;
+    else delete this.footer;
     this.invalidate();
   }
 
   get finished(): boolean {
-    return this.footer !== undefined;
+    return this.stop !== undefined;
+  }
+
+  /** True while the reply has nothing to show: no text, no thinking, no footer. */
+  get empty(): boolean {
+    return !this.thinking.trim() && !this.text.trim() && !this.footer && this.statusLine() === undefined;
   }
 
   render(width: number): string[] {
@@ -137,13 +181,28 @@ export class AssistantMessageView implements Component {
     this.cache = undefined;
   }
 
+  private statusLine(): string | undefined {
+    const t = this.theme;
+    switch (this.stop?.reason) {
+      case "error":
+        return `${t.fg("error", "✗", { bold: true })} ${t.fg("error", this.stop.error ?? "The request failed.")}`;
+      case "aborted":
+        return `${t.fg("warning", "■")} ${t.fg("warning", "Interrupted")}`;
+      case "length":
+        return `${t.fg("warning", "…")} ${t.fg("warning", "Stopped at the output limit")}`;
+      default:
+        return undefined;
+    }
+  }
+
   private draw(width: number): string[] {
+    if (this.empty) return [];
     const t = this.theme;
     const lines: string[] = [""];
     const inner = Math.max(width - 2, 10);
 
     if (this.thinking.trim()) {
-      const streamingThought = !this.footer && !this.text;
+      const streamingThought = !this.finished && !this.text.trim();
       if (streamingThought || this.options.showThinking()) {
         lines.push(`${t.fg("thinking", "✻", { bold: true })} ${t.fg("thinking", streamingThought ? "Thinking…" : "Thinking", { italic: true })}`);
         const wrapped = this.thinking.trim().split("\n").flatMap((l) => (l ? wrapTextWithAnsi(l, inner) : []));
@@ -155,7 +214,7 @@ export class AssistantMessageView implements Component {
       }
     }
 
-    if (this.text) {
+    if (this.text.trim()) {
       if (this.renderedText !== this.text) {
         // Parse once per frame, not once per delta.
         this.markdown.setText(this.text);
@@ -165,34 +224,55 @@ export class AssistantMessageView implements Component {
       body.forEach((l, i) => lines.push(`${i === 0 ? t.fg("accent", "●", { bold: true }) : " "} ${l}`));
     }
 
-    if (this.footer) {
-      const f = this.footer;
-      if (f.stopReason === "error") {
-        lines.push(`${t.fg("error", "✗", { bold: true })} ${t.fg("error", f.error ?? "The request failed.")}`);
-      } else if (f.stopReason === "aborted") {
-        lines.push(`${t.fg("warning", "■")} ${t.fg("warning", "Interrupted")}`);
-      } else if (f.stopReason === "length") {
-        lines.push(`${t.fg("warning", "…")} ${t.fg("warning", "Stopped at the output limit")}`);
-      }
-      lines.push(`  ${t.fg("faint", footerText(f))}`);
-    }
+    const status = this.statusLine();
+    if (status) lines.push(status);
+    if (this.footer) lines.push(`  ${t.fg("faint", footerText(this.footer))}`);
     return lines;
   }
 }
 
+/** A footer for one reply on its own. */
 export function footerFromEvent(event: EventOf<"assistant.message">): AssistantFooter {
-  return {
-    model: event.model,
-    usage: event.usage,
-    durationMs: event.durationMs,
-    stopReason: event.stopReason,
-    ...(event.error ? { error: event.error } : {}),
-    ...(event.thinkingMs !== undefined ? { thinkingMs: event.thinkingMs } : {}),
-  };
+  return { model: event.model, usage: event.usage, durationMs: event.durationMs, steps: 1, toolCalls: countToolCalls(event.parts) };
+}
+
+function countToolCalls(parts: readonly Part[]): number {
+  return parts.filter((p) => p.type === "toolCall").length;
+}
+
+/**
+ * Sum up the turn that ends with the reply at `finalIndex`: every reply since the last user
+ * message, their usage and tool calls, and the wall time from that message to this reply.
+ * Pure, so the live view and a replay draw the same footer.
+ */
+export function turnSummary(events: readonly LoggedEvent[], finalIndex: number): AssistantFooter | undefined {
+  const final = events[finalIndex];
+  if (final?.type !== "assistant.message") return undefined;
+  let start = -1;
+  for (let i = finalIndex - 1; i >= 0; i--) {
+    if (events[i]!.type === "user.message") {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return footerFromEvent(final);
+  let usage = ZERO_USAGE;
+  let steps = 0;
+  let toolCalls = 0;
+  for (let i = start + 1; i <= finalIndex; i++) {
+    const e = events[i]!;
+    if (e.type !== "assistant.message") continue;
+    usage = addUsage(usage, e.usage);
+    steps++;
+    toolCalls += countToolCalls(e.parts);
+  }
+  return { model: final.model, usage, durationMs: Math.max(0, final.ts - events[start]!.ts), steps, toolCalls };
 }
 
 function footerText(f: AssistantFooter): string {
   const parts = [modelLabel(f.model), formatDuration(f.durationMs)];
+  if (f.steps !== undefined && f.steps > 1) parts.push(plural(f.steps, "step"));
+  if (f.toolCalls) parts.push(plural(f.toolCalls, "tool call"));
   const prompt = promptTokens(f.usage);
   if (prompt + f.usage.output > 0) {
     parts.push(`${formatTokens(prompt)} in · ${formatTokens(f.usage.output)} out`);
@@ -226,12 +306,89 @@ export class NoticeView extends Cached {
   }
 }
 
-const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+// ── modes and shell commands ────────────────────────────────────
+
+/** Status-line colour for each permission mode. */
+export const MODE_COLORS: Record<PermissionMode, keyof Palette> = {
+  plan: "link",
+  ask: "muted",
+  "auto-edit": "warning",
+  full: "error",
+};
+
+export const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
+  plan: "read-only: no edits, only read-only commands",
+  ask: "asks before edits and commands",
+  "auto-edit": "edits files without asking; asks before commands",
+  full: "runs everything without asking",
+};
+
+export function modeBadge(t: Theme, mode: PermissionMode): string {
+  return t.fg(MODE_COLORS[mode] ?? "muted", `» ${mode}`, { bold: mode === "full" });
+}
+
+/** A permission mode change. Consecutive changes update one line instead of adding more. */
+export class ModeNoticeView extends Cached {
+  constructor(
+    private readonly theme: Theme,
+    private current: PermissionMode,
+  ) {
+    super();
+  }
+
+  get mode(): PermissionMode {
+    return this.current;
+  }
+
+  setMode(mode: PermissionMode): void {
+    if (mode === this.current) return;
+    this.current = mode;
+    this.invalidate();
+  }
+
+  protected draw(): string[] {
+    const t = this.theme;
+    const description = MODE_DESCRIPTIONS[this.current];
+    return ["", `${modeBadge(t, this.current)} ${t.fg("faint", `mode${description ? ` · ${description}` : ""}`)}`];
+  }
+}
+
+/** Output lines a `!command` shows in the transcript. */
+const SHELL_TAIL = 5;
+
+/** A command the user ran with "!": the command, the end of its output and a failing exit code. */
+export class ShellView extends Cached {
+  constructor(
+    private readonly theme: Theme,
+    private readonly command: string,
+    private readonly output: string,
+    private readonly exitCode: number | null,
+  ) {
+    super();
+  }
+
+  protected draw(): string[] {
+    const t = this.theme;
+    const ok = this.exitCode === 0;
+    const out = ["", ` ${t.fg("user", "!", { bold: true })} ${t.fg("text", this.command.replace(/\s+/g, " ").trim(), { bold: true })}`];
+    const lines = shellOutputLines(this.output);
+    const tail = lines.slice(-SHELL_TAIL);
+    const g = gutter(t);
+    if (lines.length > tail.length) out.push(g + t.fg("faint", `… ${plural(lines.length - tail.length, "earlier line")}`));
+    for (const l of tail) out.push(g + t.fg("muted", l));
+    if (!ok) out.push(g + t.fg("error", this.exitCode === null ? "failed" : `exit code ${this.exitCode}`));
+    return out;
+  }
+}
+
+// ── working indicator ───────────────────────────────────────────
+
 const VERBS = ["Frying", "Sizzling", "Searing", "Sautéing", "Crisping", "Simmering", "Flambéing", "Toasting", "Whisking", "Plating"];
 
 /**
  * The live "working" line: a spinner, a shimmering verb, elapsed time and a running token
- * estimate. Only this line changes between frames, so each tick repaints one row.
+ * estimate. It keeps running across the steps of a turn. Only this line changes between
+ * frames, so each tick repaints one row.
  */
 export class WorkingIndicator implements Component {
   private frame = 0;
@@ -239,18 +396,23 @@ export class WorkingIndicator implements Component {
   private chars = 0;
   private verb = VERBS[0]!;
   private phase: "waiting" | "thinking" | "writing" = "waiting";
+  private step = 0;
+  private interruptible = true;
   private queued: string[] = [];
   private active = false;
 
   constructor(private readonly theme: Theme) {}
 
-  start(): void {
+  /** Start the line. `verb` replaces the random cooking verb, e.g. "Running" for a shell command. */
+  start(verb?: string): void {
     this.active = true;
     this.started = performance.now();
     this.chars = 0;
     this.frame = 0;
+    this.step = 0;
     this.phase = "waiting";
-    this.verb = VERBS[Math.floor(Math.random() * VERBS.length)]!;
+    this.interruptible = verb === undefined;
+    this.verb = verb ?? VERBS[Math.floor(Math.random() * VERBS.length)]!;
   }
 
   stop(): void {
@@ -264,6 +426,12 @@ export class WorkingIndicator implements Component {
 
   tick(): void {
     this.frame++;
+  }
+
+  /** A new model call began. */
+  setStep(step: number): void {
+    this.step = step;
+    this.phase = "waiting";
   }
 
   progress(kind: "text" | "thinking", chars: number): void {
@@ -281,9 +449,11 @@ export class WorkingIndicator implements Component {
     const label = `${this.verb}…`;
     const sweep = (this.frame % (label.length + 8)) - 4;
     const elapsed = formatDuration(Math.round((performance.now() - this.started) / 100) * 100);
+    const step = this.step > 1 ? ` · step ${this.step}` : "";
     const tokens = this.chars > 0 ? ` · ↓ ${formatTokens(Math.round(this.chars / 4))} tokens` : "";
     const phase = this.phase === "thinking" ? " · thinking" : "";
-    const line = `${t.fg("accent", SPINNER[this.frame % SPINNER.length]!)} ${t.shimmer(label, sweep)} ${t.fg("faint", `(${elapsed}${tokens}${phase} · esc to interrupt)`)}`;
+    const esc = this.interruptible ? " · esc to interrupt" : "";
+    const line = `${t.fg("accent", SPINNER[this.frame % SPINNER.length]!)} ${t.shimmer(label, sweep)} ${t.fg("faint", `(${elapsed}${step}${tokens}${phase}${esc})`)}`;
     const out = ["", truncateToWidth(line, width)];
     for (const q of this.queued) out.push(truncateToWidth(`  ${t.fg("faint", "↳ queued:")} ${t.fg("muted", q.replace(/\s+/g, " "))}`, width));
     return out;
@@ -295,6 +465,7 @@ export class WorkingIndicator implements Component {
 export interface StatusInfo {
   model: string;
   effort?: string;
+  mode?: PermissionMode;
   contextTokens: number;
   contextWindow: number;
   cacheHitRate: number;
@@ -302,7 +473,7 @@ export interface StatusInfo {
   session: string;
 }
 
-/** The bottom line: model and effort on the left; context, cache and cost on the right. */
+/** The bottom line: model, effort and permission mode on the left; context, cache and cost on the right. */
 export class StatusBar extends Cached {
   private info?: StatusInfo;
 
@@ -319,7 +490,8 @@ export class StatusBar extends Cached {
     const t = this.theme;
     const i = this.info;
     if (!i) return [""];
-    const left = `${t.fg("accent", "◆")} ${t.fg("text", modelLabel(i.model))}${i.effort ? t.fg("faint", ` · ${i.effort}`) : ""}`;
+    const mode = i.mode ? `  ${modeBadge(t, i.mode)}` : "";
+    const left = `${t.fg("accent", "◆")} ${t.fg("text", modelLabel(i.model))}${i.effort ? t.fg("faint", ` · ${i.effort}`) : ""}${mode}`;
 
     const ratio = i.contextWindow > 0 ? Math.min(i.contextTokens / i.contextWindow, 1) : 0;
     const cells = 10;

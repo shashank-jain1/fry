@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type Effort,
@@ -7,13 +8,17 @@ import {
   fryPaths,
   type ModelInfo,
   modelRef,
+  PERMISSION_MODES,
+  type PermissionMode,
+  Redactor,
   Session,
   type SessionOptions,
   shortId,
 } from "@fry/core";
 import { DEFAULT_MODEL_ORDER, MODEL_ALIASES, PiProvider } from "@fry/providers";
 import { ChatApp, modelLabel, ProcessTerminal, relativeTime, renderTranscript, Theme } from "@fry/tui";
-import { loadConfig } from "./config.js";
+import { AuthStore, KEY_PROVIDERS, maskKey, readSecret } from "./auth.js";
+import { loadConfig, withProjectSettings } from "./config.js";
 
 const USAGE = `fry ${FRY_VERSION} — coding agent and personal assistant
 
@@ -25,16 +30,21 @@ Usage
   fry sessions              List recent sessions in this directory (--all for every directory)
   fry replay [id]           Print a session transcript from the log (default: most recent)
   fry models                List models and whether their API key is set
+  fry auth set <provider>   Save an API key (anthropic, google, openai, openrouter)
+  fry auth list             Show saved keys
+  fry auth remove <provider>
 
 Options
   -m, --model <name>        Model, e.g. sonnet, opus, gemini, anthropic/claude-sonnet-5-5, demo
   -e, --effort <level>      Reasoning effort: off, low, medium, high, max
+      --mode <mode>         Permissions: ask (default), auto-edit, full, plan
       --json                With -p, print events as JSON lines
   -h, --help                Show this help
   -v, --version             Show the version
 
-Keys come from the environment: ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY.
-With no key, Fry starts with an offline demo model.`;
+Keys come from the environment (ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY,
+OPENROUTER_API_KEY) or from \`fry auth set\`. With no key, Fry uses an offline demo model.
+With -p, calls that would need approval are refused unless --mode or a rule allows them.`;
 
 const EFFORTS = new Set(["off", "low", "medium", "high", "max"]);
 
@@ -47,6 +57,7 @@ async function main(): Promise<number> {
       print: { type: "boolean", short: "p" },
       continue: { type: "boolean", short: "c" },
       resume: { type: "string", short: "r" },
+      mode: { type: "string" },
       json: { type: "boolean" },
       all: { type: "boolean" },
       help: { type: "boolean", short: "h" },
@@ -58,11 +69,14 @@ async function main(): Promise<number> {
   if (values.version) return print(FRY_VERSION);
 
   const paths = fryPaths();
-  const config = loadConfig(paths.config);
   const cwd = process.cwd();
-  const provider = new PiProvider({ version: FRY_VERSION });
-  const log = new EventLog(paths.db);
   const [command, ...rest] = positionals;
+  const auth = new AuthStore(paths.config);
+  if (command === "auth") return await authCommand(auth, rest);
+
+  const { config, ignored } = withProjectSettings(loadConfig(paths.config), cwd);
+  const provider = new PiProvider({ version: FRY_VERSION, apiKey: (p) => auth.get(p) });
+  const log = new EventLog(paths.db);
 
   try {
     if (command === "sessions") return listSessions(log, values.all ? undefined : cwd);
@@ -73,15 +87,28 @@ async function main(): Promise<number> {
     if (effortArg && !EFFORTS.has(effortArg)) return fail(`--effort must be one of: ${[...EFFORTS].join(", ")}`);
     const effort = effortArg as Effort | undefined;
 
-    const { model, notice } = await chooseModel(provider, values.model ?? config.model);
-    if (!model) return fail(notice ?? "No model available.");
+    const modeArg = values.mode ?? config.mode;
+    if (modeArg && !PERMISSION_MODES.includes(modeArg as PermissionMode)) return fail(`--mode must be one of: ${PERMISSION_MODES.join(", ")}`);
+    const mode = modeArg as PermissionMode | undefined;
+
+    const chosen = await chooseModel(provider, values.model ?? config.model);
+    const { model } = chosen;
+    if (!model) return fail(chosen.notice ?? "No model available.");
+    const notices = [chosen.notice, ignored.length > 0 ? `Ignored from .fry/settings.json until workspace trust exists: ${ignored.join(", ")}.` : undefined].filter(Boolean);
+    const notice = notices.length > 0 ? notices.join(" ") : undefined;
 
     const base: Omit<SessionOptions, "model"> = {
       log,
       provider,
       cwd,
       version: FRY_VERSION,
+      configDir: paths.config,
+      spillRoot: join(paths.data, "spill"),
+      redactor: new Redactor(process.env, auth.values()),
       ...(effort ? { effort } : {}),
+      ...(mode ? { mode } : {}),
+      ...(config.permissions ? { rules: config.permissions } : {}),
+      ...(config.maxSteps ? { maxSteps: config.maxSteps } : {}),
       ...(config.cacheRetention ? { cacheRetention: config.cacheRetention } : {}),
     };
     const newSession = (m: ModelInfo) => Session.create({ ...base, model: m });
@@ -131,7 +158,7 @@ async function chooseModel(provider: PiProvider, wanted: string | undefined): Pr
     const model = provider.resolveModel(wanted);
     if (!model) return { notice: `Unknown model "${wanted}". Run \`fry models\` to see the options.` };
     if (!(await provider.isConfigured(model))) {
-      return { notice: `${modelRef(model)} needs an API key for ${model.provider}. Set it in your environment, or use --model demo.` };
+      return { notice: `${modelRef(model)} needs an API key for ${model.provider}. Run \`fry auth set ${model.provider}\`, or use --model demo.` };
     }
     return { model };
   }
@@ -141,33 +168,121 @@ async function chooseModel(provider: PiProvider, wanted: string | undefined): Pr
   }
   return {
     model: provider.resolveModel("demo")!,
-    notice: "No API key found, so this is the offline demo model. Set ANTHROPIC_API_KEY or GEMINI_API_KEY to use a real one.",
+    notice: "No API key found, so this is the offline demo model. Run `fry auth set anthropic` (or google) to use a real one.",
   };
 }
 
-/** One reply to stdout, for scripts and pipes. Text by default, every event as JSON with --json. */
+/**
+ * One reply to stdout, for scripts and pipes. The reply text goes to stdout; tool activity
+ * and errors go to stderr. With --json, every event goes to stdout as a JSON line.
+ * Nobody can answer an approval prompt here, so such calls are refused with an explanation.
+ */
 async function headless(session: Session, text: string, json: boolean): Promise<number> {
   let failed = false;
   let endedWithNewline = true;
+  let wroteText = false;
   session.subscribe((event) => {
-    if (json) {
-      process.stdout.write(`${JSON.stringify(event)}\n`);
-    } else if (event.type === "assistant.delta" && event.kind === "text") {
-      process.stdout.write(event.text);
-      endedWithNewline = event.text.endsWith("\n");
-    }
-    if (event.type === "assistant.message" && event.stopReason === "error") {
-      failed = true;
-      process.stderr.write(`\nfry: ${event.error ?? "the request failed"}\n`);
+    if (json) process.stdout.write(`${JSON.stringify(event)}\n`);
+    switch (event.type) {
+      case "assistant.delta":
+        if (!json && event.kind === "text") {
+          process.stdout.write(event.text);
+          endedWithNewline = event.text.endsWith("\n");
+          wroteText = true;
+        }
+        break;
+      case "assistant.message":
+        if (!json && wroteText && !endedWithNewline) {
+          process.stdout.write("\n");
+          endedWithNewline = true;
+        }
+        if (event.stopReason === "error") {
+          failed = true;
+          process.stderr.write(`fry: ${event.error ?? "the request failed"}\n`);
+        }
+        break;
+      case "tool.started":
+        if (!json) process.stderr.write(`· ${event.call.name} ${toolLabel(event.call.args)}\n`);
+        break;
+      case "tool.result":
+        if (!json && event.isError) process.stderr.write(`  ✗ ${firstLine(event.content)}\n`);
+        break;
+      case "permission.requested":
+        session.respond(event.request.callId, {
+          decision: "deny",
+          feedback: "Fry is running non-interactively, so nobody can approve this. Do what you can without it, and say what still needs to be done.",
+        });
+        process.stderr.write(`  ✗ needs approval, refused in non-interactive mode: ${event.request.title} (use --mode or an allow rule such as ${event.request.suggestedRule})\n`);
+        break;
+      case "notice":
+        process.stderr.write(`fry: ${event.text}\n`);
+        break;
+      default:
+        break;
     }
   });
   const onSigint = () => session.abort();
   process.once("SIGINT", onSigint);
+  // A reader that stops early (`fry -p … | head`) closes the pipe: stop quietly, not with a crash.
+  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE") throw error;
+    session.abort();
+    process.exit(0);
+  });
   await session.prompt(text);
   process.off("SIGINT", onSigint);
   if (!json && !endedWithNewline) process.stdout.write("\n");
   session.close();
   return failed ? 1 : 0;
+}
+
+function toolLabel(args: Record<string, unknown>): string {
+  const value = args.command ?? args.path ?? args.pattern ?? (Array.isArray(args.todos) ? `${args.todos.length} items` : "");
+  return firstLine(String(value)).slice(0, 100);
+}
+
+function firstLine(text: string): string {
+  return text.split("\n", 1)[0] ?? "";
+}
+
+async function authCommand(auth: AuthStore, args: string[]): Promise<number> {
+  const [action, providerArg] = args;
+  const provider = providerArg === "gemini" ? "google" : providerArg;
+  const known = Object.keys(KEY_PROVIDERS).join(", ");
+  switch (action) {
+    case "set": {
+      if (!provider || !KEY_PROVIDERS[provider]) return fail(`Usage: fry auth set <provider>, where provider is one of: ${known}`);
+      let key: string;
+      try {
+        key = await readSecret(`API key for ${provider} (input hidden): `);
+      } catch {
+        return fail("Cancelled.");
+      }
+      if (!key) return fail("No key entered; nothing saved.");
+      if (/\s/.test(key)) return fail("That key contains spaces; nothing saved.");
+      auth.set(provider, key);
+      print(`Saved the ${provider} key (${maskKey(key)}) to ${auth.path}, readable only by you.`);
+      if (process.env[KEY_PROVIDERS[provider]!]) print(`Note: ${KEY_PROVIDERS[provider]} is set in your environment and takes priority.`);
+      return 0;
+    }
+    case "list":
+    case undefined: {
+      const t = new Theme();
+      for (const [p, envVar] of Object.entries(KEY_PROVIDERS)) {
+        const stored = auth.get(p);
+        const env = process.env[envVar];
+        const state = env ? t.fg("success", `✓ from ${envVar}`) : stored ? t.fg("success", `✓ saved ${maskKey(stored)}`) : t.fg("faint", "· not set");
+        print(`  ${p.padEnd(11)} ${state}`);
+      }
+      return 0;
+    }
+    case "remove": {
+      if (!provider) return fail(`Usage: fry auth remove <provider>, where provider is one of: ${known}`);
+      return auth.remove(provider) ? print(`Removed the saved ${provider} key.`) : fail(`No saved key for ${provider}.`);
+    }
+    default:
+      return fail("Usage: fry auth set <provider> | fry auth list | fry auth remove <provider>");
+  }
 }
 
 function listSessions(log: EventLog, cwd: string | undefined): number {

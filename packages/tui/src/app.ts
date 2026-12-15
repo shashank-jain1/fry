@@ -1,15 +1,22 @@
+import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
   type Effort,
   type EventLog,
+  type LoggedEvent,
   type ModelInfo,
   type ModelProvider,
   modelRef,
+  PERMISSION_MODES,
+  type PermissionMode,
+  type PermissionRequest,
   type Session,
   type SessionEvent,
   shortId,
 } from "@fry/core";
 import {
   CombinedAutocompleteProvider,
+  type Component,
   Container,
   Editor,
   Key,
@@ -21,11 +28,13 @@ import {
   type TUI,
   TuiMainScreen,
 } from "@earendil-works/pi-tui";
+import { type ApprovalAnswer, ApprovalPanel } from "./approval.js";
 import { Banner } from "./banner.js";
-import { AssistantMessageView, footerFromEvent, type NoticeLevel, NoticeView, StatusBar, UserMessageView, WorkingIndicator } from "./components.js";
+import { attachmentBlock, MODE_DESCRIPTIONS, modeBadge, type NoticeLevel, NoticeView, StatusBar, splitAttachments, WorkingIndicator } from "./components.js";
 import { formatCost, formatPercent, formatTokens, modelLabel, relativeTime, shortenPath } from "./format.js";
 import { Theme } from "./theme.js";
-import { viewsForEvents } from "./transcript.js";
+import { TodoPanel, todoLine } from "./todos.js";
+import { TranscriptBuilder } from "./transcript.js";
 
 export interface ChatAppOptions {
   terminal: Terminal;
@@ -41,7 +50,12 @@ export interface ChatAppOptions {
   /** Shown under the banner, e.g. "no API key found: using the demo model". */
   notice?: string;
   theme?: Theme;
+  /** Keys that would approve a tool call are ignored this long after the prompt appears. */
+  approvalDelayMs?: number;
 }
+
+/** What /init asks the model to do. */
+const INIT_PROMPT = `Look through this project and write an AGENTS.md file at its root for future coding agents. Cover: what the project is, how it is laid out, how to build, test and lint it (the exact commands), code style and conventions you can see, and anything surprising. Keep it short and factual, under about 80 lines; do not invent anything you cannot confirm from the files. If an AGENTS.md or CLAUDE.md already exists, read it and improve it instead of starting over.`;
 
 const EFFORTS: Effort[] = ["off", "low", "medium", "high", "max"];
 
@@ -52,6 +66,9 @@ const COMMANDS = [
   { name: "new", description: "Start a new session" },
   { name: "sessions", description: "Open a recent session" },
   { name: "usage", description: "Tokens, cache and cost for this session" },
+  { name: "mode", description: "Permission mode: ask, auto-edit, full, plan", argumentHint: "<mode>" },
+  { name: "todos", description: "Show the task list" },
+  { name: "init", description: "Write an AGENTS.md describing this project" },
   { name: "thinking", description: "Show or hide the model's thinking" },
   { name: "exit", description: "Quit Fry" },
 ];
@@ -64,11 +81,16 @@ export class ChatApp {
   private readonly banner: Banner;
   private readonly transcript = new Container();
   private readonly working: WorkingIndicator;
+  private readonly todos: TodoPanel;
+  /** Holds the editor, or the approval panel while a tool call waits for approval. */
+  private readonly inputSlot = new Container();
   private readonly editor: Editor;
+  private readonly approval: ApprovalPanel;
   private readonly status: StatusBar;
   private session: Session;
+  private builder: TranscriptBuilder;
+  private approvals: PermissionRequest[] = [];
   private unsubscribe?: () => void;
-  private current?: AssistantMessageView;
   private ticker?: NodeJS.Timeout;
   private overlay?: OverlayHandle;
   private showThinking = false;
@@ -88,18 +110,24 @@ export class ChatApp {
       ...(opts.notice ? { notice: opts.notice } : {}),
     });
     this.working = new WorkingIndicator(this.theme);
+    this.todos = new TodoPanel(this.theme);
     this.status = new StatusBar(this.theme);
+    this.builder = this.newBuilder();
     this.editor = new Editor(this.tui, {
       borderColor: (s) => this.theme.fg("faint", s),
       selectList: this.theme.selectList(),
     }, { paddingX: 1 });
     this.editor.setAutocompleteProvider(new CombinedAutocompleteProvider(COMMANDS, opts.cwd));
     this.editor.onSubmit = (text) => this.submit(text);
+    this.approval = new ApprovalPanel(this.theme, { armDelayMs: opts.approvalDelayMs ?? 300 });
+    this.approval.onDecision = (callId, answer) => this.decide(callId, answer);
+    this.inputSlot.addChild(this.editor);
 
     this.tui.addChild(this.banner);
     this.tui.addChild(this.transcript);
     this.tui.addChild(this.working);
-    this.tui.addChild(this.editor);
+    this.tui.addChild(this.todos);
+    this.tui.addChild(this.inputSlot);
     this.tui.addChild(this.status);
     this.tui.setFocus(this.editor);
     this.tui.addInputListener((data) => this.handleKey(data));
@@ -124,7 +152,11 @@ export class ChatApp {
     });
   }
 
-  /** Submit text as if typed. Used by tests and by `fry "prompt"` to send a first message. */
+  /**
+   * Submit text as if typed. Used by tests and by `fry "prompt"` to send a first message.
+   * "/name" runs a command, "!command" runs a shell command without the model, and each
+   * "@path" naming a file in the working directory attaches that file to the message.
+   */
   submit(text: string): void {
     const trimmed = text.trim();
     if (!trimmed) return;
@@ -133,12 +165,15 @@ export class ChatApp {
       void this.command(trimmed);
       return;
     }
-    void this.session.prompt(trimmed);
+    if (trimmed.startsWith("!")) {
+      void this.shell(trimmed.slice(1));
+      return;
+    }
+    void this.session.prompt(this.withAttachments(trimmed));
   }
 
   stop(): void {
-    if (this.ticker) clearInterval(this.ticker);
-    this.ticker = undefined;
+    this.stopTicker();
     this.unsubscribe?.();
     this.session.close();
     this.tui.stop();
@@ -147,14 +182,20 @@ export class ChatApp {
 
   // ── session wiring ─────────────────────────────────────────────
 
+  private newBuilder(): TranscriptBuilder {
+    return new TranscriptBuilder(this.theme, this.transcript, { showThinking: () => this.showThinking });
+  }
+
   private attach(session: Session): void {
     this.unsubscribe?.();
     this.session = session;
-    this.current = undefined;
     this.transcript.clear();
-    for (const view of viewsForEvents(this.theme, session.events(), { showThinking: () => this.showThinking })) {
-      this.transcript.addChild(view);
-    }
+    this.builder = this.newBuilder();
+    for (const event of session.events()) this.builder.logged(event);
+    this.builder.finishReplay();
+    this.approvals = [...(session.pendingApprovals ?? [])];
+    this.syncInput();
+    this.updateTodos();
     this.banner.update({ model: modelLabel(modelRef(session.model)), session: shortId(session.id) });
     this.unsubscribe = session.subscribe((event) => this.onEvent(event));
     this.refreshStatus();
@@ -163,40 +204,69 @@ export class ChatApp {
   }
 
   private onEvent(event: SessionEvent): void {
+    // Every logged event goes to the same builder a replay uses, so both draw the same lines.
+    if (isLogged(event)) this.builder.logged(event);
     switch (event.type) {
       case "user.message":
-        this.transcript.addChild(new UserMessageView(this.theme, event.text));
-        this.working.setQueued(this.session.queued);
+        this.working.setQueued(this.queuedTexts());
         this.setTitle();
         break;
       case "assistant.started":
-        this.current = new AssistantMessageView(this.theme, { showThinking: () => this.showThinking });
-        this.transcript.addChild(this.current);
-        this.working.start();
+        this.builder.assistantStarted();
+        // One indicator for the whole turn: it keeps its clock across steps.
+        if (!this.working.running) this.working.start();
         this.startTicker();
         break;
       case "assistant.delta":
-        if (event.kind === "text") this.current?.appendText(event.text);
-        else this.current?.appendThinking(event.text);
+        this.builder.assistantDelta(event.kind, event.text);
         this.working.progress(event.kind, event.text.length);
         break;
-      case "assistant.message": {
-        if (this.current) this.current.finish(footerFromEvent(event), event.parts);
-        else this.transcript.addChild(AssistantMessageView.fromEvent(this.theme, event, { showThinking: () => this.showThinking }));
-        this.current = undefined;
+      case "assistant.message":
         this.refreshStatus();
         break;
-      }
+      case "turn.step":
+        this.working.setStep(event.step);
+        break;
+      case "tool.pending":
+        this.builder.toolPending(event.callId, event.name);
+        this.startTicker();
+        break;
+      case "tool.started":
+        this.builder.toolStarted(event.call);
+        this.startTicker();
+        break;
+      case "tool.progress":
+        this.builder.toolProgress(event.callId, event.text);
+        break;
+      case "tool.result":
+        if (event.name === "todo") this.updateTodos();
+        break;
+      case "permission.requested":
+        if (!this.approvals.some((r) => r.callId === event.request.callId)) this.approvals.push(event.request);
+        this.builder.awaitingApproval(event.request.callId, true);
+        this.syncInput();
+        break;
+      case "permission.resolved":
+        this.removeApproval(event.callId);
+        break;
       case "turn.queued":
-        this.working.setQueued(this.session.queued);
+        this.working.setQueued(this.queuedTexts());
         break;
       case "turn.idle":
         this.working.stop();
         this.stopTicker();
+        if (this.approvals.length > 0) {
+          this.approvals = [];
+          this.syncInput();
+        }
+        this.updateTodos();
         this.refreshStatus();
         break;
       case "model.changed":
         this.banner.update({ model: modelLabel(event.model) });
+        this.refreshStatus();
+        break;
+      case "mode.changed":
         this.refreshStatus();
         break;
       default:
@@ -205,12 +275,25 @@ export class ChatApp {
     this.tui.requestRender();
   }
 
+  /** Waiting messages as typed, without attached files. */
+  private queuedTexts(): string[] {
+    return this.session.queued.map((q) => splitAttachments(q).text);
+  }
+
   private startTicker(): void {
     if (this.ticker) return;
     this.ticker = setInterval(() => {
       this.working.tick();
+      this.builder.tick(this.transcriptView());
       this.tui.requestRender();
     }, 80);
+  }
+
+  /** The terminal width, and how many transcript lines fit on screen above the live area. */
+  private transcriptView(): { width: number; rows: number } {
+    const { columns: width, rows } = this.tui.terminal;
+    const below = [this.working, this.todos, this.inputSlot, this.status].reduce((n, c) => n + c.render(width).length, 0);
+    return { width, rows: Math.max(0, rows - below) };
   }
 
   private stopTicker(): void {
@@ -223,12 +306,17 @@ export class ChatApp {
     this.status.update({
       model: modelRef(this.session.model),
       ...(this.session.effort ? { effort: this.session.effort } : {}),
+      ...(this.session.mode ? { mode: this.session.mode } : {}),
       contextTokens: stats.contextTokens,
       contextWindow: this.session.model.contextWindow,
       cacheHitRate: stats.cacheHitRate,
       cost: stats.total.cost,
       session: shortId(this.session.id),
     });
+  }
+
+  private updateTodos(): void {
+    this.todos.update(this.session.todos ?? [], this.session.busy);
   }
 
   private setTitle(): void {
@@ -241,13 +329,103 @@ export class ChatApp {
     this.tui.requestRender();
   }
 
-  // ── keys ───────────────────────────────────────────────────────
+  // ── approvals ──────────────────────────────────────────────────
+
+  private decide(callId: string, answer: ApprovalAnswer): void {
+    this.session.respond(callId, answer);
+    this.removeApproval(callId);
+  }
+
+  private removeApproval(callId: string): void {
+    this.builder.awaitingApproval(callId, false);
+    const before = this.approvals.length;
+    this.approvals = this.approvals.filter((r) => r.callId !== callId);
+    if (this.approvals.length !== before) this.syncInput();
+  }
+
+  /** Show the first waiting approval in place of the editor, or the editor when none wait. */
+  private syncInput(): void {
+    const next = this.approvals[0];
+    if (next) this.approval.show(next, { index: 1, total: this.approvals.length });
+    else this.approval.clear();
+    const target: Component = next ? this.approval : this.editor;
+    if (this.inputSlot.children[0] !== target) {
+      this.inputSlot.clear();
+      this.inputSlot.addChild(target);
+      if (!this.overlay) this.tui.setFocus(target);
+    }
+    this.tui.requestRender();
+  }
+
+  private focusInput(): void {
+    this.tui.setFocus(this.inputSlot.children[0] ?? this.editor);
+  }
+
+  // ── input ──────────────────────────────────────────────────────
+
+  private async shell(command: string): Promise<void> {
+    const cmd = command.trim();
+    if (!cmd) return this.notice("info", "Type a command after !, for example !git status");
+    const own = !this.working.running;
+    if (own) {
+      this.working.start("Running");
+      this.startTicker();
+      this.tui.requestRender();
+    }
+    try {
+      await this.session.runShell(cmd);
+    } catch (error) {
+      this.notice("error", `The command could not run: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      if (own && !this.session.busy) {
+        this.working.stop();
+        this.stopTicker();
+      }
+      this.tui.requestRender();
+    }
+  }
+
+  /** Append the files named by "@path" mentions. The transcript still shows the message as typed. */
+  private withAttachments(text: string): string {
+    const blocks: string[] = [];
+    const seen = new Set<string>();
+    for (const m of text.matchAll(/(?:^|\s)@(?:"([^"]+)"|(\S+))/g)) {
+      const token = m[1] ?? m[2] ?? "";
+      const candidates = m[1] ? [token] : [token, token.replace(/[.,;:!?)\]}'"]+$/, "")];
+      for (const candidate of candidates) {
+        if (!candidate) continue;
+        const file = readAttachment(this.opts.cwd, candidate);
+        if (!file) continue;
+        if (!seen.has(file.path)) {
+          seen.add(file.path);
+          blocks.push(file.block);
+        }
+        break;
+      }
+    }
+    return blocks.length > 0 ? `${text}\n\n${blocks.join("\n\n")}` : text;
+  }
+
+  private cycleMode(): void {
+    const modes = PERMISSION_MODES;
+    const next = modes[(modes.indexOf(this.session.mode) + 1) % modes.length];
+    if (next) this.session.setMode(next);
+  }
 
   private handleKey(data: string): { consume: boolean } | undefined {
     if (this.overlay) return undefined;
-    if (matchesKey(data, Key.escape) && this.session.busy) {
-      this.session.abort();
+    if (matchesKey(data, Key.shift("tab"))) {
+      this.cycleMode();
       return { consume: true };
+    }
+    if (matchesKey(data, Key.escape)) {
+      // With an approval on screen, esc belongs to the panel: it denies, or leaves the feedback input.
+      if (this.approvals.length > 0) return undefined;
+      if (this.session.busy) {
+        this.session.abort();
+        return { consume: true };
+      }
+      return undefined;
     }
     if (matchesKey(data, Key.ctrl("c"))) {
       if (this.session.busy) {
@@ -262,7 +440,7 @@ export class ChatApp {
       }
       return { consume: true };
     }
-    if (matchesKey(data, Key.ctrl("d")) && this.editor.getText().length === 0) {
+    if (matchesKey(data, Key.ctrl("d")) && this.inputSlot.children[0] === this.editor && this.editor.getText().length === 0) {
       this.stop();
       return { consume: true };
     }
@@ -298,6 +476,13 @@ export class ChatApp {
         return arg ? this.selectModel(arg) : this.pickModel();
       case "sessions":
         return this.pickSession();
+      case "mode":
+        return this.setMode(arg);
+      case "todos":
+        return this.showTodos();
+      case "init":
+        void this.session.prompt(INIT_PROMPT);
+        return;
       default:
         return this.notice("warning", `Unknown command /${name}. Type /help for the list.`);
     }
@@ -317,8 +502,30 @@ export class ChatApp {
     if (!(await this.opts.provider.isConfigured(model))) {
       return this.notice("warning", `${modelRef(model)} needs an API key. Set it in your environment and restart Fry.`);
     }
+    if (modelRef(model) === modelRef(this.session.model)) return this.notice("info", `Already using ${modelRef(model)}.`);
+    // The model.changed event draws its own line in the transcript.
     this.session.setModel(model);
-    this.notice("success", `Model set to ${modelRef(model)}.`);
+  }
+
+  private setMode(arg: string): void {
+    const mode = this.session.mode;
+    if (!arg) {
+      const rows = PERMISSION_MODES.map(
+        (m) => `${modeBadge(this.theme, m)}${" ".repeat(Math.max(1, 11 - m.length))}${this.theme.fg("muted", MODE_DESCRIPTIONS[m])}${m === mode ? this.theme.fg("faint", "  (current)") : ""}`,
+      );
+      return this.notice("info", [`Mode is ${mode}. Shift+Tab cycles modes, or /mode <name>.`, ...rows].join("\n"));
+    }
+    if (!PERMISSION_MODES.includes(arg as PermissionMode)) return this.notice("warning", `Mode must be one of: ${PERMISSION_MODES.join(", ")}.`);
+    if (arg === mode) return this.notice("info", `Already in ${mode} mode.`);
+    // The mode.changed event draws its own line in the transcript.
+    this.session.setMode(arg as PermissionMode);
+  }
+
+  private showTodos(): void {
+    const todos = this.session.todos ?? [];
+    if (todos.length === 0) return this.notice("info", "No tasks yet. Fry keeps a task list for work with several steps.");
+    const done = todos.filter((t) => t.status === "completed").length;
+    this.notice("info", [`Tasks · ${done} of ${todos.length} done`, ...todos.map((t) => todoLine(this.theme, t))].join("\n"));
   }
 
   private async pickModel(): Promise<void> {
@@ -362,7 +569,7 @@ export class ChatApp {
     const close = () => {
       this.overlay?.hide();
       this.overlay = undefined;
-      this.tui.setFocus(this.editor);
+      this.focusInput();
       this.tui.requestRender();
     };
     list.onSelect = (item) => {
@@ -417,7 +624,55 @@ function helpText(t: Theme): string {
     `${t.fg("accent", "esc".padEnd(11))} interrupt the reply (work so far is kept)`,
     `${t.fg("accent", "ctrl+c".padEnd(11))} interrupt, clear the input, or press twice to quit`,
     `${t.fg("accent", "tab".padEnd(11))} complete commands and file paths`,
+    `${t.fg("accent", "shift+tab".padEnd(11))} cycle the permission mode: ${PERMISSION_MODES.join(" → ")}`,
     "",
-    "Typing while Fry works queues your message; it runs when the current reply ends.",
+    t.bold("Input"),
+    `${t.fg("accent", "!command".padEnd(11))} run a shell command yourself; its output goes to Fry with your next message`,
+    `${t.fg("accent", "@path".padEnd(11))} attach a file from this folder to your message`,
+    "",
+    "Typing while Fry works sends your message at the next step.",
   ].join("\n");
+}
+
+function isLogged(event: SessionEvent): event is LoggedEvent {
+  return "seq" in event;
+}
+
+/** Files larger than this are cut when attached with "@". */
+const MAX_ATTACHMENT_BYTES = 100 * 1024;
+
+/** Read a file named by an "@" mention: it must be a text file inside `cwd`. */
+function readAttachment(cwd: string, token: string): { path: string; block: string } | undefined {
+  const abs = resolve(cwd, token);
+  const rel = relative(cwd, abs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+  let size: number;
+  try {
+    const stat = statSync(abs);
+    if (!stat.isFile()) return undefined;
+    size = stat.size;
+  } catch {
+    return undefined;
+  }
+  let bytes: Buffer;
+  try {
+    const fd = openSync(abs, "r");
+    try {
+      const buffer = Buffer.alloc(Math.min(size, MAX_ATTACHMENT_BYTES));
+      bytes = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+  if (bytes.subarray(0, 8192).includes(0)) return undefined;
+  let text = bytes.toString("utf8");
+  if (size > MAX_ATTACHMENT_BYTES) {
+    const cut = text.lastIndexOf("\n");
+    if (cut > 0) text = text.slice(0, cut);
+    text += `\n… (cut: the first ${Math.round(MAX_ATTACHMENT_BYTES / 1024)} KB of ${Math.round(size / 1024)} KB)`;
+  }
+  const path = rel.split(sep).join("/");
+  return { path, block: attachmentBlock(path, text) };
 }

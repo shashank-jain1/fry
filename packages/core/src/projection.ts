@@ -1,4 +1,5 @@
 import type { LoggedEvent } from "./events.js";
+import { renderInstructions } from "./instructions.js";
 import { addUsage, type ConversationMessage, promptTokens, type Usage, ZERO_USAGE } from "./provider.js";
 
 /** Render an environment snapshot as the user-role note the model sees. */
@@ -15,34 +16,50 @@ export function renderSnapshot(values: Record<string, string>): string {
  *   so a changed date or directory never invalidates the cached prefix.
  * - Failed responses with no content are dropped, and the user turns around them merged.
  */
-export function projectConversation(events: readonly LoggedEvent[]): ConversationMessage[] {
+export function projectConversation(events: readonly LoggedEvent[], cwd = ""): ConversationMessage[] {
   const out: ConversationMessage[] = [];
-  let pendingNote: string | undefined;
+  // Notes that ride on the next user message, in the order they were recorded.
+  let notes: string[] = [];
 
   for (const event of events) {
     switch (event.type) {
       case "context.snapshot":
-        pendingNote = renderSnapshot(event.values);
+        notes = notes.filter((n) => !n.startsWith("<environment>"));
+        notes.push(renderSnapshot(event.values));
+        break;
+      case "context.instructions":
+        if (event.files.length > 0) notes.unshift(renderInstructions(event.files, cwd));
+        break;
+      case "user.shell":
+        notes.push(renderShell(event.command, event.output, event.exitCode));
         break;
       case "user.message": {
-        const text = pendingNote ? `${pendingNote}\n\n${event.text}` : event.text;
-        pendingNote = undefined;
+        const text = notes.length > 0 ? `${notes.join("\n\n")}\n\n${event.text}` : event.text;
+        notes = [];
         const last = out.at(-1);
         if (last?.role === "user") last.text = `${last.text}\n\n${text}`;
         else out.push({ role: "user", text });
         break;
       }
       case "assistant.message": {
-        const parts = event.parts.filter((p) => p.text.length > 0 || (p.type === "thinking" && p.redacted));
+        const parts = event.parts.filter((p) => p.type === "toolCall" || p.text.length > 0 || (p.type === "thinking" && p.redacted));
         if (parts.length === 0) break;
         out.push({ role: "assistant", parts, ...(event.native ? { native: event.native } : {}) });
         break;
       }
+      case "tool.result":
+        out.push({ role: "tool", callId: event.callId, name: event.name, content: event.content, isError: event.isError });
+        break;
       default:
         break;
     }
   }
   return out;
+}
+
+function renderShell(command: string, output: string, exitCode: number | null): string {
+  const status = exitCode === 0 ? "" : `\n[exit code ${exitCode ?? "unknown"}]`;
+  return `<user-shell-command>\nThe user ran this command themselves:\n$ ${command}\n${output}${status}\n</user-shell-command>`;
 }
 
 export interface SessionStats {

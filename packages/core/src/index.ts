@@ -1,11 +1,22 @@
+export * from "./commands.js";
 export * from "./environment.js";
 export * from "./events.js";
 export * from "./ids.js";
+export * from "./instructions.js";
 export * from "./log.js";
 export * from "./paths.js";
+export * from "./permissions.js";
 export * from "./projection.js";
 export * from "./prompt.js";
 export * from "./provider.js";
 export * from "./session.js";
+export * from "./tools/diff.js";
+export * from "./tools/files.js";
+export * from "./tools/redact.js";
+export * from "./tools/registry.js";
+export * from "./tools/scheduler.js";
+export * from "./tools/spill.js";
+export * from "./tools/types.js";
+export * from "./tools/validate.js";
 
-export const FRY_VERSION = "0.0.1";
+export const FRY_VERSION = "0.1.0";

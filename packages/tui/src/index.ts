@@ -1,7 +1,10 @@
 export { ChatApp, type ChatAppOptions } from "./app.js";
+export { type ApprovalAnswer, ApprovalPanel, type ApprovalPanelOptions } from "./approval.js";
 export { Banner, type BannerInfo } from "./banner.js";
 export * from "./components.js";
 export * from "./format.js";
 export { PALETTE, type Palette, Theme } from "./theme.js";
-export { renderTranscript, viewsForEvents } from "./transcript.js";
+export { TodoPanel, todoLine } from "./todos.js";
+export { renderDiff, ToolCardView, type ToolResultInfo } from "./tools.js";
+export { renderTranscript, TranscriptBuilder, type TranscriptOptions, viewsForEvents } from "./transcript.js";
 export { ProcessTerminal, type Terminal } from "@earendil-works/pi-tui";

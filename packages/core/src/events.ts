@@ -1,4 +1,5 @@
-import type { NativeMessage, Part, StopReason, Usage } from "./provider.js";
+import type { PermissionMode } from "./permissions.js";
+import type { NativeMessage, Part, StopReason, ToolCallPart, Usage } from "./provider.js";
 
 /**
  * Events written to the session log. Everything the model sees is logged, so the log
@@ -23,7 +24,36 @@ export type LoggedEventData =
       /** Time spent streaming thinking before the answer began, when the model thought. */
       thinkingMs?: number;
     }
-  | { type: "model.changed"; model: string };
+  | { type: "model.changed"; model: string }
+  /** Project instruction files (AGENTS.md), sent ahead of the first user message. */
+  | { type: "context.instructions"; files: { path: string; text: string }[] }
+  /** The result of one tool call. Every call gets exactly one, in the order the model made them. */
+  | {
+      type: "tool.result";
+      callId: string;
+      name: string;
+      /** What the model reads. */
+      content: string;
+      /** Structured data for the UI. Never sent to the model. */
+      details?: Record<string, unknown>;
+      isError: boolean;
+      durationMs: number;
+    }
+  /** Who or what allowed or refused a tool call. */
+  | {
+      type: "permission.decided";
+      callId: string;
+      name: string;
+      decision: "allow" | "deny";
+      by: "mode" | "rule" | "user" | "floor";
+      rule?: string;
+      feedback?: string;
+    }
+  | { type: "mode.changed"; mode: PermissionMode }
+  /** A command the user ran with "!"; the model sees it with the next message. */
+  | { type: "user.shell"; command: string; output: string; exitCode: number | null }
+  /** A notice from Fry itself, such as a limit being reached. Shown to the user, not the model. */
+  | { type: "notice"; level: "info" | "warning" | "error"; text: string };
 
 export type LoggedEventType = LoggedEventData["type"];
 
@@ -43,6 +73,27 @@ export type TransientEvent =
   | { type: "assistant.started"; sessionId: string; model: string; ts: number }
   | { type: "assistant.delta"; sessionId: string; kind: "text" | "thinking"; text: string }
   | { type: "turn.queued"; sessionId: string; text: string; queueLength: number }
-  | { type: "turn.idle"; sessionId: string };
+  | { type: "turn.idle"; sessionId: string }
+  | { type: "turn.step"; sessionId: string; step: number }
+  /** The model began writing a tool call. */
+  | { type: "tool.pending"; sessionId: string; callId: string; name: string }
+  /** A tool call is complete and has been accepted for running (it may still wait for approval or its turn). */
+  | { type: "tool.started"; sessionId: string; call: ToolCallPart; ts: number }
+  /** Live output from a running tool, such as shell output. */
+  | { type: "tool.progress"; sessionId: string; callId: string; text: string }
+  | { type: "permission.requested"; sessionId: string; request: PermissionRequest }
+  | { type: "permission.resolved"; sessionId: string; callId: string };
+
+/** A tool call waiting for the user's approval. */
+export interface PermissionRequest {
+  callId: string;
+  tool: string;
+  /** One line describing the action, e.g. the command or the file path. */
+  title: string;
+  /** Extra detail to show, e.g. a diff. */
+  detail?: string;
+  /** The rule "allow for this session" would add, e.g. "bash(pnpm test*)". */
+  suggestedRule: string;
+}
 
 export type SessionEvent = LoggedEvent | TransientEvent;
