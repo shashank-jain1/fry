@@ -61,6 +61,7 @@ Options
   -e, --effort <level>      Reasoning effort: off, low, medium, high, max
       --mode <mode>         Permissions: ask (default), auto-edit, full, plan
       --json                With -p, print events as JSON lines
+      --inline              Draw below the prompt in the normal screen instead of using the whole terminal
   -h, --help                Show this help
   -v, --version             Show the version
 
@@ -81,6 +82,7 @@ async function main(): Promise<number> {
       resume: { type: "string", short: "r" },
       mode: { type: "string" },
       json: { type: "boolean" },
+      inline: { type: "boolean" },
       all: { type: "boolean" },
       format: { type: "string" },
       output: { type: "string", short: "o" },
@@ -224,6 +226,7 @@ async function main(): Promise<number> {
       skills: ext.skills,
       extensionsReport: () => extensionsReport(ext),
       workflows: workflowLauncher(wfContext),
+      fullscreen: !values.inline && config.fullscreen !== false,
     });
     noticeSink = (text) => app.showNotice("warning", text);
     const done = app.run();

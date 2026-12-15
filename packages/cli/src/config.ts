@@ -27,6 +27,8 @@ export interface FryConfig {
    * `enabled: true` to refuse commands when it cannot start, or `enabled: false` to turn it off.
    */
   sandbox?: SandboxConfig;
+  /** Use the whole terminal (default); false draws inline below the prompt, like --inline. */
+  fullscreen?: boolean;
   /** Desktop notifications for long turns and approvals; false turns them off. */
   notify?: false | NotifyConfig;
 }

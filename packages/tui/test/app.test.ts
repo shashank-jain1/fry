@@ -33,7 +33,7 @@ const CLEAR_SCREEN = "\x1b[2J";
 const SYNC_BEGIN = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
 
-function setup(columns = 100, rows = 40) {
+function setup(columns = 100, rows = 40, fullscreen = false) {
   const provider = new PiProvider({ version: "test", demoTokensPerSecond: 4_000 });
   const log = new EventLog(":memory:");
   const base: Omit<SessionOptions, "model"> = { log, provider, cwd: "/home/user/project", version: "test", snapshot: () => ({ cwd: "/home/user/project" }) };
@@ -50,6 +50,7 @@ function setup(columns = 100, rows = 40) {
     cwd: "/home/user/project",
     theme,
     newSession: (m: ModelInfo) => Session.create({ ...base, model: m }),
+    ...(fullscreen ? { fullscreen: true } : {}),
     openSession: (id: string, m: ModelInfo) => Session.resume(id, { ...base, model: m }),
   });
   return { app, session, terminal, log, theme };
@@ -143,6 +144,43 @@ describe("ChatApp", () => {
     const replayed = renderTranscript(theme, log.events(session.id), 100, { showThinking: () => false });
     expect(replayed).toEqual(live);
     app.stop();
+  });
+
+  it("fills the whole terminal in full-screen mode, with the input pinned at the bottom", async () => {
+    const { app, session, terminal } = setup(100, 30, true);
+    const running = app.run();
+    await settle(terminal);
+    const startup = terminal.writes.join("");
+    expect(startup).toContain("\x1b[?1049h");
+    let rows = terminal.visible();
+    expect(rows).toHaveLength(30);
+    expect(rows[29]).toContain("◆ fry-demo");
+    expect(rows[26]).toMatch(/^─+$/);
+    expect(rows.slice(0, 10).join("\n")).toContain("███████ ██████");
+
+    const done = idle(session);
+    app.submit("hello there");
+    await done;
+    await settle(terminal);
+    rows = terminal.visible();
+    // The reply scrolled the banner away; the editor and status line did not move.
+    expect(rows[29]).toContain("◆ fry-demo");
+    expect(rows[26]).toMatch(/^─+$/);
+    expect(rows.join("\n")).toContain("Ask me to look around");
+    expect(rows.join("\n")).not.toContain("███████ ██████");
+    // Entering full screen clears it once; streaming the reply never does.
+    expect(terminal.writes.join("").slice(startup.length)).not.toContain("\x1b[2J");
+
+    // Quitting leaves full screen and prints the conversation, without the input box or status line.
+    terminal.input("\x03");
+    terminal.input("\x03");
+    await running;
+    await terminal.flush();
+    const after = terminal.writes.join("");
+    expect(after.lastIndexOf("\x1b[?1049l")).toBeGreaterThan(after.lastIndexOf("\x1b[?1049h"));
+    const tail = terminal.visible().join("\n");
+    expect(tail).toContain("Ask me to look around");
+    expect(tail).not.toContain("◆ fry-demo  »");
   });
 
   it("interrupts the reply on esc and keeps what was written", async () => {
@@ -343,7 +381,7 @@ function fakeTools(gate?: Gate): AnyTool[] {
   ] as AnyTool[];
 }
 
-function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: number; rows?: number; commands?: CommandInfo[]; skills?: SkillInfo[]; workflows?: WorkflowLauncher } = {}) {
+function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: number; rows?: number; commands?: CommandInfo[]; skills?: SkillInfo[]; workflows?: WorkflowLauncher; fullscreen?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fry-tui-"));
   const provider = new ScriptedProvider();
   const log = new EventLog(":memory:");
@@ -375,6 +413,7 @@ function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: 
     ...(options.commands ? { commands: options.commands } : {}),
     ...(options.skills ? { skills: options.skills } : {}),
     ...(options.workflows ? { workflows: options.workflows } : {}),
+    ...(options.fullscreen ? { fullscreen: true } : {}),
   });
   return { app, session, provider, terminal, log, theme, dir };
 }
@@ -496,6 +535,31 @@ describe("ChatApp with tools", () => {
     app.submit("/help");
     await settle(terminal);
     expect(screenText(terminal)).toContain("/mode");
+    app.stop();
+  });
+
+  it("shows the approval panel at the bottom of a full screen and answers it", async () => {
+    const { app, session, provider, terminal } = setupScripted({ fullscreen: true, rows: 30 });
+    provider.queue({ calls: [{ name: "edit", args: { path: "src/a.ts", old_string: "const d = new Date(s)", new_string: "const d = parse(s)" } }] }, { text: "Edited." });
+    void app.run();
+    const asked = next(session, "permission.requested");
+    const done = idle(session);
+    app.submit("fix the date");
+    await asked;
+    await settle(terminal);
+    let rows = terminal.visible();
+    expect(rows).toHaveLength(30);
+    const screen = rows.join("\n");
+    expect(screen).toContain("Fry wants to edit a file");
+    expect(screen).toContain("- const d = new Date(s)");
+    expect(rows[29]).toContain("◆");
+    terminal.input("\r");
+    await done;
+    await settle(terminal);
+    rows = terminal.visible();
+    expect(rows.join("\n")).not.toContain("Fry wants to");
+    expect(rows.join("\n")).toContain("Edited.");
+    expect(rows[29]).toContain("◆");
     app.stop();
   });
 

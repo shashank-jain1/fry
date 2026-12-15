@@ -23,7 +23,11 @@ node packages/cli/dist/main.js --model sonnet
 
 Saved keys go in `~/.config/fry/auth.json`, readable only by you. `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` and `OPENROUTER_API_KEY` in the environment take priority.
 
-To get a `fry` command, add an alias: `alias fry="node $PWD/packages/cli/dist/main.js"`.
+To get a `fry` command, link it into a folder on your `PATH` (here `~/.local/bin`); after code changes, `pnpm build` is enough:
+
+```bash
+ln -s "$PWD/packages/cli/dist/main.js" ~/.local/bin/fry
+```
 
 ## Commands
 
@@ -41,11 +45,14 @@ To get a `fry` command, add an alias: `alias fry="node $PWD/packages/cli/dist/ma
 | `fry workflow list\|run\|resume\|runs\|show` | Run workflows; `run <name> key=value …`, `resume <run-id>` |
 | `fry trust [path]` | Let a folder's settings allow tools, run hooks and start MCP servers |
 
-Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, or any `provider/model-id`), `-e, --effort` (`off`, `low`, `medium`, `high`, `max`) and `--mode` (`ask`, `auto-edit`, `full`, `plan`).
+Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, or any `provider/model-id`), `-e, --effort` (`off`, `low`, `medium`, `high`, `max`), `--mode` (`ask`, `auto-edit`, `full`, `plan`) and `--inline`.
+
+Fry uses the whole terminal window: the conversation scrolls in its own area and the input box stays at the bottom. When you quit, the conversation is printed to your normal terminal. `--inline`, or `"fullscreen": false` in the config, draws below your prompt instead, in the terminal's own scrollback.
 
 Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/review`, `/security-review`, `/exit`, plus your own commands and skills as `/name`.
 
 - **Esc** interrupts the model and any running tools; work so far is kept.
+- **Mouse wheel, PageUp/PageDown, Home/End** scroll the conversation; **Ctrl+Shift+F** searches it. Dragging selects text and copies it to the clipboard.
 - **Shift+Tab** cycles the permission mode.
 - **`!command`** runs a shell command yourself; Fry sees the output with your next message.
 - **`@path`** attaches a file to your message.
@@ -122,7 +129,7 @@ steps:
 `~/.config/fry/config.json` (all fields optional):
 
 ```json
-{ "model": "sonnet", "effort": "medium", "mode": "ask", "maxSteps": 100, "cacheRetention": "short", "permissions": {} }
+{ "model": "sonnet", "effort": "medium", "mode": "ask", "maxSteps": 100, "cacheRetention": "short", "fullscreen": true, "permissions": {} }
 ```
 
 A project's `.fry/settings.json` can add `deny` and `ask` rules. Its `allow` rules and `mode`, and any project hooks and MCP servers, are ignored until you run `fry trust` in that folder, so a cloned repository cannot grant itself access.

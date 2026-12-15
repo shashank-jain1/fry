@@ -34,10 +34,15 @@ import {
   type SelectItem,
   type Terminal,
   type TUI,
+  isViewportTUI,
+  ScrollView,
+  TuiAltScreen,
   TuiMainScreen,
+  VStack,
 } from "@earendil-works/pi-tui";
 import { type ApprovalAnswer, ApprovalPanel } from "./approval.js";
 import { Banner } from "./banner.js";
+import { copyToClipboard } from "./clipboard.js";
 import { attachmentBlock, MODE_DESCRIPTIONS, modeBadge, type NoticeLevel, NoticeView, StatusBar, splitAttachments, WorkingIndicator } from "./components.js";
 import { formatCost, formatPercent, formatTokens, modelLabel, relativeTime, shortenPath } from "./format.js";
 import { Theme } from "./theme.js";
@@ -69,6 +74,11 @@ export interface ChatAppOptions {
   extensionsReport?: () => string;
   /** Workflows the user can run with /workflow. */
   workflows?: WorkflowLauncher;
+  /**
+   * Use the whole terminal (the alternate screen): the conversation scrolls in its own area and
+   * the input stays at the bottom. Off by default here; the fry command turns it on.
+   */
+  fullscreen?: boolean;
 }
 
 /** What the TUI needs to list and start workflows; the CLI builds it from the session's options. */
@@ -107,6 +117,8 @@ export class ChatApp {
   private readonly tui: TUI;
   private readonly banner: Banner;
   private readonly transcript = new Container();
+  /** Full screen only: the banner and transcript, scrolled as one. */
+  private readonly history = new Container();
   private readonly working: WorkingIndicator;
   private readonly todos: TodoPanel;
   private readonly workflowPanel: WorkflowPanel;
@@ -130,7 +142,14 @@ export class ChatApp {
     this.opts = opts;
     this.session = opts.session;
     this.theme = opts.theme ?? new Theme();
-    this.tui = new TuiMainScreen(opts.terminal);
+    this.tui = opts.fullscreen
+      ? new TuiAltScreen(opts.terminal, false, undefined, {
+          mouse: true,
+          wheelScrollLines: "auto",
+          copySelection: (text) => copyToClipboard(text, (data) => opts.terminal.write(data)),
+          scrollToEndIndicator: () => this.theme.fg("accent", " ↓ new output · click or End to follow "),
+        })
+      : new TuiMainScreen(opts.terminal);
     this.banner = new Banner(this.theme, {
       version: opts.version,
       model: modelLabel(modelRef(this.session.model)),
@@ -153,13 +172,27 @@ export class ChatApp {
     this.approval.onDecision = (callId, answer) => this.decide(callId, answer);
     this.inputSlot.addChild(this.editor);
 
-    this.tui.addChild(this.banner);
-    this.tui.addChild(this.transcript);
-    this.tui.addChild(this.working);
-    this.tui.addChild(this.todos);
-    this.tui.addChild(this.workflowPanel);
-    this.tui.addChild(this.inputSlot);
-    this.tui.addChild(this.status);
+    if (isViewportTUI(this.tui)) {
+      // Full screen: the banner and conversation scroll; everything from the working line down
+      // stays pinned at the bottom of the window.
+      const history = this.history;
+      history.addChild(this.banner);
+      history.addChild(this.transcript);
+      this.tui.setLayoutRoot(
+        new VStack([
+          { component: new ScrollView(history, { follow: "end", primary: true, overscroll: "chain", scrollbar: "auto" }), basis: 0, grow: 1, minSize: 1 },
+          { component: new VStack([this.working, this.todos, this.workflowPanel, this.inputSlot, this.status]), basis: "auto", shrink: 1, minSize: 3 },
+        ]),
+      );
+    } else {
+      this.tui.addChild(this.banner);
+      this.tui.addChild(this.transcript);
+      this.tui.addChild(this.working);
+      this.tui.addChild(this.todos);
+      this.tui.addChild(this.workflowPanel);
+      this.tui.addChild(this.inputSlot);
+      this.tui.addChild(this.status);
+    }
     this.tui.setFocus(this.editor);
     this.tui.addInputListener((data) => this.handleKey(data));
   }
@@ -243,6 +276,8 @@ export class ChatApp {
     this.stopTicker();
     this.unsubscribe?.();
     this.session.close();
+    // Leaving full screen prints the final layout to the normal screen: keep it to the conversation.
+    if (isViewportTUI(this.tui)) this.tui.setLayoutRoot(this.history);
     this.tui.stop();
     this.exit?.();
   }
