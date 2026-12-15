@@ -1,3 +1,4 @@
+import { agentParts } from "./models/resolve.js";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
@@ -49,6 +50,8 @@ import {
   type ToolSessionState,
 } from "./tools/types.js";
 import { coerceArgs, validateArgs } from "./tools/validate.js";
+import { AgentBridge } from "./agents/session-bridge.js";
+import type { AgentBackendHost } from "./agents/types.js";
 
 export interface SessionOptions {
   log: EventLog;
@@ -80,6 +83,8 @@ export interface SessionOptions {
   budget?: BudgetLimits;
   /** A cheap model for titles and, when configured, summaries. */
   smallModel?: ModelInfo;
+  /** The `summariser` role's model: used for compaction and handoff summaries when set (Phase 4 §4). */
+  summariserModel?: ModelInfo;
   /** Workspace snapshots for undo and rewind. */
   checkpoints?: CheckpointStore;
   /** Set for subagents: they cannot start their own. */
@@ -96,6 +101,8 @@ export interface SessionOptions {
   sandbox?: SandboxConfig;
   /** Files the sandbox must never expose, such as Fry's key file. */
   secretFiles?: string[];
+  /** ACP agent backends: a turn goes to one when the model's provider is "agent" (Phase 4 §5.3). */
+  agentBackends?: AgentBackendHost;
 }
 
 /** The parts of the checkpoint store the session uses. */
@@ -148,6 +155,8 @@ interface StepOutcome {
   overflow: boolean;
 }
 
+/** Below this many conversation tokens a model switch skips compaction: re-reading is cheaper than a summary. */
+const SWITCH_COMPACT_TOKENS = 8_000;
 const OVERFLOW = /prompt is too long|context.{0,20}(length|window|limit)|maximum context|too many (input )?tokens|context_length_exceeded|exceeds? the (model'?s? )?(context|token)/i;
 const SUBAGENT_STEPS = 40;
 
@@ -192,6 +201,8 @@ export class Session {
   private budgetWarned = false;
   private reportedScans = new Set<string>();
   private sandbox: SandboxRuntime | undefined;
+  /** The agent backend behind this session, once a turn has used one. */
+  private agentBridge: AgentBridge | undefined;
 
   private constructor(id: string, opts: SessionOptions, mode: PermissionMode) {
     this.currentId = id;
@@ -380,6 +391,46 @@ export class Session {
     this.record({ type: "model.changed", model: modelRef(model) });
   }
 
+  /**
+   * Switch models mid-session (Phase 4 §2.4). A short conversation switches at once; a longer
+   * one is compacted first with the current model, so the new model starts from a summary
+   * instead of a cold copy of the whole history. Switching to or from an agent backend
+   * compacts whenever there is any conversation. If compaction fails the switch still happens.
+   * While a turn runs there is no compaction: the next step simply uses the new model.
+   */
+  async switchModel(model: ModelInfo, signal?: AbortSignal): Promise<{ compacted: boolean; savedTokens?: number }> {
+    if (modelRef(model) === modelRef(this.modelInfo)) return { compacted: false };
+    const conversation = Math.max(this.contextTokens() - this.fixedTokens(), 0);
+    const hasConversation = visibleEvents(this.events()).some((e) => e.type === "user.message");
+    // Another model of the same agent keeps the agent's session, and so its context.
+    const sameAgent = model.provider === "agent" && this.modelInfo.provider === "agent" && agentParts(model).agentId === agentParts(this.modelInfo).agentId;
+    const agentSwitch = !sameAgent && (model.provider === "agent" || this.modelInfo.provider === "agent");
+    const wanted = !this.running && hasConversation && !sameAgent && (agentSwitch || conversation >= SWITCH_COMPACT_TOKENS);
+    let compacted = false;
+    let savedTokens: number | undefined;
+    if (wanted) {
+      try {
+        compacted = await this.compact({ trigger: "model-switch", ...(signal ? { signal } : {}) });
+      } catch {
+        compacted = false;
+      }
+      if (compacted) {
+        const last = visibleEvents(this.events()).findLast((e) => e.type === "context.compacted");
+        if (last?.type === "context.compacted") savedTokens = Math.max(last.tokensBefore - last.tokensAfter, 0);
+      }
+    }
+    this.modelInfo = model;
+    this.record({ type: "model.changed", model: modelRef(model), ...(wanted ? { compacted } : {}) });
+    if (wanted) {
+      this.record(
+        compacted
+          ? { type: "notice", level: "info", text: `Compacted before switching to ${model.name}${savedTokens !== undefined ? ` (saved ${formatK(savedTokens)} tokens)` : ""}.` }
+          : { type: "notice", level: "warning", text: `Could not compact before switching, so ${model.name} reads the full history.` },
+      );
+    }
+    return { compacted, ...(savedTokens !== undefined ? { savedTokens } : {}) };
+  }
+
   // ── input ──────────────────────────────────────────────────────
 
   /**
@@ -530,6 +581,7 @@ export class Session {
       log.setTitle(this.id, titleFrom(text));
       void this.writeTitle(text);
     }
+    if (this.modelInfo.provider === "agent") return this.runAgentTurn(hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text);
 
     const controller = new AbortController();
     this.controller = controller;
@@ -632,6 +684,11 @@ export class Session {
           result = event.result;
           break;
         }
+        if (event.type === "switch") {
+          // A fallback model or another key took over before any output (Phase 4 §3).
+          this.record(event.event);
+          continue;
+        }
         if (event.type === "toolcall.start") {
           this.emit({ type: "tool.pending", sessionId: this.id, callId: event.id, name: event.name });
           continue;
@@ -671,7 +728,7 @@ export class Session {
 
     this.record({
       type: "assistant.message",
-      model: ref,
+      model: result.model ? modelRef(result.model) : ref,
       parts,
       ...(result.native && parts.length === result.parts.length ? { native: result.native } : {}),
       usage: result.usage,
@@ -922,6 +979,7 @@ export class Session {
   }
 
   private summaryModel(): ModelInfo {
+    if (this.opts.summariserModel) return this.opts.summariserModel;
     return this.settings.summaryModel === "small" && this.opts.smallModel ? this.opts.smallModel : this.modelInfo;
   }
 
@@ -1477,7 +1535,78 @@ export class Session {
     }
   }
 
+  // ── agent backends ─────────────────────────────────────────────
+
+  /** A turn run by an ACP agent instead of the model provider (Phase 4 §5.3). */
+  private async runAgentTurn(text: string): Promise<void> {
+    const controller = new AbortController();
+    this.controller = controller;
+    let reason: TurnEndReason = "done";
+    try {
+      if (this.budgetExceeded()) reason = "budget";
+      else if (!this.opts.agentBackends) {
+        this.record({ type: "notice", level: "error", text: `${this.modelInfo.name} is an agent backend, and agent backends are not available here.` });
+        reason = "error";
+      } else {
+        this.agentBridge ??= new AgentBridge(this.agentBridgeHost(), this.opts.agentBackends);
+        reason = await this.agentBridge.runTurn(text, controller.signal);
+      }
+    } catch (error) {
+      this.record({ type: "notice", level: "error", text: `The agent backend failed: ${error instanceof Error ? error.message : String(error)}` });
+      reason = "error";
+    } finally {
+      this.controller = undefined;
+      if (controller.signal.aborted) reason = "interrupted";
+      // Agents may change files without asking Fry: snapshot so /undo and /rewind see the turn.
+      this.checkpointChain = this.checkpointChain.then(() => this.checkpoint("after step"));
+      this.record({ type: "turn.ended", reason });
+    }
+  }
+
+  private agentBridgeHost(): ConstructorParameters<typeof AgentBridge>[0] {
+    return {
+      sessionId: () => this.id,
+      cwd: this.opts.cwd,
+      model: () => this.modelInfo,
+      events: () => this.events(),
+      record: (data) => void this.record(data),
+      emit: (event) => this.emit(event),
+      mode: () => this.permissionMode,
+      rules: () => this.effectiveRules(),
+      ask: (request, input, signal) => this.awaitAgentApproval(request, input, signal),
+      markRead: (path) => this.state.files.mark(path),
+      setTodos: (todos) => {
+        this.state.todos = todos;
+      },
+      ...(this.opts.secretFiles ? { secretFiles: this.opts.secretFiles } : {}),
+      redact: (text) => this.redactor.redact(text),
+    };
+  }
+
+  /** Wait for the user's answer to an agent's request, through the same path as Fry's own tools. */
+  private awaitAgentApproval(request: PermissionRequest, input: PermissionInput, signal: AbortSignal): Promise<Decision> {
+    if (signal.aborted) return Promise.resolve({ allow: false, by: "user", interrupted: true });
+    return new Promise<Decision>((resolve) => {
+      const onAbort = () => this.settleApproval(request.callId, { allow: false, by: "user", interrupted: true });
+      this.approvals.set(request.callId, {
+        request,
+        input,
+        resolve: (d) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(d);
+        },
+      });
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.emit({ type: "permission.requested", sessionId: this.id, request });
+      if (this.hooks.has("Notification")) {
+        void this.hooks.run("Notification", this.hookPayload({ message: `Fry needs your permission: ${request.title}` })).catch(() => {});
+      }
+    });
+  }
+
   close(): void {
+    void this.agentBridge?.close();
+    this.agentBridge = undefined;
     if (this.hooks.has("SessionEnd")) void this.hooks.run("SessionEnd", this.hookPayload({ source: "other" })).catch(() => {});
     this.abort();
     if (this.jobTimer) clearInterval(this.jobTimer);

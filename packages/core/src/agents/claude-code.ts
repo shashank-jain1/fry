@@ -1,0 +1,433 @@
+/**
+ * Drives the user's installed `claude` (Claude Code) as an agent backend, through its own
+ * headless mode: `claude -p --input-format stream-json --output-format stream-json`. One
+ * process lives for the whole session and takes one user message per turn. claude signs in
+ * with its own account; Fry never sees or stores its credentials.
+ *
+ * claude starts in its "manual" permission mode, so every edit and command it wants is sent
+ * to Fry as a `can_use_tool` request and answered from Fry's mode, rules and approval panel.
+ * Reads are claude's own business, as with any agent. In Fry's plan mode claude is switched to
+ * its own plan mode too.
+ */
+import { type ChildProcess, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { createInterface } from "node:readline";
+import { isAbsolute, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Usage } from "../provider.js";
+import type { AgentBackendSession, AgentOpenOptions, AgentPermissionOption, AgentPromptBlock, AgentSpec, AgentStopReason, AgentUpdate } from "./types.js";
+
+const STDERR_BYTES = 8192;
+const RESULT_CLIP = 4000;
+
+/** The flags that put claude in headless stream-json mode with Fry answering its prompts. */
+export function claudeCodeArgs(sessionId: string, resume: boolean, extra: readonly string[] = [], model?: string): string[] {
+  return [
+    ...extra,
+    ...(model ? ["--model", model] : []),
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool",
+    "stdio",
+    "--permission-mode",
+    "manual",
+    ...(resume ? ["--resume", sessionId] : ["--session-id", sessionId]),
+  ];
+}
+
+/**
+ * The tools Fry gives claude by default. Its full set (subagents, skills, notebooks, plan
+ * tools and more) costs about four times the prompt: "hi" took ~40k input tokens with all
+ * of them and ~10k with these. `"claude": { "tools": "full" }` in config gives every tool.
+ */
+export const CLAUDE_LEAN_TOOLS = ["Read", "Edit", "Write", "Bash", "Glob", "Grep", "TodoWrite", "WebFetch", "WebSearch"];
+
+/** Models claude accepts by alias. "default" leaves the choice to claude's own settings. */
+export const CLAUDE_MODELS = [
+  { id: "fable", name: "Fable", description: "the most capable model" },
+  { id: "opus", name: "Opus", description: "strong all-rounder" },
+  { id: "sonnet", name: "Sonnet", description: "fast and capable" },
+  { id: "haiku", name: "Haiku", description: "fastest, cheapest" },
+];
+
+/** claude's tools, in ACP's kinds, so Fry's rules and cards treat them like any agent's. */
+export function claudeToolKind(name: string): string {
+  if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(name)) return "edit";
+  if (/^(Read|Glob|Grep|LS|NotebookRead)$/.test(name)) return "read";
+  if (/^(WebFetch|WebSearch)$/.test(name)) return "fetch";
+  if (/^(Bash|BashOutput|KillShell|KillBash)$/.test(name)) return "execute";
+  if (name === "Task" || name === "Agent") return "think";
+  return "other";
+}
+
+type Json = Record<string, unknown>;
+const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+
+function toolPath(input: Json): string | undefined {
+  return str(input.file_path) ?? str(input.notebook_path) ?? str(input.path);
+}
+
+/** A path inside the folder, relative to it; others stay absolute. */
+function shortPath(cwd: string, path: string): string {
+  if (!isAbsolute(path)) return path;
+  const rel = relative(cwd, path);
+  return rel && !rel.startsWith("..") && !isAbsolute(rel) && !rel.startsWith(`..${sep}`) ? rel : path;
+}
+
+/**
+ * A tool card's title. The card already shows the kind (read, edit…), so a file tool's title
+ * is just the file; for the approval panel `withName` keeps the tool's name in front.
+ */
+function toolTitle(name: string, input: Json, cwd: string, withName = false, description?: string): string {
+  const path = toolPath(input);
+  if (name === "Bash") return str(input.description) ?? str(input.command) ?? "Bash";
+  if (path) return withName ? `${name} ${shortPath(cwd, path)}` : shortPath(cwd, path);
+  if (str(input.pattern)) return `${name} ${str(input.pattern)}`;
+  if (str(input.url)) return `${name} ${str(input.url)}`;
+  if (str(input.query)) return `${name} ${str(input.query)}`;
+  return description ? `${name}: ${description}` : name;
+}
+
+function toolContent(name: string, input: Json): ({ type: "diff"; path: string; oldText?: string; newText: string } | { type: "text"; text: string })[] | undefined {
+  const path = toolPath(input);
+  if (name === "Edit" && path && typeof input.new_string === "string") {
+    return [{ type: "diff", path, ...(typeof input.old_string === "string" ? { oldText: input.old_string } : {}), newText: input.new_string }];
+  }
+  if (name === "Write" && path && typeof input.content === "string") return [{ type: "diff", path, newText: input.content }];
+  if (name === "MultiEdit" && path && Array.isArray(input.edits)) {
+    return (input.edits as Json[]).flatMap((e) => (typeof e.new_string === "string" ? [{ type: "diff" as const, path, ...(typeof e.old_string === "string" ? { oldText: e.old_string } : {}), newText: e.new_string }] : []));
+  }
+  return undefined;
+}
+
+function resultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map((c) => (c && typeof c === "object" && typeof (c as Json).text === "string" ? ((c as Json).text as string) : "")).join("");
+  return "";
+}
+
+function promptText(content: AgentPromptBlock[]): string {
+  return content
+    .map((b) => {
+      if (b.type === "text") return b.text;
+      let path = b.uri;
+      try {
+        if (b.uri.startsWith("file:")) path = fileURLToPath(b.uri);
+      } catch {
+        // Keep the uri.
+      }
+      return `<file path="${path}">\n${b.text}\n</file>`;
+    })
+    .join("\n\n");
+}
+
+function usageOf(result: Json): Usage | undefined {
+  const u = result.usage as Json | undefined;
+  const n = (v: unknown) => (typeof v === "number" ? v : 0);
+  if (!u && typeof result.total_cost_usd !== "number") return undefined;
+  return {
+    input: n(u?.input_tokens),
+    output: n(u?.output_tokens),
+    cacheRead: n(u?.cache_read_input_tokens),
+    cacheWrite: n(u?.cache_creation_input_tokens),
+    cost: n(result.total_cost_usd),
+  };
+}
+
+const PERMISSION_OPTIONS: AgentPermissionOption[] = [
+  { optionId: "allow", name: "Allow", kind: "allow_once" },
+  { optionId: "allow-always", name: "Always allow", kind: "allow_always" },
+  { optionId: "deny", name: "Deny", kind: "reject_once" },
+];
+
+interface PendingTurn {
+  resolve: (r: { stopReason: AgentStopReason; usage?: Usage; error?: string }) => void;
+  cancelled: boolean;
+}
+
+/** Start claude for this folder and return a session; the process starts at once. */
+export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions, hostOpts: { cancelGraceMs?: number } = {}): Promise<AgentBackendSession> {
+  const callbacks = options.callbacks;
+  const resume = options.resume;
+  const sessionId = resume ?? randomUUID();
+  const group = process.platform !== "win32";
+  const child: ChildProcess = spawn(spec.command, claudeCodeArgs(sessionId, resume !== undefined, spec.args, options.model), {
+    cwd: options.cwd,
+    env: { ...process.env, ...spec.env },
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: group,
+    windowsHide: true,
+  });
+  let stderr = "";
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (chunk: string) => {
+    stderr = (stderr + chunk).slice(-STDERR_BYTES);
+  });
+  child.stdin?.on("error", () => {});
+
+  let exitedWith: string | undefined;
+  let turn: PendingTurn | undefined;
+  let lastResult: string | undefined;
+  /** Partial text streamed by claude; whole assistant messages then repeat it, and are skipped. */
+  let streamedText = false;
+  const tools = new Map<string, { name: string; title: string; kind: string; locations?: { path: string }[]; content?: ReturnType<typeof toolContent> }>();
+  const controls = new Map<string, (ok: boolean) => void>();
+  let controlCounter = 0;
+
+  const exited = new Promise<string>((resolve) => {
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      exitedWith = error.code === "ENOENT" ? `\`${spec.command}\` was not found on your PATH${spec.installHint ? `. Install it with: ${spec.installHint}` : ""}` : `Could not start \`${spec.command}\`: ${error.message}`;
+      resolve(exitedWith);
+    });
+    child.once("exit", (code, signal) => {
+      exitedWith ??= signal ? `${spec.name} was stopped (${signal})` : `${spec.name} exited with code ${code}`;
+      resolve(exitedWith);
+    });
+  });
+  void exited.then((why) => {
+    for (const done of controls.values()) done(false);
+    controls.clear();
+    if (turn) {
+      const t = turn;
+      turn = undefined;
+      const err = stderr.trim().split("\n").slice(-8).join("\n");
+      t.resolve(t.cancelled ? { stopReason: "cancelled" } : { stopReason: "error", error: `${why}${lastResult ? `: ${lastResult}` : ""}${err ? `\n${err}` : ""}` });
+    }
+  });
+
+  const send = (message: Json) => {
+    if (!exitedWith) child.stdin?.write(`${JSON.stringify(message)}\n`);
+  };
+  const control = (request: Json): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (exitedWith) return resolve(false);
+      const id = `fry-${++controlCounter}`;
+      controls.set(id, resolve);
+      send({ type: "control_request", request_id: id, request });
+    });
+  const emit = (u: AgentUpdate) => {
+    if (turn) callbacks.update(u);
+  };
+  let reported: string | undefined;
+  const reportModel = (model: string) => {
+    if (model === reported || model.startsWith("<")) return;
+    reported = model;
+    emit({ type: "model", model });
+  };
+
+  const onPermission = async (id: string, request: Json) => {
+    const name = str(request.tool_name) ?? "tool";
+    const input = (request.input as Json | undefined) ?? {};
+    const path = toolPath(input);
+    const kind = claudeToolKind(name);
+    const content = toolContent(name, input);
+    const detail = name === "Bash" ? str(input.command) : content?.[0]?.type === "diff" ? undefined : str(request.description);
+    let optionId: string | undefined;
+    try {
+      optionId = await callbacks.requestPermission({
+        callId: str(request.tool_use_id) ?? id,
+        title: toolTitle(str(request.display_name) ?? name, input, options.cwd, true, str(request.description)),
+        kind,
+        options: PERMISSION_OPTIONS,
+        ...(path ? { locations: [{ path }] } : {}),
+        ...(detail ? { detail } : {}),
+      });
+    } catch {
+      optionId = undefined;
+    }
+    const allow = optionId === "allow" || optionId === "allow-always";
+    send({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: id,
+        response: allow
+          ? { behavior: "allow", updatedInput: input }
+          : { behavior: "deny", message: optionId === undefined ? "The user stopped this." : "The user declined this in Fry.", ...(optionId === undefined ? { interrupt: true } : {}) },
+      },
+    });
+  };
+
+  const onLine = (line: string) => {
+    let m: Json;
+    try {
+      m = JSON.parse(line) as Json;
+    } catch {
+      return;
+    }
+    switch (m.type) {
+      case "system": {
+        if (m.subtype === "init" && typeof m.model === "string") reportModel(m.model);
+        return;
+      }
+      case "control_request": {
+        const request = (m.request as Json | undefined) ?? {};
+        const id = str(m.request_id) ?? "";
+        if (request.subtype === "can_use_tool") void onPermission(id, request);
+        else send({ type: "control_response", response: { subtype: "error", request_id: id, error: `Fry does not handle ${String(request.subtype)}.` } });
+        return;
+      }
+      case "control_response": {
+        const response = (m.response as Json | undefined) ?? {};
+        const id = str(response.request_id);
+        const done = id ? controls.get(id) : undefined;
+        if (id && done) {
+          controls.delete(id);
+          done(response.subtype === "success");
+        }
+        return;
+      }
+      case "stream_event": {
+        if (m.parent_tool_use_id) return;
+        const event = (m.event as Json | undefined) ?? {};
+        if (event.type !== "content_block_delta") return;
+        const delta = (event.delta as Json | undefined) ?? {};
+        if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
+          streamedText = true;
+          emit({ type: "text", delta: delta.text });
+        } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
+          emit({ type: "thinking", delta: delta.thinking });
+        }
+        return;
+      }
+      case "assistant": {
+        if (m.parent_tool_use_id) return;
+        const message = (m.message as Json | undefined) ?? {};
+        if (typeof message.model === "string") reportModel(message.model);
+        for (const block of (message.content as Json[] | undefined) ?? []) {
+          if (block.type === "text" && typeof block.text === "string" && !streamedText) emit({ type: "text", delta: block.text });
+          if (block.type !== "tool_use") continue;
+          const name = str(block.name) ?? "tool";
+          const input = (block.input as Json | undefined) ?? {};
+          if (name === "TodoWrite" && Array.isArray(input.todos)) {
+            const entries = (input.todos as Json[]).flatMap((t) => {
+              const status = t.status === "completed" || t.status === "in_progress" ? t.status : "pending";
+              return typeof t.content === "string" ? [{ content: t.content, status: status as "pending" | "in_progress" | "completed" }] : [];
+            });
+            emit({ type: "plan", entries });
+            tools.set(str(block.id) ?? "", { name, title: "", kind: "hidden" });
+            continue;
+          }
+          const path = toolPath(input);
+          const content = toolContent(name, input);
+          const state = { name, title: toolTitle(name, input, options.cwd), kind: claudeToolKind(name), ...(path ? { locations: [{ path }] } : {}), ...(content ? { content } : {}) };
+          const callId = str(block.id) ?? `tool-${tools.size + 1}`;
+          tools.set(callId, state);
+          emit({ type: "tool", callId, status: "in_progress", title: state.title, kind: state.kind, ...(state.locations ? { locations: state.locations } : {}), ...(state.content ? { content: state.content } : {}) });
+        }
+        return;
+      }
+      case "user": {
+        if (m.parent_tool_use_id) return;
+        const message = (m.message as Json | undefined) ?? {};
+        const content = message.content;
+        if (!Array.isArray(content)) return;
+        for (const block of content as Json[]) {
+          if (block.type !== "tool_result") continue;
+          const callId = str(block.tool_use_id) ?? "";
+          const state = tools.get(callId);
+          if (!state || state.kind === "hidden") continue;
+          const failed = block.is_error === true;
+          const text = resultText(block.content).slice(0, RESULT_CLIP);
+          // A successful edit shows its diff; anything else shows what the tool returned.
+          const shown = !failed && state.content ? state.content : text ? [{ type: "text" as const, text }] : undefined;
+          emit({ type: "tool", callId, status: failed ? "failed" : "completed", title: state.title, kind: state.kind, ...(state.locations ? { locations: state.locations } : {}), ...(shown ? { content: shown } : {}) });
+        }
+        return;
+      }
+      case "result": {
+        const t = turn;
+        turn = undefined;
+        streamedText = false;
+        if (!t) return;
+        const usage = usageOf(m);
+        const text = str(m.result);
+        lastResult = text;
+        if (t.cancelled) return t.resolve({ stopReason: "cancelled", ...(usage ? { usage } : {}) });
+        const subtype = str(m.subtype);
+        if (subtype === "success" && m.is_error !== true) return t.resolve({ stopReason: m.stop_reason === "max_tokens" ? "max_tokens" : "end_turn", ...(usage ? { usage } : {}) });
+        if (subtype === "error_max_turns") return t.resolve({ stopReason: "max_turn_requests", ...(usage ? { usage } : {}) });
+        return t.resolve({ stopReason: "error", error: text || `${spec.name} stopped with ${subtype ?? "an error"}.`, ...(usage ? { usage } : {}) });
+      }
+      default:
+        return;
+    }
+  };
+  if (child.stdout) createInterface({ input: child.stdout }).on("line", onLine);
+
+  // Fail fast when the command is missing; claude itself only answers after the first message.
+  await new Promise((r) => setTimeout(r, 50));
+  if (exitedWith) throw new Error(exitedWith);
+
+  const grace = hostOpts.cancelGraceMs ?? 5000;
+  let closed = false;
+  let readOnly = false;
+  return {
+    agentId: spec.id,
+    agentSessionId: sessionId,
+    async setModel(model) {
+      if (closed || exitedWith) return false;
+      return control({ subtype: "set_model", ...(model ? { model } : {}) });
+    },
+    async setReadOnly(on) {
+      if (closed || exitedWith) return false;
+      if (on === readOnly) return true;
+      const ok = await control({ subtype: "set_permission_mode", mode: on ? "plan" : "manual" });
+      if (ok) readOnly = on;
+      return ok;
+    },
+    prompt(content, signal) {
+      if (closed) return Promise.resolve({ stopReason: "error" as const, error: `${spec.name} is closed.` });
+      if (exitedWith) return Promise.resolve({ stopReason: "error" as const, error: `${exitedWith}${lastResult ? `: ${lastResult}` : ""}` });
+      if (turn) return Promise.resolve({ stopReason: "error" as const, error: `${spec.name} is still answering.` });
+      return new Promise((resolve) => {
+        const pending: PendingTurn = { resolve, cancelled: false };
+        turn = pending;
+        tools.clear();
+        streamedText = false;
+        // Said again each turn, so a status line that missed it catches up.
+        if (reported) callbacks.update({ type: "model", model: reported });
+        const onAbort = () => {
+          pending.cancelled = true;
+          void control({ subtype: "interrupt" });
+          // claude normally ends the turn with a result at once; don't wait forever.
+          setTimeout(() => {
+            if (turn === pending) {
+              turn = undefined;
+              resolve({ stopReason: "cancelled" });
+            }
+          }, grace).unref();
+        };
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener("abort", onAbort, { once: true });
+        send({ type: "user", message: { role: "user", content: promptText(content) }, parent_tool_use_id: null, session_id: sessionId });
+      });
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      if (exitedWith) return;
+      child.stdin?.end();
+      const kill = (sig: NodeJS.Signals) => {
+        try {
+          if (group && child.pid) process.kill(-child.pid, sig);
+          else child.kill(sig);
+        } catch {
+          // Already gone.
+        }
+      };
+      const soft = setTimeout(() => kill("SIGTERM"), 1000);
+      const hard = setTimeout(() => kill("SIGKILL"), 3000);
+      soft.unref();
+      hard.unref();
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 3500).unref())]);
+      clearTimeout(soft);
+      clearTimeout(hard);
+    },
+  };
+}

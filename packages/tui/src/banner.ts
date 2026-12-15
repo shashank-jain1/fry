@@ -15,6 +15,8 @@ export interface BannerInfo {
   cwd: string;
   session: string;
   notice?: string;
+  /** A friendly getting-started line, e.g. how to leave the demo model. */
+  hint?: string;
 }
 
 /** The startup banner: a gradient logo, then the facts that matter for this session. */
@@ -48,9 +50,11 @@ export class Banner implements Component {
     const title = `${t.gradient("fry", undefined, undefined, 0, { bold: true })} ${t.fg("muted", `v${this.info.version}`)}  ${t.fg("faint", "coding agent · personal assistant")}`;
     lines.push(`  ${title}`);
     const dot = t.fg("faint", " · ");
-    lines.push(`  ${t.fg("accent", "◆")} ${t.fg("text", this.info.model)}${dot}${t.fg("muted", this.info.cwd)}${dot}${t.fg("faint", this.info.session)}`);
-    if (this.info.notice) lines.push(`  ${t.fg("warning", "!")} ${t.fg("warning", this.info.notice)}`);
-    lines.push(`  ${t.fg("faint", "/help for commands · esc to interrupt · ctrl+c twice to quit")}`);
+    lines.push(`  ${t.fg("accent", "◆")} ${t.fg("text", this.info.model, { bold: true })}${dot}${t.fg("muted", this.info.cwd)}${dot}${t.fg("faint", this.info.session)}`);
+    if (this.info.notice) lines.push(...wrap(this.info.notice, width - 6).map((l, i) => `  ${t.fg("warning", i === 0 ? "!" : " ")} ${t.fg("warning", l)}`));
+    if (this.info.hint) lines.push(...wrap(this.info.hint, width - 6).map((l, i) => `  ${t.fg("gold", i === 0 ? "✦" : " ")} ${highlightCommands(t, l)}`));
+    const key = (k: string) => t.fg("muted", k);
+    lines.push(`  ${t.fg("faint", "")}${key("/help")}${t.fg("faint", " commands · ")}${key("/model")}${t.fg("faint", " models & agents · ")}${key("shift+tab")}${t.fg("faint", " mode · ")}${key("esc")}${t.fg("faint", " interrupt · ")}${key("ctrl+c ×2")}${t.fg("faint", " quit")}`);
     lines.push("");
 
     const fitted = lines.map((l) => truncateToWidth(l, width));
@@ -61,4 +65,27 @@ export class Banner implements Component {
   invalidate(): void {
     this.cache = undefined;
   }
+}
+
+/** Break text into lines of at most `width` columns at spaces. */
+function wrap(text: string, width: number): string[] {
+  const max = Math.max(width, 20);
+  const out: string[] = [];
+  let line = "";
+  for (const word of text.split(/\s+/)) {
+    if (line && visibleWidth(line) + 1 + visibleWidth(word) > max) {
+      out.push(line);
+      line = word;
+    } else line = line ? `${line} ${word}` : word;
+  }
+  if (line) out.push(line);
+  return out;
+}
+
+/** Slash commands and agent refs stand out in a hint. */
+function highlightCommands(t: Theme, text: string): string {
+  return text
+    .split(/(\/[a-z]+|agent\/[\w.-]+)/g)
+    .map((part, i) => (i % 2 === 1 ? t.fg("gold", part, { bold: true }) : t.fg("muted", part)))
+    .join("");
 }

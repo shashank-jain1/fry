@@ -3,6 +3,8 @@ export { BUILTIN_WORKFLOWS } from "./builtin.js";
 export {
   type AgentStepFields,
   describeRun,
+  type StepInfo,
+  type TaskInfo,
   extractJson,
   GATE_TOOL,
   type GateFields,
@@ -20,7 +22,22 @@ export {
   type WorkflowStepStatus,
 } from "./engine.js";
 export { checkTemplate, evaluate, ExprError, render, renderDeep, type Scope, stringify, truthy } from "./expr.js";
-export { type FindOptions, findWorkflows, loadWorkflow, type WorkflowEntry, type WorkflowListing } from "./load.js";
+export { BUILTIN_SCRIPTS, type FindOptions, findWorkflows, loadWorkflow, type WorkflowEntry, type WorkflowListing } from "./load.js";
+export { GOAL_MAX_ROUNDS, type GoalResult, goalWorkflow } from "./goal.js";
+export {
+  type CheckResult,
+  MAX_TASKS,
+  type ManagerOptions,
+  type ManagerResult,
+  type ManagerTaskSpec,
+  managerWorkflow,
+  PROTECTED_TASK_PATHS,
+  runManager,
+  TaskBoard,
+  type TaskReport,
+  type TaskRow,
+  type TaskVerdict,
+} from "./manager.js";
 export {
   type AgentFields,
   applyInputs,
@@ -30,12 +47,14 @@ export {
   type GateStep,
   type InputDef,
   type InputType,
+  isAcpAgentName,
   type LoopStep,
   MAX_LOOP,
   type ParallelStep,
   parseWorkflow,
   type PromptStep,
   type RunStep,
+  SHORTHAND_KINDS,
   STEP_KINDS,
   type StepBase,
   type StepDef,

@@ -21,6 +21,7 @@ import {
   type WorkflowEvent,
   type WorkflowRun,
 } from "@fry/core";
+import { type AgentSpec, agentParts } from "@fry/core";
 import { CONTEXT_COMMANDS, runContextCommand } from "./context-commands.js";
 import {
   CombinedAutocompleteProvider,
@@ -29,8 +30,6 @@ import {
   Editor,
   Key,
   matchesKey,
-  type OverlayHandle,
-  SelectList,
   type SelectItem,
   type Terminal,
   type TUI,
@@ -44,7 +43,8 @@ import { type ApprovalAnswer, ApprovalPanel } from "./approval.js";
 import { Banner } from "./banner.js";
 import { copyToClipboard } from "./clipboard.js";
 import { attachmentBlock, MODE_DESCRIPTIONS, modeBadge, type NoticeLevel, NoticeView, StatusBar, splitAttachments, WorkingIndicator } from "./components.js";
-import { formatCost, formatPercent, formatTokens, modelLabel, relativeTime, shortenPath } from "./format.js";
+import { Picker, SecretPrompt } from "./picker.js";
+import { formatCost, formatPercent, formatTokens, modelLabel, prettyModel, relativeTime, shortenPath } from "./format.js";
 import { Theme } from "./theme.js";
 import { TodoPanel, todoLine } from "./todos.js";
 import { TranscriptBuilder } from "./transcript.js";
@@ -74,6 +74,23 @@ export interface ChatAppOptions {
   extensionsReport?: () => string;
   /** Workflows the user can run with /workflow. */
   workflows?: WorkflowLauncher;
+  /** Manager mode and goal mode: /delegate and /goal (Phase 4). */
+  delegate?: DelegateLauncher;
+  /** The text /agents shows: agents Fry can drive and how to install the rest. */
+  agentsReport?: () => string;
+  /** A getting-started line under the banner, shown only while the demo model is in use. */
+  hint?: string;
+  /** Called when the user picks another model, so the CLI can remember it for next time. */
+  onModelChange?: (ref: string) => void;
+  /** Every agent Fry knows, installed or not, for /model. */
+  agents?: () => AgentSpec[];
+  /** An agent's own models, for the second level of /model. May start the agent briefly. */
+  agentModels?: (agentId: string) => Promise<{ id: string; name?: string; description?: string }[]>;
+  /**
+   * Saves an API key typed into /model, so a provider can be set up without leaving Fry.
+   * Returns where it was saved. Keys are read again on every request, so it works at once.
+   */
+  saveKey?: (provider: string, key: string) => string;
   /**
    * Use the whole terminal (the alternate screen): the conversation scrolls in its own area and
    * the input stays at the bottom. Off by default here; the fry command turns it on.
@@ -82,6 +99,13 @@ export interface ChatAppOptions {
 }
 
 /** What the TUI needs to list and start workflows; the CLI builds it from the session's options. */
+/** What /delegate and /goal need from the CLI. */
+export interface DelegateLauncher {
+  delegate(line: string, session: { model: ModelInfo; mode: PermissionMode }): Promise<{ run: WorkflowRun; name: string } | { message: string }>;
+  goal(line: string, session: { model: ModelInfo; mode: PermissionMode }): Promise<{ run: WorkflowRun; name: string }>;
+  lastBoard(): string[] | undefined;
+}
+
 export interface WorkflowLauncher {
   list(): { name: string; description?: string; kind: string }[];
   /** Start a workflow by name, or resume a run by id. Throws with a readable message on bad input. */
@@ -106,6 +130,9 @@ const COMMANDS = [
   { name: "thinking", description: "Show or hide the model's thinking" },
   { name: "extensions", description: "Skills, commands, agents, hooks and MCP servers that were loaded" },
   { name: "workflow", description: "Run a workflow: /workflow <name> key=value …, or list them", argumentHint: "<name> [key=value …]" },
+  { name: "delegate", description: "Hand a goal to agents in git worktrees; verify, then merge what passes", argumentHint: "<goal> [--agents a,b] [--check cmd]" },
+  { name: "goal", description: "Keep working until a goal is met: /goal <condition> [--check cmd] [--max n]", argumentHint: "<condition>" },
+  { name: "agents", description: "Coding agents Fry can drive (use one with /model agent/<id>)" },
   { name: "exit", description: "Quit Fry" },
   ...CONTEXT_COMMANDS,
 ];
@@ -133,7 +160,10 @@ export class ChatApp {
   private approvals: PermissionRequest[] = [];
   private unsubscribe?: () => void;
   private ticker?: NodeJS.Timeout;
-  private overlay?: OverlayHandle;
+  /** A picker or prompt open in place of the input box. */
+  private panel?: Component;
+  /** The model an agent backend last said it uses, for the status line. */
+  private agentReported?: { agent: string; model: string };
   private showThinking = false;
   private lastCtrlC = 0;
   private exit?: () => void;
@@ -152,10 +182,11 @@ export class ChatApp {
       : new TuiMainScreen(opts.terminal);
     this.banner = new Banner(this.theme, {
       version: opts.version,
-      model: modelLabel(modelRef(this.session.model)),
+      model: this.modelText(),
       cwd: shortenPath(opts.cwd),
       session: shortId(this.session.id),
       ...(opts.notice ? { notice: opts.notice } : {}),
+      ...(opts.hint && this.session.model.provider === "demo" ? { hint: opts.hint } : {}),
     });
     this.working = new WorkingIndicator(this.theme);
     this.todos = new TodoPanel(this.theme);
@@ -291,6 +322,7 @@ export class ChatApp {
   private attach(session: Session): void {
     this.unsubscribe?.();
     this.session = session;
+    this.agentReported = undefined;
     this.transcript.clear();
     this.builder = this.newBuilder();
     for (const event of session.events()) this.builder.logged(event);
@@ -298,7 +330,7 @@ export class ChatApp {
     this.approvals = [...(session.pendingApprovals ?? [])];
     this.syncInput();
     this.updateTodos();
-    this.banner.update({ model: modelLabel(modelRef(session.model)), session: shortId(session.id) });
+    this.banner.update({ model: this.modelText(), session: shortId(session.id) });
     this.unsubscribe = session.subscribe((event) => this.onEvent(event));
     this.refreshStatus();
     this.setTitle();
@@ -350,6 +382,22 @@ export class ChatApp {
       case "tool.result":
         if (event.name === "todo") this.updateTodos();
         break;
+      case "agent.model":
+        this.agentReported = { agent: event.agent, model: event.model };
+        this.banner.update({ model: this.modelText() });
+        this.refreshStatus();
+        break;
+      case "agent.tool.progress":
+        this.builder.agentTool(event.tool);
+        if (!this.working.running) this.working.start();
+        this.startTicker();
+        break;
+      case "todo.updated":
+        this.updateTodos();
+        break;
+      case "model.fallback":
+        this.refreshStatus();
+        break;
       case "permission.requested":
         if (!this.approvals.some((r) => r.callId === event.request.callId)) this.approvals.push(event.request);
         this.builder.awaitingApproval(event.request.callId, true);
@@ -375,15 +423,15 @@ export class ChatApp {
         this.refreshStatus();
         break;
       case "model.changed":
-        this.banner.update({ model: modelLabel(event.model) });
+        this.agentReported = undefined;
+        this.opts.onModelChange?.(event.model);
+        this.banner.update({ model: this.modelText(), ...(this.session.model.provider !== "demo" ? { hint: undefined } : {}) });
         this.refreshStatus();
         break;
       case "mode.changed":
         this.refreshStatus();
         break;
-      case "notice":
-        this.transcript.addChild(new NoticeView(this.theme, event.level, event.text));
-        break;
+      // Notices are logged events: the transcript builder above already drew them.
       case "context.working":
         this.working.start();
         this.startTicker();
@@ -429,10 +477,33 @@ export class ChatApp {
     this.ticker = undefined;
   }
 
+  /**
+   * How the current model is named: "Claude Sonnet 5.5" for a provider model; for an agent,
+   * the agent and the model it says it uses ("Claude Agent", "Opus 5.5"), or the one asked for.
+   */
+  private modelNames(): { name: string; detail?: string; source: string } {
+    const model = this.session.model;
+    if (model.provider !== "agent") return { name: model.name || modelLabel(modelRef(model)), source: model.provider };
+    const { agentId, model: asked } = agentParts(model);
+    const spec = this.opts.agents?.().find((a) => a.id === agentId);
+    const reported = this.agentReported?.agent === agentId ? this.agentReported.model : undefined;
+    const detail = reported ? prettyModel(reported) : asked ? prettyModel(asked) : "its default model";
+    return { name: spec?.name ?? model.name.split(" · ")[0] ?? agentId, detail, source: "agent" };
+  }
+
+  private modelText(): string {
+    const { name, detail } = this.modelNames();
+    return detail ? `${name} · ${detail}` : name;
+  }
+
   private refreshStatus(): void {
     const stats = this.session.stats();
+    const names = this.modelNames();
     this.status.update({
       model: modelRef(this.session.model),
+      modelName: names.name,
+      ...(names.detail ? { modelDetail: names.detail } : {}),
+      source: names.source,
       ...(this.session.effort ? { effort: this.session.effort } : {}),
       ...(this.session.mode ? { mode: this.session.mode } : {}),
       contextTokens: stats.contextTokens,
@@ -495,6 +566,29 @@ export class ChatApp {
     } catch (error) {
       return this.notice("warning", error instanceof Error ? error.message : String(error));
     }
+    this.attachRun(started);
+  }
+
+  /** /delegate and /goal: built-in workflows started through the CLI's launcher. */
+  private async delegateCommand(kind: "delegate" | "goal", arg: string): Promise<void> {
+    const launcher = this.opts.delegate;
+    if (!launcher) return this.notice("warning", "Manager mode is not available here.");
+    if (kind === "delegate" && !arg) {
+      const board = launcher.lastBoard();
+      if (!board) return this.notice("info", "No delegated work yet. Try /delegate <goal> --agents opencode,claude --check \"pnpm test\".");
+      return this.notice("info", ["Last /delegate run:", ...board].join("\n"));
+    }
+    if (this.workflow) return this.notice("warning", `Workflow ${this.workflow.name} is still running. Press esc to stop it first.`);
+    try {
+      const started = kind === "delegate" ? await launcher.delegate(arg, this.session) : await launcher.goal(arg, this.session);
+      if ("message" in started) return this.notice("success", started.message);
+      this.attachRun(started);
+    } catch (error) {
+      this.notice("warning", error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private attachRun(started: { run: WorkflowRun; name: string }): void {
     const { run, name } = started;
     this.workflowPanel.start(name);
     if (!this.working.running) this.working.start();
@@ -552,11 +646,12 @@ export class ChatApp {
     const next = this.approvals[0];
     if (next) this.approval.show(next, { index: 1, total: this.approvals.length });
     else this.approval.clear();
-    const target: Component = next ? this.approval : this.editor;
+    // An approval comes first; a picker waits under it and comes back after.
+    const target: Component = next ? this.approval : (this.panel ?? this.editor);
     if (this.inputSlot.children[0] !== target) {
       this.inputSlot.clear();
       this.inputSlot.addChild(target);
-      if (!this.overlay) this.tui.setFocus(target);
+      this.tui.setFocus(target);
     }
     this.tui.requestRender();
   }
@@ -620,7 +715,7 @@ export class ChatApp {
   }
 
   private handleKey(data: string): { consume: boolean } | undefined {
-    if (this.overlay) return undefined;
+    if (this.panel && this.approvals.length === 0) return undefined;
     if (matchesKey(data, Key.shift("tab"))) {
       this.cycleMode();
       return { consume: true };
@@ -699,6 +794,11 @@ export class ChatApp {
         return this.workflowCommand(arg);
       case "extensions":
         return this.notice("info", this.opts.extensionsReport?.() ?? "No extensions loaded.");
+      case "delegate":
+      case "goal":
+        return this.delegateCommand(name, arg);
+      case "agents":
+        return this.notice("info", this.opts.agentsReport?.() ?? "No agent backends are set up.");
       default: {
         if (CONTEXT_COMMANDS.some((c) => c.name === name)) {
           const out = await runContextCommand(this.session, name, arg, this.theme);
@@ -726,11 +826,25 @@ export class ChatApp {
     const model = this.opts.provider.resolveModel(ref);
     if (!model) return this.notice("warning", `No model called "${ref}". Try /model to pick from a list.`);
     if (!(await this.opts.provider.isConfigured(model))) {
-      return this.notice("warning", `${modelRef(model)} needs an API key. Set it in your environment and restart Fry.`);
+      if (model.provider === "agent") return this.notice("warning", `The ${model.name} agent is not installed. Pick it in /model to see how to install it.`);
+      return this.notice("warning", `${modelRef(model)} needs an API key. Pick ${model.provider} in /model to add one, or run \`fry auth set ${model.provider}\`.`);
     }
     if (modelRef(model) === modelRef(this.session.model)) return this.notice("info", `Already using ${modelRef(model)}.`);
-    // The model.changed event draws its own line in the transcript.
-    this.session.setModel(model);
+    // A long conversation is compacted first, so the new model starts from a summary. The
+    // model.changed event draws its own line in the transcript.
+    if (this.session.busy) {
+      this.session.setModel(model);
+      return;
+    }
+    this.working.start();
+    this.startTicker();
+    try {
+      await this.session.switchModel(model);
+    } finally {
+      this.working.stop();
+      this.stopTicker();
+      this.tui.requestRender();
+    }
   }
 
   private setMode(arg: string): void {
@@ -754,23 +868,139 @@ export class ChatApp {
     this.notice("info", [`Tasks · ${done} of ${todos.length} done`, ...todos.map((t) => todoLine(this.theme, t))].join("\n"));
   }
 
+  /**
+   * /model: providers and agents first, every one Fry knows, set up or not. A provider opens
+   * its models; one without a key asks for it; an agent is chosen directly, or shows how to
+   * install it.
+   */
   private async pickModel(): Promise<void> {
     const provider = this.opts.provider;
     const all = provider.listModels();
-    const configured = new Set<string>();
-    for (const p of new Set(all.map((m) => m.provider))) {
-      const sample = all.find((m) => m.provider === p)!;
-      if (await provider.isConfigured(sample)) configured.add(p);
+    const byProvider = new Map<string, ModelInfo[]>();
+    for (const m of all) {
+      if (m.provider === "agent") continue;
+      byProvider.set(m.provider, [...(byProvider.get(m.provider) ?? []), m]);
     }
-    const items: SelectItem[] = all
-      .filter((m) => configured.has(m.provider))
-      .map((m) => ({
-        value: modelRef(m),
-        label: modelRef(m),
-        description: `${formatTokens(m.contextWindow)} ctx${m.cost && m.cost.input > 0 ? ` · $${m.cost.input}/$${m.cost.output} per M` : ""}`,
-      }));
-    if (items.length === 0) return this.notice("warning", "No models are configured.");
-    this.showPicker(items, "Pick a model (type to filter)", (value) => void this.selectModel(value));
+    const configured = new Set<string>();
+    await Promise.all(
+      [...byProvider].map(async ([p, models]) => {
+        if (await provider.isConfigured(models[0]!)) configured.add(p);
+      }),
+    );
+    const current = this.session.model;
+    const count = (n: number) => `${n} model${n === 1 ? "" : "s"}`;
+    const ready: SelectItem[] = [];
+    const missing: SelectItem[] = [];
+    for (const [p, models] of [...byProvider].sort(([a], [b]) => a.localeCompare(b))) {
+      const here = current.provider === p ? " · current" : "";
+      if (configured.has(p)) ready.push({ value: `provider:${p}`, label: p, description: `${count(models.length)} · ready${here}` });
+      else missing.push({ value: `key:${p}`, label: p, description: `${count(models.length)} · needs an API key${this.opts.saveKey ? " · enter to add one" : ""}` });
+    }
+    const agents = this.opts.agents?.() ?? all.filter((m) => m.provider === "agent").map((m) => ({ id: m.id, name: m.name, status: "ready" }) as AgentSpec);
+    const agentReady: SelectItem[] = [];
+    const agentMissing: SelectItem[] = [];
+    for (const a of agents) {
+      if (a.status === "unavailable") continue;
+      const ref = `agent/${a.id}`;
+      const here = current.provider === "agent" && agentParts(current).agentId === a.id ? " · current" : "";
+      if (a.status === "ready") agentReady.push({ value: ref, label: ref, description: `agent · ${a.name}${a.description ? ` — ${a.description}` : ""}${here}` });
+      else agentMissing.push({ value: `install:${a.id}`, label: ref, description: `agent · not installed${a.installHint ? ` · ${a.installHint}` : ""}` });
+    }
+    const items = [...ready, ...agentReady, ...missing, ...agentMissing];
+    if (items.length === 0) return this.notice("warning", "No models or agents found.");
+    const selected = current.provider === "agent" ? `agent/${agentParts(current).agentId}` : `provider:${current.provider}`;
+    const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+    this.showPicker(
+      items,
+      `Models · ${plural(ready.length, "provider")} ready · ${plural(agentReady.length, "agent")} · ${missing.length} more need a key`,
+      (value) => {
+        if (value.startsWith("provider:")) return this.pickProviderModel(value.slice(9), byProvider.get(value.slice(9)) ?? []);
+        if (value.startsWith("key:")) return this.askForKey(value.slice(4), byProvider.get(value.slice(4)) ?? []);
+        if (value.startsWith("install:")) {
+          const agent = agents.find((a) => a.id === value.slice(8));
+          const lines = [
+            `${agent?.name ?? value.slice(8)} is not installed. Fry never installs agents itself.`,
+            ...(agent?.installHint ? [`To install it: ${agent.installHint}`] : []),
+            "Once its command is on your PATH it shows here as ready, without restarting Fry.",
+          ];
+          return this.notice("info", lines.join("\n"));
+        }
+        if (value.startsWith("agent/")) {
+          const agent = agents.find((a) => `agent/${a.id}` === value);
+          if (agent && this.opts.agentModels) return void this.pickAgentModel(agent);
+        }
+        void this.selectModel(value);
+      },
+      { selected },
+    );
+  }
+
+  /** The second level for an agent: its default, or one of its own models. */
+  private async pickAgentModel(agent: AgentSpec): Promise<void> {
+    let models: { id: string; name?: string; description?: string }[] = [];
+    if (agent.protocol !== "claude-code") this.notice("info", `Asking ${agent.name} which models it offers…`);
+    try {
+      models = (await this.opts.agentModels?.(agent.id)) ?? [];
+    } catch (error) {
+      this.notice("warning", `${agent.name} did not list its models (${error instanceof Error ? error.message.split("\n")[0] : String(error)}). Using its default.`);
+    }
+    const current = this.session.model.provider === "agent" ? modelRef(this.session.model) : undefined;
+    const base = `agent/${agent.id}`;
+    const items: SelectItem[] = [
+      { value: base, label: "default", description: `whatever ${agent.name} is set to use${current === base ? " · current" : ""}` },
+      ...models.map((m) => ({
+        value: `${base}/${m.id}`,
+        label: m.id,
+        description: `${m.name && m.name !== m.id ? m.name : prettyModel(m.id)}${m.description ? ` — ${m.description}` : ""}${current === `${base}/${m.id}` ? " · current" : ""}`,
+      })),
+    ];
+    this.showPicker(items, `${agent.name} · pick its model${models.length === 0 ? " (it lists none)" : ` · ${models.length} models`}`, (value) => void this.selectModel(value), {
+      ...(current ? { selected: current } : {}),
+      hint: "↑↓ move · enter choose · esc back to providers",
+      onBack: () => void this.pickModel(),
+    });
+  }
+
+  private pickProviderModel(providerId: string, models: ModelInfo[]): void {
+    const items: SelectItem[] = models.map((m) => ({
+      value: modelRef(m),
+      label: m.id,
+      description: `${m.name !== m.id ? `${m.name} · ` : ""}${formatTokens(m.contextWindow)} ctx${m.cost && m.cost.input > 0 ? ` · $${m.cost.input}/$${m.cost.output} per M` : ""}${modelRef(m) === modelRef(this.session.model) ? " · current" : ""}`,
+    }));
+    this.showPicker(items, `${providerId} · ${models.length} model${models.length === 1 ? "" : "s"}`, (value) => void this.selectModel(value), {
+      selected: modelRef(this.session.model),
+      hint: "↑↓ move · enter choose · esc back to providers",
+      onBack: () => void this.pickModel(),
+    });
+  }
+
+  /** Ask for a provider's API key, hidden, save it, then list its models. */
+  private askForKey(providerId: string, models: ModelInfo[]): void {
+    const save = this.opts.saveKey;
+    if (!save) return this.notice("info", `${providerId} needs an API key. Run "fry auth set ${providerId}" in a terminal.`);
+    const prompt = new SecretPrompt(
+      this.theme,
+      `API key for ${providerId}`,
+      `The key stays hidden and is saved in Fry's key file, readable only by you. enter saves · esc goes back.\nOr run "fry auth set ${providerId}", or set the provider's usual environment variable.`,
+    );
+    prompt.onCancel = () => void this.pickModel();
+    prompt.onSubmit = (key) => {
+      if (!key) return void this.pickModel();
+      if (/\s/.test(key)) {
+        this.closePanel();
+        return this.notice("warning", "That key contains spaces, so it was not saved.");
+      }
+      let where: string;
+      try {
+        where = save(providerId, key);
+      } catch (error) {
+        this.closePanel();
+        return this.notice("error", error instanceof Error ? error.message : String(error));
+      }
+      this.notice("success", `Saved the ${providerId} key (…${key.slice(-4)}) to ${where}.`);
+      this.pickProviderModel(providerId, models);
+    };
+    this.showPanel(prompt);
   }
 
   private pickSession(): void {
@@ -790,40 +1020,34 @@ export class ChatApp {
     });
   }
 
-  private showPicker(items: SelectItem[], title: string, onSelect: (value: string) => void): void {
-    const list = new SelectList(items, 12, this.theme.selectList());
-    const close = () => {
-      this.overlay?.hide();
-      this.overlay = undefined;
-      this.focusInput();
-      this.tui.requestRender();
-    };
-    list.onSelect = (item) => {
-      close();
+  private showPicker(items: SelectItem[], title: string, onSelect: (value: string) => void, opts: { selected?: string; hint?: string; onBack?: () => void } = {}): void {
+    const rows = this.tui.terminal.rows || 24;
+    const picker = new Picker(this.theme, items, {
+      title,
+      maxVisible: Math.min(14, Math.max(3, rows - 12)),
+      ...(opts.selected ? { selected: opts.selected } : {}),
+      ...(opts.hint ? { hint: opts.hint } : {}),
+    });
+    picker.onSelect = (item) => {
+      this.closePanel();
       onSelect(item.value);
     };
-    list.onCancel = close;
-    // Filter as the user types, like a command palette.
-    let filter = "";
-    const wrapper = {
-      render: (width: number) => [this.theme.fg("accent", ` ${title}`) + (filter ? this.theme.fg("muted", `  ${filter}`) : ""), ...list.render(width)],
-      handleInput: (data: string) => {
-        if (data.length === 1 && data >= " " && data !== "\x7f") {
-          filter += data;
-          list.setFilter(filter);
-        } else if (matchesKey(data, Key.backspace)) {
-          filter = filter.slice(0, -1);
-          list.setFilter(filter);
-        } else {
-          list.handleInput(data);
-        }
-        this.tui.requestRender();
-      },
-      invalidate: () => list.invalidate(),
+    picker.onCancel = () => {
+      this.closePanel();
+      opts.onBack?.();
     };
-    this.overlay = this.tui.showOverlay(wrapper, { width: "70%", minWidth: 40, maxHeight: 16, anchor: "center" });
-    this.tui.setFocus(wrapper);
-    this.tui.requestRender();
+    this.showPanel(picker);
+  }
+
+  /** Open a picker or prompt in place of the input box. */
+  private showPanel(panel: Component): void {
+    this.panel = panel;
+    this.syncInput();
+  }
+
+  private closePanel(): void {
+    this.panel = undefined;
+    this.syncInput();
   }
 
   private usageText(): string {

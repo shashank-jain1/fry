@@ -8,7 +8,7 @@
 | 1. Coding agent | Built, real-model check pending | [phase-1-coding-agent.md](phase-1-coding-agent.md) |
 | 2. Context engine | Built, real-model check pending | [phase-2-context-engine.md](phase-2-context-engine.md) |
 | 3. Extensibility and workflows | Built, real-model check pending; 3b items listed | [phase-3-extensibility.md](phase-3-extensibility.md) |
-| 4. Models and agents | Planned | [phase-4-models-and-agents.md](phase-4-models-and-agents.md) |
+| 4. Models and agents | Built, real-model check pending; 4b items listed | [phase-4-models-and-agents.md](phase-4-models-and-agents.md) |
 | 5. Personal assistant | Planned | [phase-5-assistant.md](phase-5-assistant.md) |
 | 6. Hardening | Planned | [phase-6-hardening.md](phase-6-hardening.md) |
 | 7. GUI | Planned | [phase-7-gui.md](phase-7-gui.md) |

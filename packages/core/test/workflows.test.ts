@@ -1,10 +1,14 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  type AgentBackendHost,
   type AgentDefinition,
+  type AgentSpec,
   builtinTools,
+  createModelResolver,
   EventLog,
   type ModelInfo,
   type ModelProvider,
@@ -21,6 +25,9 @@ import {
   ExprError,
   findWorkflows,
   GATE_TOOL,
+  type LoopStep,
+  type ParallelStep,
+  type PromptStep,
   loadScriptWorkflow,
   loadWorkflow,
   parseWorkflow,
@@ -41,6 +48,8 @@ interface Reply {
   cost?: number;
   /** Wait for this before answering; an abort ends the wait. */
   hold?: Promise<void>;
+  /** Fail before any output with this error text. */
+  fail?: string;
 }
 
 interface Recorded {
@@ -84,6 +93,10 @@ class RecordingProvider implements ModelProvider {
     }
     if (req.signal?.aborted) {
       yield { type: "done", result: { parts: [], usage, stopReason: "aborted" } };
+      return;
+    }
+    if (reply.fail) {
+      yield { type: "done", result: { parts: [], usage: { ...usage, cost: 0 }, stopReason: "error", error: reply.fail } };
       return;
     }
     const parts: ({ type: "text"; text: string } | { type: "toolCall"; id: string; name: string; args: Record<string, unknown> })[] = [];
@@ -262,7 +275,7 @@ steps:
     const has = (re: RegExp) => expect(problems.some((p) => re.test(p)), `${re} in\n${problems.join("\n")}`).toBe(true);
     has(/^steps\[1\]\.id: "a" is used by an earlier step/);
     has(/^steps\[2\]\.loop\.max: must be a whole number from 1 to 50/);
-    has(/^steps\[2\]\.loop\.steps\[0\]: needs exactly one of prompt, run, parallel, foreach, loop, gate, workflow \(found prompt, run\)/);
+    has(/^steps\[2\]\.loop\.steps\[0\]: needs exactly one of prompt, run, parallel, foreach, loop, gate, workflow, council, arena, architect \(found prompt, run\)/);
     has(/^steps\[3\]\.id: is required/);
     has(/^steps\[4\]\.mode: must be one of/);
     has(/^steps\[4\]\.prompt: Bad expression/);
@@ -331,7 +344,7 @@ steps: [{ id: a, prompt: x }]`,
   });
 
   it("parses all three built-ins", () => {
-    expect(Object.keys(BUILTIN_WORKFLOWS).sort()).toEqual(["bugfix", "plan-implement-review", "research"]);
+    expect(Object.keys(BUILTIN_WORKFLOWS).sort()).toEqual(["bugfix", "council", "plan-implement-review", "research"]);
     for (const [name, text] of Object.entries(BUILTIN_WORKFLOWS)) {
       const def = parseWorkflow(text, `builtin:${name}`);
       expect(def.name).toBe(name);
@@ -833,5 +846,269 @@ export default async function (wf) {
     expect(await loadWorkflow("builtin:research", { cwd, configDir: config, trusted: false })).toMatchObject({ name: "research", source: "builtin:research" });
     await expect(loadWorkflow("script", { cwd, configDir: config, trusted: false })).rejects.toThrow(/trusted folder/);
     expect(await loadWorkflow("script", { cwd, configDir: config, trusted: true })).toMatchObject({ kind: "script" });
+  });
+});
+
+// ── Phase 4: external agents, fallback chains, roles, shorthands, worktrees, goal ──
+
+/** A fake agent backend host: each agent answers with its function's text, and may write files in its folder. */
+function fakeAgents(behaviours: Record<string, (cwd: string, prompt: string) => string | Promise<string>>) {
+  const prompts: { agent: string; cwd: string; text: string }[] = [];
+  const specs: AgentSpec[] = Object.keys(behaviours).map((id) => ({ id, name: `Fake ${id}`, command: "fake-agent", args: [], source: "config", status: "ready" }));
+  const host: AgentBackendHost = {
+    list: () => specs,
+    get: (id) => specs.find((s) => s.id === id),
+    async open(o) {
+      let n = 0;
+      return {
+        agentId: o.agentId,
+        agentSessionId: `fake-${o.agentId}-${++n}`,
+        async prompt(content) {
+          const text = content.map((c) => c.text).join("\n");
+          prompts.push({ agent: o.agentId, cwd: o.cwd, text });
+          const reply = await behaviours[o.agentId]!(o.cwd, text);
+          o.callbacks.update({ type: "text", delta: reply });
+          return { stopReason: "end_turn" as const };
+        },
+        async close() {},
+      };
+    },
+  };
+  return { host, prompts };
+}
+
+function gitRepo(): string {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fry-wfrepo-")));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Test User");
+  git("config", "user.email", "test@example.com");
+  git("config", "commit.gpgsign", "false");
+  writeFileSync(join(root, "a.txt"), "one\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "init");
+  return root;
+}
+
+describe("phase 4 workflow schema", () => {
+  it("parses model chains, worktree steps and external agents, rejecting tools and model for acp: agents", () => {
+    const def = parseWorkflow(
+      `name: p4
+steps:
+  - id: a
+    model: [alpha, beta]
+    worktree: true
+    prompt: x
+  - id: b
+    agent: acp:claude
+    prompt: y
+`,
+      "/w/p4.yaml",
+    );
+    expect(def.steps[0]).toMatchObject({ kind: "prompt", model: ["alpha", "beta"], worktree: true });
+    expect(def.steps[1]).toMatchObject({ kind: "prompt", agent: "acp:claude" });
+    let error: WorkflowError | undefined;
+    try {
+      parseWorkflow(
+        `name: bad
+steps:
+  - { id: a, agent: "acp:claude", tools: [read], prompt: x }
+  - { id: b, agent: "acp:claude", model: alpha, prompt: x }
+  - { id: c, model: [], prompt: x }
+  - { id: d, worktree: yes-please, prompt: x }
+  - { id: e, council: { models: [alpha], prompt: x } }
+  - { id: f, gate: { review: { prompt: x, worktree: true } } }
+`,
+        "/w/bad.yaml",
+      );
+    } catch (e) {
+      error = e as WorkflowError;
+    }
+    const text = error!.problems.join("\n");
+    expect(text).toMatch(/steps\[0\]\.tools: does not apply to the external agent "acp:claude"/);
+    expect(text).toMatch(/steps\[1\]\.model: does not apply to the external agent/);
+    expect(text).toMatch(/steps\[2\]\.model: must be a model name or a list/);
+    expect(text).toMatch(/steps\[3\]\.worktree: must be true or false/);
+    expect(text).toMatch(/steps\[4\]\.council\.models: must be a list of at least two/);
+    expect(text).toMatch(/steps\[5\]\.gate\.review: unknown field "worktree"/);
+  });
+
+  it("expands council, arena, architect and second_opinion into existing step kinds", () => {
+    const def = parseWorkflow(
+      `name: shorthands
+steps:
+  - id: ask
+    council: { models: [alpha, role:planner], prompt: "Q {{ inputs.q }}", synthesise: gamma }
+  - id: race
+    arena: { models: [alpha, beta], prompt: P, judge: gamma }
+  - id: build
+    architect: { planner: alpha, editor: beta, prompt: B }
+  - id: checked
+    model: beta
+    prompt: C
+    second_opinion: { model: gamma }
+`,
+      "/w/s.yaml",
+    );
+    const [ask, race, build, checked] = def.steps as LoopStep[];
+    expect(ask).toMatchObject({ kind: "loop", max: 1, result: "{{ steps.synthesis.output }}" });
+    const members = (ask!.steps[0] as ParallelStep).steps as PromptStep[];
+    expect(members.map((m) => [m.id, m.model, m.agent])).toEqual([
+      ["alpha", "alpha", "explore"],
+      ["role-planner", "role:planner", "explore"],
+    ]);
+    expect(ask!.steps[1]).toMatchObject({ id: "synthesis", model: "gamma" });
+    expect(race!.steps.map((s) => s.id)).toEqual(["answers", "judge"]);
+    expect(race!.result).toEqual({ answers: "{{ steps.answers.output }}", ranking: "{{ steps.judge.output }}" });
+    expect(build!.steps.map((s) => [s.id, (s as PromptStep).model, (s as PromptStep).agent])).toEqual([
+      ["plan", "alpha", "explore"],
+      ["edit", "beta", undefined],
+    ]);
+    expect(checked!.steps.map((s) => s.kind)).toEqual(["prompt", "gate"]);
+    expect(checked!.steps[1]).toMatchObject({ gate: { type: "review", model: "gamma" } });
+  });
+});
+
+describe("phase 4 workflow engine", () => {
+  it("runs a council: each model answers, then the synthesiser sees every answer", async () => {
+    const { host, provider, log } = setup((req) => {
+      if (req.model.id === "gamma") return { text: `SYNTH(${userText(req).includes("ANSWER-alpha") && userText(req).includes("ANSWER-beta")})` };
+      return { text: `ANSWER-${req.model.id}` };
+    });
+    const def = parseWorkflow(`name: c\nsteps:\n  - id: ask\n    council: { models: [alpha, beta], prompt: "Which?", synthesise: gamma }\n`, "/w/c.yaml");
+    const run = startWorkflow(def, host, { inputs: {} });
+    const result = await run.done;
+    expect(result).toMatchObject({ status: "done", output: "SYNTH(true)" });
+    expect(provider.calls.map((c) => c.model).sort()).toEqual(["alpha", "beta", "gamma"]);
+    expect(stepEvents(log, run.id)).toContain("ask[0].answers.alpha:finished");
+  });
+
+  it("moves a step to the next model in its chain when the first fails before output", async () => {
+    const { host, log } = setup((req) => (req.model.id === "alpha" ? { fail: "529 overloaded" } : { text: `from ${req.model.id}` }));
+    const def = parseWorkflow(`name: f\nsteps:\n  - id: s\n    model: [alpha, beta]\n    prompt: hi\n`, "/w/f.yaml");
+    const run = startWorkflow(def, host, { inputs: {} });
+    const result = await run.done;
+    expect(result).toMatchObject({ status: "done", output: "from beta" });
+    const step = log.events(run.id).findLast((e) => e.type === "workflow.step" && e.path === "s");
+    expect(step).toMatchObject({ status: "finished", model: "test/beta" });
+    const childId = step?.type === "workflow.step" ? step.childId! : "";
+    expect(log.events(childId).some((e) => e.type === "model.fallback" && e.from === "test/alpha" && e.to === "test/beta")).toBe(true);
+  });
+
+  it("resolves role: models through the host, falling back to the default model for an unset role", async () => {
+    const { host, provider } = setup(() => ({ text: "ok" }));
+    host.resolveModel = createModelResolver({ provider, roles: { planner: "beta" } });
+    const def = parseWorkflow(`name: r\nsteps:\n  - { id: a, model: "role:planner", prompt: A }\n  - { id: b, model: "role:reviewer", prompt: B }\n  - { id: c, model: ["role:reviewer", gamma], prompt: C }\n`, "/w/r.yaml");
+    await startWorkflow(def, host, { inputs: {} }).done;
+    expect(provider.calls.map((c) => c.model)).toEqual(["beta", "alpha", "gamma"]);
+  });
+
+  it("renders model templates, as the built-in council does", async () => {
+    const { host, provider } = setup((req) => ({ text: req.model.id === "gamma" ? "combined" : `answer from ${req.model.id}` }));
+    const def = parseWorkflow(BUILTIN_WORKFLOWS.council!, "builtin:council");
+    const result = await startWorkflow(def, host, { inputs: { question: "Why?", models: ["alpha", "beta"], synthesise: "gamma" } }).done;
+    expect(result).toMatchObject({ status: "done", output: "combined" });
+    expect(provider.calls.map((c) => c.model)).toEqual(expect.arrayContaining(["alpha", "beta", "gamma"]));
+    expect(provider.calls.find((c) => c.model === "gamma")!.user).toContain("answer from alpha");
+  });
+
+  it("runs steps on external agents named acp:<id> or by a known id, and rejects tools for them", async () => {
+    const { host: agents, prompts } = fakeAgents({ claude: () => "claude says hi", opencode: () => '```json\n{"n": 2}\n```' });
+    const { host, provider, log } = setup(() => ({ text: "fry step" }));
+    host.agentBackends = agents;
+    const def = parseWorkflow(
+      `name: ext
+steps:
+  - { id: a, agent: "acp:claude", prompt: "first" }
+  - { id: b, agent: opencode, prompt: "second {{ steps.a.output }}", output: { type: object, properties: { n: { type: number } }, required: [n] } }
+  - { id: c, model: beta, prompt: "fry after {{ steps.b.output.n }}" }
+`,
+      "/w/ext.yaml",
+    );
+    const run = startWorkflow(def, host, { inputs: {} });
+    const result = await run.done;
+    expect(result).toMatchObject({ status: "done", output: "fry step" });
+    expect(prompts.map((p) => p.agent)).toEqual(["claude", "opencode"]);
+    expect(prompts[1]!.text).toContain("second claude says hi");
+    expect(prompts[1]!.text).toContain("End your reply with a JSON object");
+    expect(provider.calls.map((c) => c.user).join()).toContain("fry after 2");
+    const steps = log.events(run.id).filter((e) => e.type === "workflow.step" && e.status === "finished");
+    expect(steps.map((e) => (e.type === "workflow.step" ? e.model : ""))).toEqual(["agent/claude", "agent/opencode", "test/beta"]);
+
+    const bad = parseWorkflow(`name: bad\nsteps:\n  - { id: a, agent: opencode, tools: [read], prompt: x }\n`, "/w/bad.yaml");
+    const failed = await startWorkflow(bad, host, { inputs: {} }).done;
+    expect(failed.error).toMatch(/tools: does not apply to the external agent "opencode"/);
+    const missing = parseWorkflow(`name: m\nsteps:\n  - { id: a, agent: "acp:nobody", prompt: x }\n`, "/w/m.yaml");
+    expect((await startWorkflow(missing, host, { inputs: {} }).done).error).toMatch(/no external agent "nobody" \(known: claude, opencode\)/);
+  });
+
+  it("runs a worktree step in its own branch and reports branch and diff", async () => {
+    const repo = gitRepo();
+    const { host } = setup((req) => (hasToolResult(req) ? { text: "wrote it" } : { calls: [{ name: "write", args: { path: "new.txt", content: "hi\n" } }] }));
+    host.cwd = repo;
+    host.dataDir = join(repo, "..", "data");
+    const def = parseWorkflow(`name: wt\nsteps:\n  - { id: edit, worktree: true, prompt: "add a file" }\n`, "/w/wt.yaml");
+    const run = startWorkflow(def, host, { inputs: {} });
+    const result = await run.done;
+    expect(result.status).toBe("done");
+    const out = result.output as { text: string; branch: string; diff: string };
+    expect(out.text).toBe("wrote it");
+    expect(out.branch).toMatch(/^fry\/.+\/edit$/);
+    expect(out.diff).toMatch(/new\.txt/);
+    expect(existsSync(join(repo, "new.txt"))).toBe(false);
+    expect(execFileSync("git", ["show", `${out.branch}:new.txt`], { cwd: repo, encoding: "utf8" })).toBe("hi\n");
+    expect(execFileSync("git", ["log", "-1", "--format=%s", out.branch], { cwd: repo, encoding: "utf8" }).trim()).toBe("fry: wt edit");
+    const kinds = host.log.events(run.id).map((e) => e.type);
+    expect(kinds).toContain("worktree.created");
+    expect(kinds).toContain("worktree.removed");
+  });
+
+  it("offers the built-in oracle and librarian agents, oracle on role:oracle then role:planner", async () => {
+    const { host, provider } = setup(() => ({ text: "ok" }));
+    const def = parseWorkflow(`name: b\nsteps:\n  - { id: o, agent: oracle, prompt: ORACLE-Q }\n  - { id: l, agent: librarian, prompt: LIBRARIAN-Q }\n`, "/w/b.yaml");
+    host.resolveModel = createModelResolver({ provider, roles: { planner: "beta" } });
+    await startWorkflow(def, host, { inputs: {} }).done;
+    host.resolveModel = createModelResolver({ provider, roles: { oracle: "gamma", planner: "beta" } });
+    await startWorkflow(def, host, { inputs: {} }).done;
+    host.resolveModel = createModelResolver({ provider });
+    await startWorkflow(def, host, { inputs: {} }).done;
+    const oracle = provider.calls.filter((c) => c.user.includes("ORACLE-Q"));
+    expect(oracle.map((c) => c.model)).toEqual(["beta", "gamma", "alpha"]);
+    expect(oracle[0]!.system).toContain("direct recommendation");
+    const librarian = provider.calls.find((c) => c.user.includes("LIBRARIAN-Q"))!;
+    expect(librarian.tools.sort()).toEqual(["glob", "grep", "read", "web_fetch"]);
+    // A custom agent of the same name replaces the built-in.
+    const mine: AgentDefinition = { name: "oracle", description: "mine", prompt: "MY ORACLE", source: { scope: "project", origin: "fry", file: "/x.md" } };
+    host.agents = [mine];
+    await startWorkflow(def, host, { inputs: {} }).done;
+    expect(provider.calls.findLast((c) => c.user.includes("ORACLE-Q"))!.system).toContain("MY ORACLE");
+  });
+
+  it("lists council, manager and goal as built-ins", async () => {
+    const cwd = tempDir();
+    const names = findWorkflows({ cwd, configDir: "", trusted: false }).workflows.filter((w) => w.kind === "builtin").map((w) => w.name);
+    expect(names).toEqual(expect.arrayContaining(["council", "manager", "goal"]));
+    expect(await loadWorkflow("manager", { cwd, configDir: "", trusted: false })).toMatchObject({ kind: "script", source: "builtin:manager" });
+    expect(await loadWorkflow("builtin:goal", { cwd, configDir: "", trusted: false })).toMatchObject({ kind: "script", name: "goal" });
+  });
+
+  it("goal mode works in rounds until the check passes", async () => {
+    let round = 0;
+    const { host, cwd } = setup((req) => {
+      if (hasToolResult(req)) return { text: `round done` };
+      round++;
+      return round === 2 ? { calls: [{ name: "write", args: { path: "done.txt", content: "yes\n" } }] } : { text: "still working" };
+    });
+    const def = await loadWorkflow("goal", { cwd, configDir: "", trusted: false });
+    const run = startWorkflow(def, host, { inputs: { goal: "make done.txt exist", check: "test -f done.txt", max: 4 } });
+    const result = await run.done;
+    expect(result).toMatchObject({ status: "done", output: { met: true, rounds: 2, by: "check" } });
+    expect(readFileSync(join(cwd, "done.txt"), "utf8")).toBe("yes\n");
+    expect(stepEvents(host.log, run.id)).toEqual(["round-1:started", "round-1:finished", "check-1:started", "check-1:failed", "round-2:started", "round-2:finished", "check-2:started", "check-2:finished", "finished:done"]);
+    const second = host.log.events(host.log.events(run.id).flatMap((e) => (e.type === "workflow.step" && e.path === "round-2" && e.childId ? [e.childId] : []))[0]!);
+    expect(second.some((e) => e.type === "user.message" && e.text.includes("The check `test -f done.txt` failed"))).toBe(true);
+
+    const never = startWorkflow(def, host, { inputs: { goal: "impossible", check: "false", max: 2 } });
+    expect(await never.done).toMatchObject({ status: "failed", error: expect.stringMatching(/not met after 2 rounds/) });
   });
 });

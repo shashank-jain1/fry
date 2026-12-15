@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline/promises";
 import {
+  type AgentBackendHost,
   type AgentDefinition,
   type AnyTool,
   builtinTools,
@@ -28,6 +29,12 @@ export interface WorkflowContext {
   trusted: boolean;
   agents: AgentDefinition[];
   tools?: AnyTool[];
+  /** Fry's data folder: manager mode and `worktree: true` steps put worktrees under it. */
+  dataDir?: string;
+  /** External agents steps may name (`acp:<id>`), Phase 4 §8.1. */
+  agentBackends?: AgentBackendHost;
+  /** Resolves `role:`, `agent/` and alias refs (createModelResolver); provider + MODEL_ALIASES when absent. */
+  resolveModel?: (ref: string) => ModelInfo | undefined;
 }
 
 /** A workflow host: agent steps get the session's provider, rules, hooks and tools. */
@@ -38,10 +45,12 @@ export function workflowHost(ctx: WorkflowContext, model: ModelInfo, mode: Permi
     cwd,
     base,
     defaultModel: model,
-    resolveModel: (ref) => ctx.base.provider.resolveModel(MODEL_ALIASES[ref] ?? ref),
+    resolveModel: ctx.resolveModel ?? ((ref) => ctx.base.provider.resolveModel(MODEL_ALIASES[ref] ?? ref)),
     tools: tools ?? builtinTools({ agents: ctx.agents }),
     agents: ctx.agents,
     mode,
+    ...(ctx.dataDir ? { dataDir: ctx.dataDir } : {}),
+    ...(ctx.agentBackends ? { agentBackends: ctx.agentBackends } : {}),
   };
 }
 
@@ -121,7 +130,7 @@ export async function workflowCommand(ctx: WorkflowContext, model: ModelInfo, mo
 }
 
 /** Run to the end, printing steps to stderr. Approvals are asked on the terminal, or refused without one. */
-async function drive(run: WorkflowRun): Promise<WorkflowResult> {
+export async function drive(run: WorkflowRun): Promise<WorkflowResult> {
   const interactive = process.stdin.isTTY && process.stderr.isTTY;
   const rl = interactive ? createInterface({ input: process.stdin, output: process.stderr }) : undefined;
   const onSigint = () => run.abort();
@@ -154,7 +163,7 @@ async function drive(run: WorkflowRun): Promise<WorkflowResult> {
   }
 }
 
-function glyph(status: string): string {
+export function glyph(status: string): string {
   return status === "finished" ? "✓" : status === "failed" ? "✗" : status === "skipped" ? "⊘" : status === "reused" ? "↺" : "…";
 }
 

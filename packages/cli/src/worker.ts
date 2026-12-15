@@ -1,0 +1,213 @@
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { Writable } from "node:stream";
+import {
+  type AgentBackendHost,
+  type ModelProvider,
+  builtinTools,
+  Checkpoints,
+  type Effort,
+  type EventLog,
+  type McpServerConfig,
+  type ModelInfo,
+  type PermissionMode,
+  Redactor,
+  type SandboxConfig,
+  sandboxAvailable,
+  Session,
+  type SessionOptions,
+  type SessionRow,
+  TrustStore,
+} from "@fry/core";
+import type { AuthStore } from "./auth.js";
+import { loadConfig, withProjectSettings } from "./config.js";
+import { loadExtensions } from "./extensions.js";
+import type { WorkflowContext } from "./workflows.js";
+
+/**
+ * What `fry acp` and `fry mcp` need from the rest of the CLI: sessions opened in any folder,
+ * as if `fry` had been started there. main.ts builds the real one with createWorkerHost;
+ * tests build one around a scripted provider.
+ */
+export interface WorkerHost {
+  version: string;
+  /** The folder used when a caller names none. */
+  defaultCwd: string;
+  /** Open a new session, or resume one when `resumeId` is set. Throws for an unknown id or model. */
+  open(request: OpenRequest): Promise<WorkerSession>;
+  /** A session row by id or id suffix. */
+  findSession(id: string): SessionRow | undefined;
+  /** Recent top-level sessions, newest first; every folder when `cwd` is absent. */
+  listSessions(cwd?: string, limit?: number): SessionRow[];
+  /** What a headless workflow run needs in this folder. Absent: workflows are not offered. */
+  workflow?(cwd: string): Promise<{ context: WorkflowContext; model: ModelInfo; dispose(): Promise<void> }>;
+}
+
+export interface OpenRequest {
+  cwd: string;
+  /** Extra MCP servers, added to the folder's own. */
+  mcpServers?: Record<string, McpServerConfig>;
+  /** Model reference or alias; the host's default when absent. */
+  model?: string;
+  /** Permission mode; the folder's configured mode (or ask) when absent. */
+  mode?: PermissionMode;
+  resumeId?: string;
+}
+
+export interface WorkerSession {
+  session: Session;
+  /** Close the session and anything opened for it (MCP servers). */
+  dispose(): Promise<void>;
+}
+
+export interface WorkerHostOptions {
+  paths: { config: string; data: string };
+  auth: AuthStore;
+  provider: ModelProvider;
+  log: EventLog;
+  /** Agent backends sessions may run on (`agent/<id>`). */
+  agentBackends?: AgentBackendHost;
+  /** The summariser role's model, for compaction. */
+  summariserModel?: ModelInfo;
+  /** The model sessions use when a request names none. */
+  model: ModelInfo;
+  effort?: Effort;
+  /** A mode given on the command line; overrides the folders' configured modes. */
+  mode?: PermissionMode;
+  defaultCwd: string;
+  version: string;
+  /** Where notices go. Never stdout: it carries the protocol. Defaults to stderr. */
+  notice?: (text: string) => void;
+}
+
+/**
+ * The real host: per folder it reads the config (with the folder's trust), loads its
+ * extensions, adds the caller's MCP servers, and sets up checkpoints and the sandbox the
+ * way main.ts does for an interactive session.
+ */
+export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
+  const notice = opts.notice ?? ((text: string) => void process.stderr.write(`fry: ${text}\n`));
+  const trust = new TrustStore(opts.paths.config);
+  let sandboxCheck: Promise<{ ok: boolean; reason?: string }> | undefined;
+
+  async function prepare(cwd: string, mcpServers: Record<string, McpServerConfig> | undefined) {
+    const trusted = trust.isTrusted(cwd);
+    const { config, ignored } = withProjectSettings(loadConfig(opts.paths.config), cwd, trusted);
+    if (ignored.length > 0) notice(`${cwd}: ignored from .fry/settings.json because the folder is not trusted: ${ignored.join(", ")}.`);
+    const ext = loadExtensions({ cwd, configDir: opts.paths.config, trusted, version: opts.version, onNotice: notice, ...(mcpServers ? { extraMcpServers: mcpServers } : {}) });
+    for (const w of ext.warnings) notice(w);
+    const smallModel = config.smallModel ? opts.provider.resolveModel(config.smallModel) : undefined;
+    let checkpoints: Checkpoints | undefined;
+    if (config.checkpoints !== false) {
+      const store = new Checkpoints({ workspace: cwd, storeDir: join(opts.paths.data, "checkpoints", createHash("sha256").update(cwd).digest("hex").slice(0, 16)) });
+      if ((await store.available()).ok) checkpoints = store;
+    }
+    let sandbox: SandboxConfig | undefined;
+    if (config.sandbox?.enabled === true) sandbox = config.sandbox;
+    else if (config.sandbox?.enabled !== false) {
+      sandboxCheck ??= sandboxAvailable({ network: config.sandbox?.network ?? "allowlist" });
+      if ((await sandboxCheck).ok) sandbox = config.sandbox ?? {};
+    }
+    const effort = opts.effort ?? config.effort;
+    const mode = opts.mode ?? config.mode;
+    const base: Omit<SessionOptions, "model"> = {
+      log: opts.log,
+      provider: opts.provider,
+      cwd,
+      version: opts.version,
+      configDir: opts.paths.config,
+      spillRoot: join(opts.paths.data, "spill"),
+      redactor: new Redactor(process.env, opts.auth.values()),
+      ...(effort ? { effort } : {}),
+      ...(mode ? { mode } : {}),
+      ...(config.permissions ? { rules: config.permissions } : {}),
+      ...(config.maxSteps ? { maxSteps: config.maxSteps } : {}),
+      ...(config.cacheRetention ? { cacheRetention: config.cacheRetention } : {}),
+      ...(config.context ? { context: config.context } : {}),
+      ...(config.budget ? { budget: config.budget } : {}),
+      ...(smallModel ? { smallModel } : {}),
+      ...(opts.summariserModel ? { summariserModel: opts.summariserModel } : {}),
+      ...(opts.agentBackends ? { agentBackends: opts.agentBackends } : {}),
+      ...(checkpoints ? { checkpoints } : {}),
+      ...(sandbox ? { sandbox, secretFiles: [opts.auth.path] } : {}),
+      tools: builtinTools({ agents: ext.agents, extra: ext.tools }),
+      ...(ext.agents.length > 0 ? { agents: ext.agents } : {}),
+      ...(ext.hooks ? { hooks: ext.hooks } : {}),
+    };
+    ext.mcp?.start();
+    return { base, ext, trusted, config };
+  }
+
+  function resolveModel(ref: string | undefined): ModelInfo {
+    if (!ref) return opts.model;
+    const model = opts.provider.resolveModel(ref);
+    if (!model) throw new Error(`Unknown model "${ref}". \`fry models\` lists them.`);
+    return model;
+  }
+
+  return {
+    version: opts.version,
+    defaultCwd: opts.defaultCwd,
+    async open(request) {
+      const model = resolveModel(request.model);
+      if (!(await opts.provider.isConfigured(model))) throw new Error(`${model.provider}/${model.id} needs an API key for ${model.provider}.`);
+      const { base, ext } = await prepare(request.cwd, request.mcpServers);
+      const options: SessionOptions = { ...base, model, ...(request.mode ? { mode: request.mode } : {}) };
+      let session: Session;
+      try {
+        session = request.resumeId ? Session.resume(request.resumeId, options) : Session.create(options);
+      } catch (error) {
+        await ext.mcp?.close();
+        throw error;
+      }
+      return {
+        session,
+        async dispose() {
+          session.close();
+          await ext.mcp?.close();
+        },
+      };
+    },
+    findSession: (id) => opts.log.findSession(id),
+    listSessions: (cwd, limit = 20) => topLevel(opts.log, cwd, limit),
+    async workflow(cwd) {
+      const { base, ext, trusted } = await prepare(cwd, undefined);
+      return {
+        context: { base, cwd, configDir: opts.paths.config, trusted, agents: ext.agents },
+        model: opts.model,
+        dispose: async () => void (await ext.mcp?.close()),
+      };
+    },
+  };
+}
+
+/** Sessions a person started: no subagents, no workflow runs. */
+export function topLevel(log: EventLog, cwd: string | undefined, limit: number): SessionRow[] {
+  return log
+    .listSessions({ ...(cwd ? { cwd } : {}), limit: limit * 4 })
+    .filter((r) => !r.parentId && !r.model.startsWith("workflow:"))
+    .slice(0, limit);
+}
+
+/**
+ * Keep stdout for protocol messages only. Returns a stream that writes to the real stdout,
+ * and sends everything else written to process.stdout (console.log, a stray library) to
+ * stderr. `restore` puts things back.
+ */
+export function protectStdout(): { out: Writable; restore(): void } {
+  const stdout = process.stdout;
+  const original = stdout.write.bind(stdout) as (chunk: unknown, cb?: (error?: Error | null) => void) => boolean;
+  const out = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      original(chunk, (error) => callback(error ?? null));
+    },
+  });
+  const redirected = ((chunk: unknown, encoding?: unknown, cb?: unknown) => process.stderr.write(chunk as string, encoding as BufferEncoding, cb as () => void)) as typeof stdout.write;
+  stdout.write = redirected;
+  return {
+    out,
+    restore() {
+      if (stdout.write === redirected) stdout.write = original as typeof stdout.write;
+    },
+  };
+}

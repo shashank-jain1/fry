@@ -42,6 +42,31 @@ export function relativeTime(ts: number, now: number = Date.now()): string {
 }
 
 /** Drop the provider prefix for compact display: "anthropic/claude-sonnet-5-5" → "claude-sonnet-5-5". */
+/**
+ * A model id as people say it: claude-opus-5-5 → Opus 5.5, claude-haiku-4-5-20251001 →
+ * Haiku 4.5, gemini-3.8-flash → Gemini 3.8 Flash. Unknown shapes come back unchanged.
+ */
+const ACRONYMS = new Set(["gpt", "glm", "oss", "ai", "vl", "xl", "qwq", "llm", "moe"]);
+
+export function prettyModel(id: string): string {
+  const base = id.split("/").pop() ?? id;
+  const words = base
+    .replace(/\[.*?\]$/, "")
+    .replace(/^claude-/, "")
+    .replace(/-\d{8}$/, "")
+    .split(/[-_]/)
+    .filter(Boolean);
+  if (words.length === 0) return id;
+  const out: string[] = [];
+  for (const w of words) {
+    const prev = out.at(-1);
+    // Version digits split by dashes (5-5) join with a dot.
+    if (/^\d+$/.test(w) && prev && /\d$/.test(prev) && w.length <= 2) out[out.length - 1] = `${prev}.${w}`;
+    else out.push(/^\d/.test(w) ? w : ACRONYMS.has(w.toLowerCase()) ? w.toUpperCase() : w[0]!.toUpperCase() + w.slice(1));
+  }
+  return out.join(" ");
+}
+
 export function modelLabel(ref: string): string {
   const slash = ref.indexOf("/");
   return slash >= 0 ? ref.slice(slash + 1) : ref;

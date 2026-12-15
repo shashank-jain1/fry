@@ -1,9 +1,9 @@
 import type { EventOf, LoggedEvent, Part, PermissionMode, StopReason, Usage } from "@fry/core";
 import { addUsage, promptTokens, ZERO_USAGE } from "@fry/core";
-import { type Component, Markdown, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { type Component, Markdown, mixColors, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { formatCost, formatDuration, formatPercent, formatTokens, modelLabel } from "./format.js";
 import type { Palette, Theme } from "./theme.js";
-import { gutter, plural, SPINNER, shellOutputLines } from "./tools.js";
+import { gutter, plural, shellOutputLines } from "./tools.js";
 
 /** Pad or cut a styled line to exactly `width` columns. */
 function fit(line: string, width: number): string {
@@ -443,6 +443,23 @@ export class ShellView extends Cached {
 
 // ── working indicator ───────────────────────────────────────────
 
+/** One cell of hot oil: still, a bubble forming, rising, popping. */
+const BUBBLE = ["⣀", "⣀", "⣀", "⣀", "⣤", "⠶", "⠛", "⠉", "⠁", "⠀"];
+/** Where each cell starts in that cycle, so bubbles rise at different times. */
+const BUBBLE_SEEDS = [0, 5, 2, 7, 3, 9];
+
+/** A small pan of sizzling oil: the working line's animation. */
+export function sizzle(theme: Theme, frame: number): string {
+  const cells = BUBBLE_SEEDS.map((seed, i) => {
+    const stage = (frame + seed) % BUBBLE.length;
+    const ch = BUBBLE[stage]!;
+    // Oil glows ember; a bubble turns gold as it rises.
+    const k = stage < 4 ? 0.15 + 0.1 * Math.sin((frame + i) / 2) : Math.min(1, (stage - 3) / 4);
+    return theme.style(ch, { fg: mixColors(theme.palette.ember, theme.palette.gold, Math.max(0, k)) });
+  });
+  return `${theme.fg("faint", "╰")}${cells.join("")}${theme.fg("faint", "╯")}`;
+}
+
 const VERBS = ["Frying", "Sizzling", "Searing", "Sautéing", "Crisping", "Simmering", "Flambéing", "Toasting", "Whisking", "Plating"];
 
 /**
@@ -513,7 +530,7 @@ export class WorkingIndicator implements Component {
     const tokens = this.chars > 0 ? ` · ↓ ${formatTokens(Math.round(this.chars / 4))} tokens` : "";
     const phase = this.phase === "thinking" ? " · thinking" : "";
     const esc = this.interruptible ? " · esc to interrupt" : "";
-    const line = `${t.fg("accent", SPINNER[this.frame % SPINNER.length]!)} ${t.shimmer(label, sweep)} ${t.fg("faint", `(${elapsed}${step}${tokens}${phase}${esc})`)}`;
+    const line = `${sizzle(t, this.frame)} ${t.shimmer(label, sweep)} ${t.fg("faint", `${elapsed}${step}${tokens}${phase}${esc}`)}`;
     const out = ["", truncateToWidth(line, width)];
     for (const q of this.queued) out.push(truncateToWidth(`  ${t.fg("faint", "↳ queued:")} ${t.fg("muted", q.replace(/\s+/g, " "))}`, width));
     return out;
@@ -524,6 +541,12 @@ export class WorkingIndicator implements Component {
 
 export interface StatusInfo {
   model: string;
+  /** How to show the model: "Claude Sonnet 5.5", or the agent's name for an agent backend. */
+  modelName?: string;
+  /** For an agent backend: the model the agent reports, e.g. "Opus 5.5". */
+  modelDetail?: string;
+  /** Where the model comes from: a provider id, or "agent". */
+  source?: string;
   effort?: string;
   mode?: PermissionMode;
   contextTokens: number;
@@ -551,14 +574,20 @@ export class StatusBar extends Cached {
     const i = this.info;
     if (!i) return [""];
     const mode = i.mode ? `  ${modeBadge(t, i.mode)}` : "";
-    const left = `${t.fg("accent", "◆")} ${t.fg("text", modelLabel(i.model))}${i.effort ? t.fg("faint", ` · ${i.effort}`) : ""}${mode}`;
+    const brand = t.pill("fry", "ember");
+    const name = i.modelName ?? modelLabel(i.model);
+    const detail = i.modelDetail ? `${t.fg("faint", " · ")}${t.fg("gold", i.modelDetail)}` : "";
+    // The provider, unless the name already says it (the demo model, "Claude…" from anthropic is kept).
+    const source = i.source && !name.toLowerCase().includes(i.source.toLowerCase()) ? t.fg("faint", ` · ${i.source}`) : "";
+    const left = `${brand} ${t.fg("accent", "◆")} ${t.fg("text", name, { bold: true })}${detail}${source}${i.effort ? t.fg("faint", ` · ${i.effort}`) : ""}${mode}`;
 
     const ratio = i.contextWindow > 0 ? Math.min(i.contextTokens / i.contextWindow, 1) : 0;
     const cells = 10;
     const filled = Math.round(ratio * cells);
     const meterColor = ratio > 0.8 ? "error" : ratio > 0.5 ? "warning" : "success";
     const meter = t.fg(meterColor, "▰".repeat(filled)) + t.fg("faint", "▱".repeat(cells - filled));
-    const ctx = `${t.fg("faint", "ctx")} ${meter} ${t.fg("muted", `${formatPercent(ratio)} of ${formatTokens(i.contextWindow)}`)}`;
+    // Agent backends keep their own context and do not report its size.
+    const ctx = i.contextWindow > 0 ? `${t.fg("faint", "ctx")} ${meter} ${t.fg("muted", `${formatPercent(ratio)} of ${formatTokens(i.contextWindow)}`)}` : t.fg("faint", "context kept by the agent");
     const cache = `${t.fg("faint", "cache")} ${t.fg("muted", formatPercent(i.cacheHitRate))}`;
     const cost = t.fg("muted", formatCost(i.cost));
     const sep = t.fg("faint", "  ");

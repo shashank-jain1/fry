@@ -2,6 +2,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { BUILTIN_WORKFLOWS } from "./builtin.js";
 import type { ScriptWorkflow } from "./engine.js";
+import { goalWorkflow } from "./goal.js";
+import { managerWorkflow } from "./manager.js";
 import { parseWorkflow, type WorkflowDef } from "./schema.js";
 import { loadScriptWorkflow } from "./script.js";
 
@@ -11,6 +13,12 @@ import { loadScriptWorkflow } from "./script.js";
  * then `<configDir>/workflows`, then the built-ins. The first definition of a name wins.
  * Project scripts are code, so they are listed only when the folder is trusted.
  */
+
+/** Built-in workflows written as code: manager mode and goal mode (Phase 4 §7, §9). */
+export const BUILTIN_SCRIPTS: Record<string, ScriptWorkflow> = {
+  goal: goalWorkflow,
+  manager: managerWorkflow,
+};
 
 export interface WorkflowEntry {
   name: string;
@@ -79,6 +87,9 @@ export function findWorkflows(opts: FindOptions): WorkflowListing {
     const description = parseWorkflow(text, `builtin:${name}`).description;
     add({ name, source: `builtin:${name}`, kind: "builtin", scope: "builtin", ...(description ? { description } : {}) });
   }
+  for (const [name, def] of Object.entries(BUILTIN_SCRIPTS)) {
+    add({ name, source: def.source, kind: "builtin", scope: "builtin", ...(def.description ? { description: def.description } : {}) });
+  }
   return { workflows, skipped };
 }
 
@@ -90,8 +101,10 @@ export async function loadWorkflow(nameOrPath: string, opts: FindOptions): Promi
   const looksLikePath = /[\\/]/.test(nameOrPath) || /\.(ya?ml|mjs)$/.test(nameOrPath);
   if (looksLikePath) return loadFile(resolve(opts.cwd, nameOrPath), opts);
   if (nameOrPath.startsWith("builtin:")) {
+    const script = BUILTIN_SCRIPTS[nameOrPath.slice(8)];
+    if (script) return script;
     const text = BUILTIN_WORKFLOWS[nameOrPath.slice(8)];
-    if (text === undefined) throw new Error(`No built-in workflow called "${nameOrPath.slice(8)}". Built-ins: ${Object.keys(BUILTIN_WORKFLOWS).join(", ")}.`);
+    if (text === undefined) throw new Error(`No built-in workflow called "${nameOrPath.slice(8)}". Built-ins: ${[...Object.keys(BUILTIN_WORKFLOWS), ...Object.keys(BUILTIN_SCRIPTS)].join(", ")}.`);
     return parseWorkflow(text, nameOrPath);
   }
   const name = nameOrPath;
@@ -102,7 +115,7 @@ export async function loadWorkflow(nameOrPath: string, opts: FindOptions): Promi
     if (blocked) throw new Error(`Workflow "${name}" was not loaded: ${blocked.reason}`);
     throw new Error(`No workflow called "${name}". Known: ${listing.workflows.map((w) => w.name).join(", ")}.`);
   }
-  if (entry.kind === "builtin") return parseWorkflow(BUILTIN_WORKFLOWS[entry.name]!, entry.source);
+  if (entry.kind === "builtin") return BUILTIN_SCRIPTS[entry.name] ?? parseWorkflow(BUILTIN_WORKFLOWS[entry.name]!, entry.source);
   return loadFile(entry.source, opts);
 }
 

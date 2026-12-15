@@ -1,8 +1,13 @@
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import type { LoggedEvent, PermissionRequest } from "../events.js";
+import type { AgentBackendHost, AgentSpec } from "../agents/types.js";
+import type { LoggedEvent, LoggedEventData, PermissionRequest } from "../events.js";
+import { agentModelRefs, BUILTIN_AGENTS } from "../extensions/agents.js";
 import type { AgentDefinition } from "../extensions/types.js";
+import { shortId } from "../ids.js";
+import { FallbackProvider } from "../models/fallback.js";
+import { agentModel } from "../models/resolve.js";
 import type { EventLog } from "../log.js";
 import { checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "../permissions.js";
 import { type ModelInfo, modelRef, type Usage } from "../provider.js";
@@ -11,6 +16,7 @@ import { Redactor } from "../tools/redact.js";
 import { createToolState } from "../tools/registry.js";
 import type { AnyTool, ToolSessionState } from "../tools/types.js";
 import { coerceArgs, validateArgs } from "../tools/validate.js";
+import { commitWorktree, createWorktree, removeWorktree, type Worktree, worktreeDiff } from "../worktree.js";
 import { BUILTIN_WORKFLOWS } from "./builtin.js";
 import { evaluate, render, renderDeep, type Scope, stringify, truthy } from "./expr.js";
 import {
@@ -18,6 +24,7 @@ import {
   applyInputs,
   type GateStep,
   type InputDef,
+  isAcpAgentName,
   parseWorkflow,
   type PromptStep,
   type RunStep,
@@ -51,6 +58,13 @@ export interface WorkflowHost {
   mode: PermissionMode;
   /** Agent steps running at once; 4 by default. */
   maxParallel?: number;
+  /** Fry's data folder; worktrees go under `<dataDir>/worktrees`. A temp folder when absent. */
+  dataDir?: string;
+  /**
+   * External agents (Phase 4 §8.1). A step naming `acp:<id>`, or an id that is not a Fry agent
+   * but is known here, runs as a child session whose model is `agent/<id>`.
+   */
+  agentBackends?: AgentBackendHost;
 }
 
 /** A script workflow (§8.6), loaded by loadScriptWorkflow. */
@@ -66,7 +80,37 @@ export interface ScriptWorkflow {
   run(wf: WorkflowApi): Promise<unknown>;
 }
 
-export type AgentStepFields = AgentFields & { prompt: string };
+export type AgentStepFields = AgentFields & {
+  prompt: string;
+  /** Run in a fresh worktree (output gains branch and diff). */
+  worktree?: boolean;
+  /** The child session's working directory, e.g. a worktree the script manages itself. */
+  cwd?: string;
+};
+
+/** What the log says about a finished step, for scripts (`wf.info`). */
+export interface StepInfo {
+  ok: boolean;
+  model?: string;
+  childId?: string;
+  cost?: number;
+}
+
+/** A manager-mode task as the task board shows it (Phase 4 §7.4). */
+export interface TaskInfo {
+  /** The task's id within the run, e.g. "t1". */
+  id: string;
+  title: string;
+  /** The agent working on it: "general", a custom agent or `acp:<id>`. */
+  agent: string;
+  status: "planning" | "working" | "verifying" | "passed" | "failed" | "merged";
+  branch?: string;
+  /** The step path of the current worker or reviewer, to match progress events. */
+  stepPath?: string;
+  /** Why it failed, or a note such as "merge declined". */
+  reasons?: string[];
+  attempt?: number;
+}
 
 export type GateFields =
   | { approval: string }
@@ -87,6 +131,29 @@ export interface WorkflowApi {
   gate(id: string, fields: GateFields): Promise<boolean>;
   /** Run functions at once; agent steps still respect the host's maxParallel. */
   parallel<T>(fns: (() => Promise<T>)[]): Promise<T[]>;
+  /** The run's id (its session id in the log). */
+  readonly runId: string;
+  /** The widest permission mode of the run. */
+  readonly mode: PermissionMode;
+  /** The working directory of the run. */
+  readonly cwd: string;
+  /** The host's data folder, for worktrees. */
+  readonly dataDir: string;
+  /**
+   * Run a function once: its result (JSON) is logged as the step's output and reused on
+   * resume, so side effects such as creating a worktree happen once. Throws when it throws.
+   */
+  step<T>(id: string, fn: () => Promise<T>): Promise<T>;
+  /** Run one tool in another folder (a worktree); permission checks use that folder as the root. */
+  toolIn(id: string, cwd: string, tool: string, args: Record<string, unknown>): Promise<{ output: string; ok: boolean }>;
+  /** The model, child session and cost of a finished agent step. */
+  info(id: string): StepInfo | undefined;
+  /** Append a Phase 4 event to the run's log: worktree.*, task.* or a notice. */
+  record(event: Extract<LoggedEventData, { type: "worktree.created" | "worktree.removed" | "task.verified" | "task.merged" | "notice" }>): void;
+  /** Tell viewers about a task's state (the task board). */
+  task(info: TaskInfo): void;
+  /** Show a warning to viewers. */
+  warn(text: string): void;
 }
 
 export interface StartOptions {
@@ -122,6 +189,8 @@ export type WorkflowEvent =
   | { type: "permission.requested"; runId: string; path: string; request: PermissionRequest }
   | { type: "permission.resolved"; runId: string; callId: string }
   | { type: "warning"; runId: string; text: string }
+  /** A manager-mode task changed state (wf.task). */
+  | { type: "task"; runId: string; task: TaskInfo }
   | { type: "run.finished"; runId: string; result: WorkflowResult };
 
 export interface WorkflowResult {
@@ -180,6 +249,7 @@ interface StepResult {
   output: unknown;
   ok: boolean;
   skipped?: boolean;
+  extras?: Extras;
 }
 
 interface BodyResult {
@@ -258,6 +328,8 @@ class Runner {
   private readonly childApprovals = new Map<string, { child: Session; request: PermissionRequest }>();
   private readonly runRules: string[] = [];
   private readonly live = new Map<Session, number>();
+  private readonly states = new Map<string, ToolSessionState>();
+  private readonly infos = new Map<string, StepInfo>();
   private spent = 0;
   private budgetHit = false;
   private approvalSeq = 0;
@@ -403,6 +475,7 @@ class Runner {
     const reused = this.reuse.get(path);
     if (reused) {
       this.emit({ type: "step", runId: this.id, path, kind: step.kind, status: "reused", ...(reused.skipped ? {} : { preview: preview(reused.output) }) });
+      this.noteInfo(path, reused.ok, reused.extras);
       return reused;
     }
     const { log } = this.host;
@@ -445,7 +518,12 @@ class Runner {
       ...(x.usage ? { usage: x.usage, cost: x.usage.cost } : {}),
       preview: preview(body.output),
     });
+    this.noteInfo(path, body.ok, x);
     return { output: body.output, ok: body.ok };
+  }
+
+  private noteInfo(path: string, ok: boolean, x: Extras | undefined): void {
+    this.infos.set(path, { ok, ...(x?.model ? { model: x.model } : {}), ...(x?.childId ? { childId: x.childId } : {}), ...(x?.usage ? { cost: x.usage.cost } : {}) });
   }
 
   private failed(step: StepDef, ctx: Ctx, path: string, error: unknown): StepResult {
@@ -476,6 +554,7 @@ class Runner {
       ...(x.childId ? { childId: x.childId } : {}),
       ...(x.usage ? { usage: x.usage, cost: x.usage.cost } : {}),
     });
+    this.noteInfo(path, false, x);
     if (step.continueOnError || ctx.soft) return { output: failure.origin === path ? failure.output : undefined, ok: false };
     throw failure;
   }
@@ -484,9 +563,10 @@ class Runner {
     const child = (extra: Partial<Ctx> = {}): Ctx => ({ ...ctx, soft: false, ...extra });
     switch (step.kind) {
       case "prompt":
-        return this.agentStep(path, step, this.text(step.prompt, ctx));
+        return this.agentStep(path, this.withModel(step, ctx), this.text(step.prompt, ctx));
       case "run": {
-        const out = await this.callTool(path, step.tool, ctx.literal ? step.args : renderDeep(step.args, this.scope(ctx)));
+        if (step.fn) return { output: await step.fn(), ok: true };
+        const out = await this.callTool(path, step.tool, ctx.literal ? step.args : renderDeep(step.args, this.scope(ctx)), step.cwd);
         if (out.isError) throw new StepFailure(path, `${step.tool} returned an error: ${firstLine(out.content)}`, out.content);
         return { output: out.content, ok: true };
       }
@@ -511,15 +591,19 @@ class Runner {
       }
       case "loop": {
         let prev = new Map<string, StepResult>();
+        let last: Ctx = ctx;
+        // A shorthand's loop picks its output with `result`, rendered in the last iteration's scope.
+        const outputOf = (level: Map<string, StepResult>) => (step.result !== undefined ? renderDeep(step.result, this.scope(last)) : outputsOf(step.steps, level));
         for (let i = 0; i < step.max; i++) {
           // Each iteration starts from the previous one's results, so steps.* is always the latest.
           const level = new Map(prev);
           const ictx: Ctx = { ...ctx, soft: step.until !== undefined, levels: [...ctx.levels, level], vars: { ...ctx.vars, loop: { index: i } } };
+          last = ictx;
           for (const s of step.steps) level.set(s.id, await this.runStep(s, ictx, `${path}[${i}].${s.id}`));
           prev = level;
-          if (step.until !== undefined && this.condition(step.until, ictx)) return { output: outputsOf(step.steps, level), ok: true };
+          if (step.until !== undefined && this.condition(step.until, ictx)) return { output: outputOf(level), ok: true };
         }
-        const output = outputsOf(step.steps, prev);
+        const output = outputOf(prev);
         if (step.until !== undefined) throw new StepFailure(path, `"until" was still false after ${step.max} iteration${step.max === 1 ? "" : "s"}`, output);
         return { output, ok: allOk(step.steps.map((s) => prev.get(s.id)!)) };
       }
@@ -534,6 +618,19 @@ class Runner {
         return { output, ok: true };
       }
     }
+  }
+
+  /** A step's model field with templates rendered (`model: "{{ item }}"` in a foreach). */
+  private withModel<T extends AgentFields>(f: T, ctx: Ctx): T {
+    const refs = f.model === undefined ? [] : Array.isArray(f.model) ? f.model : [f.model];
+    if (ctx.literal || !refs.some((r) => r.includes("{{"))) return f;
+    const out = refs.flatMap((r) => {
+      if (!r.includes("{{")) return [r];
+      const v = render(r, this.scope(ctx));
+      return Array.isArray(v) ? v.map((x) => stringify(x)) : [stringify(v)];
+    });
+    const model = out.filter((r) => r.trim());
+    return { ...f, model: model.length === 0 ? undefined : model.length === 1 ? model[0] : model };
   }
 
   /** Results of steps run at once: a stop wins, then the first failure. */
@@ -576,7 +673,7 @@ class Runner {
       return { output: out.content, ok: true };
     }
     const { type: _t, prompt, ...fields } = gate;
-    const review = await this.agentStep(path, { agent: "explore", ...fields }, this.text(prompt, ctx));
+    const review = await this.agentStep(path, this.withModel({ agent: "explore", ...fields }, ctx), this.text(prompt, ctx));
     const text = stringify(review.output);
     // The last verdict counts, so a reviewer quoting the instructions does not pass by accident.
     const verdict = [...text.matchAll(/VERDICT:\s*\**\s*([A-Za-z]+)/gi)].at(-1)?.[1]?.toLowerCase();
@@ -628,7 +725,20 @@ class Runner {
 
   // ── tool steps ─────────────────────────────────────────────────
 
-  private async callTool(path: string, name: string, rawArgs: unknown): Promise<{ content: string; isError: boolean }> {
+  /** Tool state for a folder other than the run's (a worktree): its own shell directory and files. */
+  private stateFor(cwd: string | undefined): ToolSessionState {
+    if (!cwd || resolve(cwd) === resolve(this.host.cwd)) return this.state;
+    const key = resolve(cwd);
+    let state = this.states.get(key);
+    if (!state) {
+      state = createToolState(key, join(this.host.base.spillRoot ?? join(tmpdir(), "fry-spill"), this.id));
+      this.states.set(key, state);
+    }
+    return state;
+  }
+
+  private async callTool(path: string, name: string, rawArgs: unknown, cwd?: string): Promise<{ content: string; isError: boolean }> {
+    const state = this.stateFor(cwd);
     const tool = this.host.tools.find((t) => t.name === name);
     if (!tool) throw new StepFailure(path, `there is no tool called "${name}" (available: ${this.host.tools.map((t) => t.name).join(", ")})`);
     if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) throw new StepFailure(path, `the arguments for ${name} must be an object`);
@@ -637,7 +747,7 @@ class Runner {
     if (problem) throw new StepFailure(path, `invalid arguments for ${name}: ${problem}`);
     let action: ReturnType<AnyTool["describe"]>;
     try {
-      action = tool.describe(args, this.state);
+      action = tool.describe(args, state);
     } catch (error) {
       throw new StepFailure(path, errorText(error));
     }
@@ -646,7 +756,7 @@ class Runner {
       kind: tool.kind,
       subject: action.subject,
       paths: action.paths,
-      root: this.host.cwd,
+      root: state.root,
       ...(action.escapesSandbox ? { escapesSandbox: true } : {}),
     };
     const verdict = checkPermission(input, this.host.mode, this.rules());
@@ -654,13 +764,13 @@ class Runner {
     if (verdict.decision === "ask") {
       let detail: string | undefined;
       try {
-        detail = await tool.preview?.(args, this.state);
+        detail = await tool.preview?.(args, state);
       } catch {
         detail = undefined;
       }
       const answer = await this.approve(path, {
         tool: tool.name,
-        title: `[${path}] ${action.title}`,
+        title: `[${path}] ${action.title}${state === this.state ? "" : ` (in ${state.root})`}`,
         ...(detail ? { detail } : {}),
         suggestedRule: suggestRule(tool.name, tool.kind, action.subject),
       });
@@ -671,7 +781,7 @@ class Runner {
     let isError: boolean;
     try {
       const out = await tool.execute(args, {
-        state: this.state,
+        state,
         callId: `${this.id}:${path}`,
         signal: this.signal,
         progress: (text) => {
@@ -711,23 +821,62 @@ class Runner {
     }
   }
 
-  private async agentStep(path: string, f: AgentFields, prompt: string): Promise<BodyResult> {
+  /** Who runs an agent step: a Fry agent (built-in or custom) or an external agent backend. */
+  private agentTarget(path: string, name: string): { kind: "fry"; custom?: AgentDefinition } | { kind: "external"; spec: AgentSpec } {
+    const host = this.host;
+    if (isAcpAgentName(name)) {
+      const id = name.slice(4);
+      if (!host.agentBackends) throw new StepFailure(path, `"${name}" names an external agent, but agent backends are not available here`);
+      const spec = host.agentBackends.get(id);
+      if (!spec) throw new StepFailure(path, `there is no external agent "${id}" (known: ${host.agentBackends.list().map((a) => a.id).join(", ") || "none"})`);
+      return { kind: "external", spec };
+    }
+    if (name === "explore" || name === "general") return { kind: "fry" };
+    const custom = host.agents.find((a) => a.name === name) ?? BUILTIN_AGENTS.find((a) => a.name === name);
+    if (custom) return { kind: "fry", custom };
+    const spec = host.agentBackends?.get(name);
+    if (spec) return { kind: "external", spec };
+    const fry = ["explore", "general", ...new Set([...host.agents, ...BUILTIN_AGENTS].map((a) => a.name))];
+    const external = host.agentBackends?.list().map((a) => a.id) ?? [];
+    throw new StepFailure(path, `there is no agent called "${name}" (available: ${[...fry, ...external.map((id) => `acp:${id}`)].join(", ")})`);
+  }
+
+  /**
+   * Resolve a step's model references into a fallback chain. An unset role is skipped, and a
+   * chain that resolves to nothing falls back to the run's default model (Phase 4 §4).
+   * Unknown names are an error only when the step named them itself.
+   */
+  private resolveChain(path: string, refs: string[], explicit: boolean): ModelInfo[] {
+    const out: ModelInfo[] = [];
+    for (const ref of refs) {
+      const found = this.host.resolveModel(ref);
+      if (found) {
+        if (!out.some((m) => modelRef(m) === modelRef(found))) out.push(found);
+      } else if (explicit && !ref.trim().startsWith("role:")) {
+        throw new StepFailure(path, `unknown model "${ref}"`);
+      }
+    }
+    return out.length > 0 ? out : [this.host.defaultModel];
+  }
+
+  private async agentStep(path: string, f: AgentFields & { worktree?: boolean; cwd?: string }, prompt: string): Promise<BodyResult> {
     const host = this.host;
     const agentName = f.agent ?? "general";
-    const builtin = agentName === "explore" || agentName === "general";
-    const custom = builtin ? undefined : host.agents.find((a) => a.name === agentName);
-    if (!builtin && !custom) {
-      throw new StepFailure(path, `there is no agent called "${agentName}" (available: ${["explore", "general", ...host.agents.map((a) => a.name)].join(", ")})`);
-    }
-    let model: ModelInfo;
-    if (f.model) {
-      const found = host.resolveModel(f.model);
-      if (!found) throw new StepFailure(path, `unknown model "${f.model}"`);
-      model = found;
+    const target = this.agentTarget(path, agentName);
+    const custom = target.kind === "fry" ? target.custom : undefined;
+    let models: ModelInfo[];
+    let tools: AnyTool[];
+    if (target.kind === "external") {
+      if (f.tools !== undefined) throw new StepFailure(path, `tools: does not apply to the external agent "${target.spec.id}", which uses its own tools`);
+      if (f.model !== undefined) throw new StepFailure(path, `model: does not apply to the external agent "${target.spec.id}", which uses its own model`);
+      models = [agentModel(target.spec)];
+      tools = [];
     } else {
-      model = (custom?.model ? host.resolveModel(custom.model) : undefined) ?? host.defaultModel;
+      const refs = f.model !== undefined ? (Array.isArray(f.model) ? f.model : [f.model]) : custom ? agentModelRefs(custom) : [];
+      models = this.resolveChain(path, refs, f.model !== undefined);
+      tools = this.selectTools(path, f.tools ?? custom?.tools, f.tools !== undefined);
     }
-    const tools = this.selectTools(path, f.tools ?? custom?.tools, f.tools !== undefined);
+    const model = models[0]!;
     const mode = narrowerMode(f.mode ?? custom?.mode ?? (agentName === "explore" ? "plan" : host.mode), host.mode);
     this.checkBudget();
     if (this.signal.aborted) throw new Stopped();
@@ -735,17 +884,39 @@ class Runner {
     const usd = remaining !== undefined && f.budget ? Math.min(remaining, f.budget.usd) : (remaining ?? f.budget?.usd);
 
     const release = await this.slots.acquire(this.signal);
+    let wt: Worktree | undefined;
+    if (f.worktree) {
+      try {
+        wt = await createWorktree({ cwd: host.cwd, dataDir: this.dataDir, run: shortId(this.id), task: path });
+      } catch (error) {
+        release();
+        throw new StepFailure(path, `could not create a worktree: ${errorText(error)}`);
+      }
+      host.log.append(this.id, { type: "worktree.created", path: wt.path, branch: wt.branch, task: path });
+    }
     const { budget: _b, agents: _a, checkpoints: _c, systemPromptAppend: _s, rules: _r, ...base } = host.base;
+    // A model list is this step's fallback chain: the step's provider tries the next model
+    // when a request fails before any output, and the session logs model.fallback.
+    const byRef = new Map(models.map((m) => [modelRef(m), m]));
+    const provider =
+      models.length > 1
+        ? new FallbackProvider(base.provider, { chains: { [modelRef(model)]: models.slice(1).map(modelRef) }, resolve: (ref) => byRef.get(ref) ?? host.resolveModel(ref) })
+        : base.provider;
+    // Session runs agent-backend turns through `agentBackends` (Phase 4 §5.3); the field is
+    // passed loosely so this compiles before and after Session gains it.
+    const backends = (host.agentBackends ? { agentBackends: host.agentBackends } : {}) as Partial<SessionOptions>;
     const child = Session.create({
       ...base,
+      ...backends,
+      provider,
       log: host.log,
-      cwd: host.cwd,
+      cwd: wt?.path ?? f.cwd ?? host.cwd,
       model,
       tools,
       mode,
       rules: this.rules(),
       ...(custom ? { systemPromptAppend: custom.prompt } : {}),
-      subagent: { parentId: this.id, agent: agentName },
+      subagent: { parentId: this.id, agent: target.kind === "external" ? `acp:${target.spec.id}` : agentName },
       ...(usd !== undefined ? { budget: { usd } } : {}),
       jobPollMs: 0,
     });
@@ -771,6 +942,7 @@ class Runner {
     const onAbort = () => child.abort();
     this.signal.addEventListener("abort", onAbort, { once: true });
     const full = f.output ? `${prompt}\n\n${outputInstruction(f.output)}` : prompt;
+    let finished = false;
     try {
       await child.prompt(full);
       if (this.signal.aborted) throw new Stopped();
@@ -788,6 +960,13 @@ class Runner {
         output = parsed.value;
       }
       if (reply.incomplete) throw new StepFailure(path, `the agent did not finish (${reply.reason})`, reply.text);
+      // The model that answered last, after any fallback.
+      const answered = child.events().findLast((e) => e.type === "assistant.message");
+      if (answered?.type === "assistant.message" && answered.model) extras.model = answered.model;
+      if (wt) {
+        output = await this.finishWorktree(path, wt, output, true);
+        finished = true;
+      }
       return { output, ok: true, extras };
     } catch (error) {
       if (error instanceof StepFailure) error.extras = extras;
@@ -801,8 +980,28 @@ class Runner {
       this.live.delete(child);
       this.spent += usage.cost;
       child.close();
+      // A failed or stopped step keeps what it did on its branch; the folder goes either way.
+      if (wt && !finished) await this.finishWorktree(path, wt, undefined, false).catch(() => undefined);
       release();
     }
+  }
+
+  private get dataDir(): string {
+    return this.host.dataDir ?? join(tmpdir(), "fry-data");
+  }
+
+  /**
+   * After a `worktree: true` step: commit its changes on the step's branch (as the user, "fry: <step>"),
+   * remove the folder and keep the branch. The output gains `branch` and `diff` (the stat).
+   */
+  private async finishWorktree(path: string, wt: Worktree, output: unknown, ok: boolean): Promise<unknown> {
+    const diff = await worktreeDiff(wt);
+    await commitWorktree(wt, `${this.def.name} ${path}${ok ? "" : " (unfinished)"}`);
+    await removeWorktree(wt);
+    this.host.log.append(this.id, { type: "worktree.removed", path: wt.path, merged: false });
+    const extra = { branch: wt.branch, diff: diff.stat };
+    if (typeof output === "object" && output !== null && !Array.isArray(output)) return { ...output, ...extra };
+    return { text: output, ...extra };
   }
 
   // ── scripts ────────────────────────────────────────────────────
@@ -828,6 +1027,25 @@ class Runner {
         const r = await this.runStep(step, ctx, step.id);
         return { output: stringify(r.output), ok: r.ok };
       },
+      toolIn: async (id, cwd, tool, args) => {
+        const step: RunStep = { id: claim(id), kind: "run", tool, args: args ?? {}, cwd, continueOnError: true };
+        const r = await this.runStep(step, ctx, step.id);
+        return { output: stringify(r.output), ok: r.ok };
+      },
+      step: async <T>(id: string, fn: () => Promise<T>) => {
+        const step: RunStep = { id: claim(id), kind: "run", tool: "(script)", args: {}, fn };
+        return (await this.runStep(step, ctx, step.id)).output as T;
+      },
+      runId: this.id,
+      mode: this.host.mode,
+      cwd: this.host.cwd,
+      dataDir: this.dataDir,
+      info: (id) => this.infos.get(id),
+      record: (event) => {
+        this.host.log.append(this.id, event);
+      },
+      task: (info) => this.emit({ type: "task", runId: this.id, task: info }),
+      warn: (text) => this.emit({ type: "warning", runId: this.id, text }),
       gate: async (id, fields) => {
         const step: GateStep = { id: claim(id), kind: "gate", gate: gateSpec(fields), continueOnError: true };
         return (await this.runStep(step, ctx, step.id)).ok;
@@ -854,7 +1072,10 @@ function reusableSteps(events: readonly LoggedEvent[]): Map<string, StepResult> 
   const map = new Map<string, StepResult>();
   for (const e of events) {
     if (e.type !== "workflow.step") continue;
-    if (e.status === "finished") map.set(e.path, { output: e.output, ok: e.ok ?? true });
+    if (e.status === "finished") {
+      const extras: Extras = { ...(e.childId ? { childId: e.childId } : {}), ...(e.model ? { model: e.model } : {}), ...(e.usage ? { usage: e.usage } : {}) };
+      map.set(e.path, { output: e.output, ok: e.ok ?? true, extras });
+    }
     else if (e.status === "skipped") map.set(e.path, { output: undefined, ok: false, skipped: true });
     else map.delete(e.path);
   }

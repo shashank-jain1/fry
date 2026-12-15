@@ -17,7 +17,7 @@ export { extensionRoots, type DiscoverOptions, type ExtensionRoot } from "./exte
 export { loadSkills, type LoadedSkills } from "./extensions/skills.js";
 export { loadCommands, expandCommand, skillCommandText, splitWords, type LoadedCommands } from "./extensions/commands.js";
 export { BUILTIN_COMMANDS } from "./extensions/builtin-commands.js";
-export { loadAgents, type LoadedAgents } from "./extensions/agents.js";
+export { agentModelRefs, BUILTIN_AGENTS, type BuiltinAgentDefinition, loadAgents, type LoadedAgents, withBuiltinAgents } from "./extensions/agents.js";
 export { createSkillTool } from "./tools/skill.js";
 export * from "./extensions/hooks.js";
 export * from "./mcp/config.js";
@@ -54,6 +54,8 @@ export * from "./tools/files.js";
 export * from "./tools/redact.js";
 export { buildRepoMap, repoMapTool } from "./tools/repo-map.js";
 export { createTaskTool } from "./tools/task.js";
+export { createWebFetchTool, decodeEntities, htmlToText, isPrivateAddress, parseFetchUrl, type WebFetchOptions, webFetchTool } from "./tools/web-fetch.js";
+export * from "./worktree.js";
 export * from "./tools/registry.js";
 export * from "./tools/scheduler.js";
 export * from "./tools/spill.js";
@@ -63,3 +65,10 @@ export * from "./trust.js";
 export * from "./untrusted.js";
 
 export const FRY_VERSION = "0.1.0";
+export * from "./agents/types.js";
+export * from "./models/resolve.js";
+export * from "./models/fallback.js";
+export * from "./agents/discovery.js";
+export { type AcpHostOptions, type AgentTransport, createAcpHost, loginMessage, mapSessionUpdate, mergeToolCall, spawnTransport, type TransportFactory } from "./agents/acp-client.js";
+export { chooseOption, fryKindOf, splitFileBlocks } from "./agents/session-bridge.js";
+export { claudeCodeArgs, claudeToolKind, openClaudeCode } from "./agents/claude-code.js";

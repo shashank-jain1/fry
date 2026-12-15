@@ -80,7 +80,7 @@ describe("ChatApp", () => {
     await settle(terminal);
     const screen = terminal.lines().join("\n");
     expect(screen).toContain("███████ ██████");
-    expect(screen).toContain("fry-demo");
+    expect(screen).toContain("Fry demo (offline)");
     expect(screen).toContain("/home/user/project");
     expect(screen).toMatch(/ctx .* 0% of 200k/);
     app.stop();
@@ -154,7 +154,7 @@ describe("ChatApp", () => {
     expect(startup).toContain("\x1b[?1049h");
     let rows = terminal.visible();
     expect(rows).toHaveLength(30);
-    expect(rows[29]).toContain("◆ fry-demo");
+    expect(rows[29]).toMatch(/fry\s+◆ Fry demo \(offline\)/);
     expect(rows[26]).toMatch(/^─+$/);
     expect(rows.slice(0, 10).join("\n")).toContain("███████ ██████");
 
@@ -164,7 +164,7 @@ describe("ChatApp", () => {
     await settle(terminal);
     rows = terminal.visible();
     // The reply scrolled the banner away; the editor and status line did not move.
-    expect(rows[29]).toContain("◆ fry-demo");
+    expect(rows[29]).toContain("◆ Fry demo (offline)");
     expect(rows[26]).toMatch(/^─+$/);
     expect(rows.join("\n")).toContain("Ask me to look around");
     expect(rows.join("\n")).not.toContain("███████ ██████");
@@ -180,7 +180,7 @@ describe("ChatApp", () => {
     expect(after.lastIndexOf("\x1b[?1049l")).toBeGreaterThan(after.lastIndexOf("\x1b[?1049h"));
     const tail = terminal.visible().join("\n");
     expect(tail).toContain("Ask me to look around");
-    expect(tail).not.toContain("◆ fry-demo  »");
+    expect(tail).not.toContain("◆ Fry demo (offline)  »");
   });
 
   it("interrupts the reply on esc and keeps what was written", async () => {
@@ -381,9 +381,24 @@ function fakeTools(gate?: Gate): AnyTool[] {
   ] as AnyTool[];
 }
 
-function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: number; rows?: number; commands?: CommandInfo[]; skills?: SkillInfo[]; workflows?: WorkflowLauncher; fullscreen?: boolean } = {}) {
+/** The scripted model plus an "openai" provider that has no key until one is saved. */
+class TwoProviders extends ScriptedProvider {
+  saved = false;
+  static GPT: ModelInfo = { provider: "openai", id: "gpt-x", name: "GPT X", contextWindow: 200_000, maxOutput: 8_000, reasoning: false };
+  override listModels(): ModelInfo[] {
+    return [SCRIPTED, TwoProviders.GPT];
+  }
+  override resolveModel(ref: string): ModelInfo | undefined {
+    return ref === "openai/gpt-x" ? TwoProviders.GPT : super.resolveModel(ref);
+  }
+  override async isConfigured(model?: ModelInfo): Promise<boolean> {
+    return model?.provider !== "openai" || this.saved;
+  }
+}
+
+function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: number; rows?: number; commands?: CommandInfo[]; skills?: SkillInfo[]; workflows?: WorkflowLauncher; fullscreen?: boolean; provider?: ScriptedProvider; app?: Partial<ConstructorParameters<typeof ChatApp>[0]> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fry-tui-"));
-  const provider = new ScriptedProvider();
+  const provider = options.provider ?? new ScriptedProvider();
   const log = new EventLog(":memory:");
   const base: Omit<SessionOptions, "model"> = {
     log,
@@ -414,6 +429,7 @@ function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: 
     ...(options.skills ? { skills: options.skills } : {}),
     ...(options.workflows ? { workflows: options.workflows } : {}),
     ...(options.fullscreen ? { fullscreen: true } : {}),
+    ...options.app,
   });
   return { app, session, provider, terminal, log, theme, dir };
 }
@@ -563,6 +579,128 @@ describe("ChatApp with tools", () => {
     app.stop();
   });
 
+  it("/model lists every provider and agent, set up or not, in place of the input box", async () => {
+    const provider = new TwoProviders();
+    const savedKeys: string[] = [];
+    const { app, terminal } = setupScripted({
+      provider,
+      fullscreen: true,
+      rows: 30,
+      app: {
+        agents: () => [
+          { id: "claude", name: "Claude Agent", command: "claude", args: [], source: "known", status: "ready", description: "Your installed claude" },
+          { id: "codex", name: "Codex", command: "codex-acp", args: [], source: "known", status: "installable", installHint: "npm i -g codex" },
+        ],
+        saveKey: (p, key) => {
+          savedKeys.push(`${p}=${key}`);
+          provider.saved = true;
+          return "/keys/auth.json";
+        },
+      },
+    });
+    void app.run();
+    app.submit("/model");
+    await settle(terminal);
+    let lines = plain(terminal.lines());
+    let text = lines.join("\n");
+    expect(text).toContain("Models · 1 provider ready · 1 agent · 1 more need a key");
+    expect(text).toMatch(/test\s+1 model · ready · current/);
+    expect(text).toMatch(/agent\/claude\s+agent · Claude Agent/);
+    expect(text).toMatch(/openai\s+1 model · needs an API key/);
+    expect(text).toMatch(/agent\/codex\s+agent · not installed · npm i -g codex/);
+    // The picker sits at the bottom, where the input box was, above the status line.
+    const title = lines.findIndex((l) => l.includes("Models ·"));
+    expect(title).toBeGreaterThan(lines.length / 2);
+    expect(lines.slice(title).some((l) => l.includes("esc close"))).toBe(true);
+
+    // A provider without a key asks for one; what is typed never shows.
+    terminal.input("open");
+    await settle(terminal);
+    terminal.input("\r");
+    await settle(terminal);
+    text = screenText(terminal);
+    expect(text).toContain("API key for openai");
+    terminal.input("sk-secret-1234");
+    await settle(terminal);
+    text = plain(terminal.lines()).join("\n");
+    expect(text).not.toContain("sk-secret");
+    expect(text).toContain("••••");
+    terminal.input("\r");
+    await settle(terminal);
+    expect(savedKeys).toEqual(["openai=sk-secret-1234"]);
+    text = plain(terminal.lines()).join("\n");
+    expect(text).toContain("Saved the openai key (…1234) to /keys/auth.json.");
+    // Then its models are listed; esc goes back to the providers.
+    expect(text).toMatch(/gpt-x\s+GPT X · 200k ctx/);
+    terminal.input("\x1b");
+    await settle(terminal);
+    expect(screenText(terminal)).toContain("Models · 2 providers ready");
+    terminal.input("\x1b");
+    await settle(terminal);
+    expect(screenText(terminal)).not.toContain("Models ·");
+    app.stop();
+  });
+
+  it("/model opens an agent's own models after the agent", async () => {
+    const asked: string[] = [];
+    const { app, terminal } = setupScripted({
+      app: {
+        agents: () => [{ id: "claude", name: "Claude Agent", command: "claude", args: [], source: "known", status: "ready", protocol: "claude-code" }],
+        agentModels: async (id) => {
+          asked.push(id);
+          return [
+            { id: "opus", name: "Opus", description: "strong all-rounder" },
+            { id: "haiku", name: "Haiku" },
+          ];
+        },
+      },
+    });
+    void app.run();
+    app.submit("/model");
+    await settle(terminal);
+    terminal.input("agent/claude");
+    await settle(terminal);
+    terminal.input("\r");
+    await settle(terminal);
+    const text = plain(terminal.lines()).join("\n");
+    expect(asked).toEqual(["claude"]);
+    expect(text).toContain("Claude Agent · pick its model · 2 models");
+    expect(text).toMatch(/default\s+whatever Claude Agent is set to use/);
+    expect(text).toMatch(/opus\s+Opus — strong all-rounder/);
+    app.stop();
+  });
+
+  it("/model shows how to install an agent that is missing", async () => {
+    const { app, terminal } = setupScripted({
+      app: { agents: () => [{ id: "codex", name: "Codex", command: "codex-acp", args: [], source: "known", status: "installable", installHint: "npm i -g codex" }] },
+    });
+    void app.run();
+    app.submit("/model");
+    await settle(terminal);
+    terminal.input("codex");
+    await settle(terminal);
+    terminal.input("\r");
+    await settle(terminal);
+    const text = plain(terminal.lines()).join("\n");
+    expect(text).toContain("Codex is not installed. Fry never installs agents itself.");
+    expect(text).toContain("To install it: npm i -g codex");
+    app.stop();
+  });
+
+  it("draws a logged notice once", async () => {
+    const { app, session, provider, terminal } = setupScripted();
+    const call = { name: "read", args: { path: "src/a.ts" } };
+    provider.queue(...Array.from({ length: 7 }, () => ({ calls: [call] })), { text: "ok" });
+    void app.run();
+    const done = idle(session);
+    app.submit("loop");
+    await done;
+    await settle(terminal);
+    const text = screenText(terminal);
+    expect(text.split("repeated six times").length - 1).toBe(1);
+    app.stop();
+  });
+
   it("denies with feedback typed into the approval panel", async () => {
     const { app, session, provider, terminal } = setupScripted();
     provider.queue({ calls: [{ name: "edit", args: { path: "a.ts", old_string: "x", new_string: "y" } }] }, { text: "OK, I will use a regex." });
@@ -634,7 +772,7 @@ describe("ChatApp with tools", () => {
     expect(session.mode).toBe("full");
     await settle(terminal);
     const screen = screenText(terminal);
-    expect(screen).toContain("◆ scripted  » full");
+    expect(screen).toContain("◆ Scripted · test  » full");
     // Consecutive changes share one line.
     const modeLines = plain(app.transcriptLines(100)).filter((l) => l.includes(" mode · "));
     expect(modeLines).toEqual(["» full mode · runs everything without asking"]);

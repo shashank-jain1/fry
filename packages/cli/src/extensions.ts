@@ -52,6 +52,8 @@ export interface ExtensionOptions {
   home?: string;
   /** Where MCP servers report trouble once started. */
   onNotice?: (text: string) => void;
+  /** Servers supplied by whoever started Fry (an ACP client's session/new), added to the configured ones. */
+  extraMcpServers?: Record<string, McpServerConfig>;
 }
 
 export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
@@ -91,6 +93,11 @@ export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
     if (value === undefined) continue;
     if (!opts.trusted) untrusted.push(`MCP servers in ${relativeTo(root, file)}`);
     else Object.assign(servers, parsed(parseMcpServers(value, file), warnings, "servers"));
+  }
+
+  for (const [name, config] of Object.entries(opts.extraMcpServers ?? {})) {
+    if (servers[name]) warnings.push(`MCP server "${name}" from the client has the same name as a configured one; using the configured one.`);
+    else servers[name] = config;
   }
 
   const tools: AnyTool[] = [repoMapTool];

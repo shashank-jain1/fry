@@ -11,6 +11,8 @@ import { checkDeep, checkTemplate } from "./expr.js";
 
 export const STEP_KINDS = ["prompt", "run", "parallel", "foreach", "loop", "gate", "workflow"] as const;
 export type StepKind = (typeof STEP_KINDS)[number];
+/** Multi-model shorthands (Phase 4 §8.2), expanded by the parser into the kinds above. */
+export const SHORTHAND_KINDS = ["council", "arena", "architect"] as const;
 
 export const MAX_LOOP = 50;
 const ID = /^[a-zA-Z0-9_-]+$/;
@@ -27,10 +29,13 @@ export interface StepBase {
 
 /** How an agent runs: used by prompt steps and review gates. */
 export interface AgentFields {
-  /** "explore", "general" (the default) or a custom agent's name. */
+  /**
+   * "explore", "general" (the default), a custom agent's name, or an external agent:
+   * `acp:<id>`, or an id the host's agent backends know that is not a Fry agent (Phase 4 §8.1).
+   */
   agent?: string;
-  /** Model reference, resolved by the host. */
-  model?: string;
+  /** Model reference, resolved by the host; a list is a fallback chain for this step (Phase 4 §8.3). */
+  model?: string | string[];
   /** Tool allowlist. `task` is removed unless listed here. */
   tools?: string[];
   mode?: PermissionMode;
@@ -42,6 +47,15 @@ export interface AgentFields {
 export interface PromptStep extends StepBase, AgentFields {
   kind: "prompt";
   prompt: string;
+  /** Run in a fresh git worktree; the output gains `branch` and `diff` (Phase 4 §8.1). */
+  worktree?: boolean;
+  /** Script workflows only: the child session's working directory (manager mode's worktrees). */
+  cwd?: string;
+}
+
+/** True for `acp:<id>` agent names, which always mean an external agent. */
+export function isAcpAgentName(name: string | undefined): name is string {
+  return typeof name === "string" && name.startsWith("acp:") && name.length > 4;
 }
 
 export interface ToolCallSpec {
@@ -51,6 +65,10 @@ export interface ToolCallSpec {
 
 export interface RunStep extends StepBase, ToolCallSpec {
   kind: "run";
+  /** Script workflows only: the folder the tool runs in (permission checks use it as the root). */
+  cwd?: string;
+  /** Script workflows only (`wf.step`): run this instead of a tool; its result is the output. */
+  fn?: () => Promise<unknown>;
 }
 
 export interface ParallelStep extends StepBase {
@@ -74,6 +92,8 @@ export interface LoopStep extends StepBase {
   max: number;
   until?: string | boolean;
   steps: StepDef[];
+  /** Set by shorthand expansion: a template rendered in the last iteration's scope as the output. */
+  result?: unknown;
 }
 
 export type GateSpec =
@@ -190,8 +210,8 @@ class Checker {
       else this.add(`${path}.agent`, "must be an agent name");
     }
     if (s.model !== undefined) {
-      if (typeof s.model === "string" && s.model) out.model = s.model;
-      else this.add(`${path}.model`, "must be a model name");
+      const m = this.modelRef(`${path}.model`, s.model, true);
+      if (m !== undefined) out.model = m;
     }
     if (s.tools !== undefined) {
       const list = typeof s.tools === "string" ? s.tools.split(/[\s,]+/).filter(Boolean) : s.tools;
@@ -208,7 +228,34 @@ class Checker {
       if (isObj(s.output)) out.output = s.output;
       else this.add(`${path}.output`, "must be a JSON schema object");
     }
+    if (isAcpAgentName(out.agent)) {
+      if (s.tools !== undefined) this.add(`${path}.tools`, `does not apply to the external agent "${out.agent}", which uses its own tools`);
+      if (s.model !== undefined) this.add(`${path}.model`, `does not apply to the external agent "${out.agent}", which uses its own model`);
+    }
     return out;
+  }
+
+  /** A model reference, or (when `list` is allowed) a non-empty list of them: a fallback chain. */
+  modelRef(path: string, value: unknown, list: boolean): string | string[] | undefined {
+    if (typeof value === "string" && value.trim()) {
+      this.template(path, value);
+      return value.trim();
+    }
+    if (list && Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string" && v.trim())) {
+      for (const [i, v] of (value as string[]).entries()) this.template(`${path}[${i}]`, v);
+      return value.length === 1 ? (value[0] as string).trim() : (value as string[]).map((v) => v.trim());
+    }
+    this.add(path, list ? "must be a model name or a list of them (a fallback chain)" : "must be a model name");
+    return undefined;
+  }
+
+  /** A list of model references for council and arena. */
+  modelList(path: string, value: unknown): string[] {
+    if (!Array.isArray(value) || value.length < 2 || !value.every((v) => typeof v === "string" && v.trim())) {
+      this.add(path, "must be a list of at least two model names");
+      return [];
+    }
+    return (value as string[]).map((v) => v.trim());
   }
 
   toolCall(path: string, value: unknown): ToolCallSpec | undefined {
@@ -250,7 +297,7 @@ class Checker {
       this.add(path, "must be a step (a mapping)");
       return undefined;
     }
-    const kinds = STEP_KINDS.filter((k) => raw[k] !== undefined);
+    const kinds = [...STEP_KINDS, ...SHORTHAND_KINDS].filter((k) => raw[k] !== undefined);
     const id = raw.id ?? defaultId;
     let ok = true;
     if (typeof id !== "string" || !ID.test(id)) {
@@ -258,7 +305,7 @@ class Checker {
       ok = false;
     }
     if (kinds.length !== 1) {
-      this.add(path, `needs exactly one of ${STEP_KINDS.join(", ")}${kinds.length > 1 ? ` (found ${kinds.join(", ")})` : ""}`);
+      this.add(path, `needs exactly one of ${[...STEP_KINDS, ...SHORTHAND_KINDS].join(", ")}${kinds.length > 1 ? ` (found ${kinds.join(", ")})` : ""}`);
       return undefined;
     }
     const base: StepBase = { id: String(id) };
@@ -273,11 +320,20 @@ class Checker {
     const kind = kinds[0]!;
     let step: StepDef | undefined;
     switch (kind) {
+      case "council":
+      case "arena":
+      case "architect": {
+        this.unknownKeys(path, raw, [...common, kind]);
+        step = this.shorthand(path, base, kind, raw[kind]);
+        break;
+      }
       case "prompt": {
-        this.unknownKeys(path, raw, [...common, "prompt", ...agentKeys]);
+        this.unknownKeys(path, raw, [...common, "prompt", "worktree", "second_opinion", ...agentKeys]);
         if (typeof raw.prompt !== "string" || !raw.prompt.trim()) this.add(`${path}.prompt`, "must be text");
         else this.template(`${path}.prompt`, raw.prompt);
-        step = { ...base, kind, prompt: String(raw.prompt ?? ""), ...this.agentFields(path, raw) };
+        if (raw.worktree !== undefined && typeof raw.worktree !== "boolean") this.add(`${path}.worktree`, "must be true or false");
+        const prompt: PromptStep = { ...base, kind, prompt: String(raw.prompt ?? ""), ...this.agentFields(path, raw), ...(raw.worktree === true ? { worktree: true } : {}) };
+        step = raw.second_opinion === undefined ? prompt : this.secondOpinion(`${path}.second_opinion`, prompt, raw.second_opinion);
         break;
       }
       case "run": {
@@ -369,6 +425,124 @@ class Checker {
       }
     }
     return ok ? step : undefined;
+  }
+
+  /**
+   * council, arena and architect: a one-iteration loop holding the expanded steps, whose
+   * `result` picks the output. Paths are `<id>[0].<inner>`, so resume works as for any loop.
+   */
+  shorthand(path: string, base: StepBase, kind: (typeof SHORTHAND_KINDS)[number], spec: unknown): LoopStep | undefined {
+    const at = `${path}.${kind}`;
+    if (!isObj(spec)) {
+      this.add(at, kind === "architect" ? "must be { planner, editor, prompt }" : "must be { models, prompt, … }");
+      return undefined;
+    }
+    const prompt = typeof spec.prompt === "string" && spec.prompt.trim() ? spec.prompt : undefined;
+    if (!prompt) this.add(`${at}.prompt`, "must be text");
+    else this.template(`${at}.prompt`, prompt);
+    const shared = (keys: string[]): AgentFields => {
+      const picked: Obj = {};
+      for (const k of keys) if (spec[k] !== undefined) picked[k] = spec[k];
+      return this.agentFields(at, picked);
+    };
+    const loop = (steps: StepDef[], result: unknown): LoopStep => ({ ...base, kind: "loop", max: 1, steps, result });
+    if (kind === "architect") {
+      this.unknownKeys(at, spec, ["planner", "editor", "prompt", "agent", "tools", "mode", "budget", "worktree"]);
+      const planner = spec.planner === undefined ? undefined : this.modelRef(`${at}.planner`, spec.planner, true);
+      const editor = spec.editor === undefined ? undefined : this.modelRef(`${at}.editor`, spec.editor, true);
+      if (spec.worktree !== undefined && typeof spec.worktree !== "boolean") this.add(`${at}.worktree`, "must be true or false");
+      const fields = shared(["agent", "tools", "mode", "budget"]);
+      const plan: PromptStep = {
+        id: "plan",
+        kind: "prompt",
+        agent: "explore",
+        ...(planner !== undefined ? { model: planner } : {}),
+        prompt: `${prompt ?? ""}\n\nYou are the architect. Read the relevant code and write a precise plan for the change: the files to change and, for each, exactly what to do. Do not change any files; an editor will carry out your plan.`,
+      };
+      const edit: PromptStep = {
+        id: "edit",
+        kind: "prompt",
+        ...fields,
+        ...(editor !== undefined ? { model: editor } : {}),
+        ...(spec.worktree === true ? { worktree: true } : {}),
+        prompt: `${prompt ?? ""}\n\nCarry out this plan from the architect, adjusting it only where the code shows it is wrong:\n{{ steps.plan.output }}\n\nWhen you are done, say briefly what you changed.`,
+      };
+      return loop([plan, edit], "{{ steps.edit.output }}");
+    }
+    this.unknownKeys(at, spec, ["models", "prompt", kind === "council" ? "synthesise" : "judge", ...(kind === "council" ? ["synthesize"] : []), "agent", "tools", "mode", "budget", "output", ...(kind === "arena" ? ["worktree"] : [])]);
+    const models = this.modelList(`${at}.models`, spec.models);
+    const fields = shared(["agent", "tools", "mode", "budget", "output"]);
+    if (isAcpAgentName(fields.agent)) this.add(`${at}.agent`, `cannot be an external agent; name agents as models instead (agent/<id>)`);
+    if (spec.worktree !== undefined && typeof spec.worktree !== "boolean") this.add(`${at}.worktree`, "must be true or false");
+    const ids = memberIds(models);
+    const members: PromptStep[] = models.map((model, i) => ({
+      id: ids[i]!,
+      kind: "prompt",
+      agent: "explore",
+      ...fields,
+      model,
+      ...(spec.worktree === true ? { worktree: true } : {}),
+      prompt: prompt ?? "",
+    }));
+    const answers: ParallelStep = { id: "answers", kind: "parallel", steps: members };
+    const listing = models.map((m, i) => `## Answer ${i + 1} (${m}, id ${ids[i]})\n{{ steps.answers.output['${ids[i]}'] }}`).join("\n\n");
+    if (kind === "council") {
+      const raw = spec.synthesise ?? spec.synthesize;
+      const synth = raw === undefined ? undefined : this.modelRef(`${at}.synthesise`, raw, true);
+      const synthesis: PromptStep = {
+        id: "synthesis",
+        kind: "prompt",
+        agent: "explore",
+        ...(synth !== undefined ? { model: synth } : {}),
+        ...(fields.output ? { output: fields.output } : {}),
+        prompt: `Several models were asked the same question independently. Write the best single answer: keep what they agree on, settle their disagreements with reasons (check the code where it helps), and say what is still uncertain.\n\n# Question\n${prompt ?? ""}\n\n# Answers\n${listing}`,
+      };
+      return loop([answers, synthesis], "{{ steps.synthesis.output }}");
+    }
+    const judgeRaw = spec.judge;
+    const judge = judgeRaw === undefined ? undefined : this.modelRef(`${at}.judge`, judgeRaw, true);
+    if (judge === undefined) return loop([answers], { answers: "{{ steps.answers.output }}" });
+    const ranking: PromptStep = {
+      id: "judge",
+      kind: "prompt",
+      agent: "explore",
+      model: judge,
+      output: {
+        type: "object",
+        properties: { ranking: { type: "array", items: { type: "string", enum: ids } }, reasons: { type: "string" } },
+        required: ["ranking", "reasons"],
+      },
+      prompt: `Judge these answers to the same task. Rank them from best to worst by their ids and give your reasons.\n\n# Task\n${prompt ?? ""}\n\n# Answers\n${listing}`,
+    };
+    return loop([answers, ranking], { answers: "{{ steps.answers.output }}", ranking: "{{ steps.judge.output }}" });
+  }
+
+  /** `second_opinion: {model}` on a prompt step: the step, then a reviewer gate whose verdict can fail it. */
+  secondOpinion(path: string, step: PromptStep, spec: unknown): LoopStep | undefined {
+    const value = typeof spec === "string" ? { model: spec } : spec;
+    if (!isObj(value)) {
+      this.add(path, "must be { model, prompt? }");
+      return undefined;
+    }
+    this.unknownKeys(path, value, ["model", "prompt"]);
+    const model = value.model === undefined ? undefined : this.modelRef(`${path}.model`, value.model, true);
+    if (value.prompt !== undefined && typeof value.prompt !== "string") this.add(`${path}.prompt`, "must be text");
+    else if (typeof value.prompt === "string") this.template(`${path}.prompt`, value.prompt);
+    const { id: _id, if: _if, continueOnError: _c, ...rest } = step;
+    const inner: PromptStep = { ...rest, id: "step" };
+    const focus = typeof value.prompt === "string" ? `\n\n${value.prompt}` : "";
+    const review: GateStep = {
+      id: "second-opinion",
+      kind: "gate",
+      gate: {
+        type: "review",
+        agent: "explore",
+        ...(model !== undefined ? { model } : {}),
+        prompt: `Give a second opinion on another agent's work. Its task was:\n${step.prompt}\n\nIts reply:\n{{ steps.step.output }}\n\nCheck the work itself (read the files it changed; run git diff if it edited this folder) for bugs and for anything the task asked that is not done.${focus}\nEnd with exactly one line: VERDICT: approve or VERDICT: reject.`,
+      },
+    };
+    const base: StepBase = { id: step.id, ...(step.if !== undefined ? { if: step.if } : {}), ...(step.continueOnError !== undefined ? { continueOnError: step.continueOnError } : {}) };
+    return { ...base, kind: "loop", max: 1, steps: [inner, review], result: "{{ steps.step.output }}" };
   }
 
   inputs(value: unknown): Record<string, InputDef> {
@@ -493,4 +667,15 @@ function coerce(value: unknown, type: InputType | undefined): { value?: unknown;
       return { error: `must be ${type === "array" ? "a list" : "an object"}` };
     }
   }
+}
+
+/** Step ids for council and arena members, from their model references: "opus", "role-planner", "gemini-2". */
+function memberIds(models: string[]): string[] {
+  const used = new Map<string, number>();
+  return models.map((m) => {
+    const base = m.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "model";
+    const n = (used.get(base) ?? 0) + 1;
+    used.set(base, n);
+    return n === 1 ? base : `${base}-${n}`;
+  });
 }

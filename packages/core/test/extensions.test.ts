@@ -443,11 +443,11 @@ describe("loadAgents", () => {
         name: "code-reviewer",
         description: "Expert code reviewer. Use proactively after writing code: reviews for quality and security.",
         prompt: "You are a senior code reviewer.",
-        tools: ["read", "grep", "glob", "bash", "edit", "todo"],
+        tools: ["read", "grep", "glob", "bash", "edit", "web_fetch", "todo"],
         source: { scope: "project", origin: "claude", file: join(m.repo, ".claude/agents/code-reviewer.md") },
       },
     ]);
-    expect(warnings).toEqual([`${join(m.repo, ".claude/agents/code-reviewer.md")}: dropped tools Fry cannot give this agent: Task, WebFetch.`]);
+    expect(warnings).toEqual([`${join(m.repo, ".claude/agents/code-reviewer.md")}: dropped tools Fry cannot give this agent: Task.`]);
   });
 
   it("defaults the name to the file stem, keeps models and accepts narrower modes", () => {

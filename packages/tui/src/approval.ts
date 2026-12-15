@@ -137,7 +137,7 @@ export class ApprovalPanel implements Component, Focusable {
     };
 
     const count = this.position.total > 1 ? ` (${this.position.index} of ${this.position.total})` : "";
-    const heading = truncateToWidth(` ${headingFor(r.tool)}${count} `, Math.max(inner - 1, 1));
+    const heading = truncateToWidth(` ${r.agent ? `The ${r.agent.id} agent asks for approval` : headingFor(r.tool)}${count} `, Math.max(inner - 1, 1));
     const lines = [`${border("╭─")}${t.fg("gold", heading, { bold: true })}${border(`${"─".repeat(Math.max(0, w - 3 - visibleWidth(heading)))}╮`)}`];
 
     const title = cleanLine(r.title.replace(/\n/g, " "));

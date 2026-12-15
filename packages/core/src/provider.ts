@@ -109,7 +109,22 @@ export interface StreamResult {
   usage: Usage;
   stopReason: StopReason;
   error?: string;
+  /** Why a failed request failed, when the provider knows; wrappers use it to decide on a fallback. */
+  failure?: FailureKind;
+  /** Set by a wrapper when a model other than the requested one produced this result. */
+  model?: ModelInfo;
 }
+
+/**
+ * Failure classes. network, timeout, server, overloaded, rate_limit, quota, auth and
+ * no_credentials are worth retrying on another provider; context, refusal and other are not.
+ */
+export type FailureKind = "network" | "timeout" | "server" | "overloaded" | "rate_limit" | "quota" | "auth" | "no_credentials" | "context" | "refusal" | "other";
+
+/** A change a provider made during one request: another model in a fallback chain, or another key in a pool. Labels only, never keys. */
+export type ProviderSwitch =
+  | { type: "model.fallback"; from: string; to: string; reason: string }
+  | { type: "auth.rotated"; provider: string; from: string; to: string; reason: string };
 
 export type StreamEvent =
   | { type: "text"; delta: string }
@@ -118,6 +133,8 @@ export type StreamEvent =
   | { type: "toolcall.start"; id: string; name: string }
   /** A tool call whose arguments are complete. Emitted before the reply ends, so the tool can start early. */
   | { type: "toolcall"; call: ToolCallPart }
+  /** The provider switched model or key before any output; the session logs it. Providers without pools or chains never send it. */
+  | { type: "switch"; event: ProviderSwitch }
   | { type: "done"; result: StreamResult };
 
 export interface ModelProvider {

@@ -117,8 +117,41 @@ steps:
           run: { tool: bash, args: { command: "{{ inputs.test }}", timeout: 600 } }
 `;
 
+const COUNCIL = `name: council
+description: Ask several models the same question, then combine their answers into one.
+inputs:
+  question: { type: string, required: true, description: The question to ask }
+  models: { type: array, required: true, description: "Model names, e.g. [opus, gemini, gpt]" }
+  synthesise: { type: string, default: "role:planner", description: The model that combines the answers }
+steps:
+  - id: answers
+    foreach: "{{ inputs.models }}"
+    as: model
+    step:
+      id: answer
+      agent: explore
+      model: "{{ model }}"
+      prompt: |
+        {{ inputs.question }}
+        Read the relevant code first where it helps. Answer directly, with your reasons.
+
+  - id: synthesis
+    agent: explore
+    model: "{{ inputs.synthesise }}"
+    prompt: |
+      Several models were asked the same question independently. Write the best single answer:
+      keep what they agree on, settle their disagreements with reasons (check the code where it
+      helps), and say what is still uncertain.
+
+      Question: {{ inputs.question }}
+      The models, in order: {{ inputs.models }}
+      Their answers, in the same order: {{ steps.answers.output }}
+`;
+
+/** YAML built-ins. Manager and goal are written as code: see load.ts BUILTIN_SCRIPTS. */
 export const BUILTIN_WORKFLOWS: Record<string, string> = {
   "plan-implement-review": PLAN_IMPLEMENT_REVIEW,
   research: RESEARCH,
   bugfix: BUGFIX,
+  council: COUNCIL,
 };

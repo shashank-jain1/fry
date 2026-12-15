@@ -383,7 +383,7 @@ describe("todo", () => {
 describe("registry", () => {
   it("lists the nine tools sorted by name, with compact schemas", () => {
     const tools = builtinTools();
-    expect(tools.map((t) => t.name)).toEqual(["bash", "edit", "glob", "grep", "read", "session_search", "task", "todo", "write"]);
+    expect(tools.map((t) => t.name)).toEqual(["bash", "edit", "glob", "grep", "read", "session_search", "task", "todo", "web_fetch", "write"]);
     const schemas = toolSchemas(tools);
     expect(Object.keys(schemas[0]!)).toEqual(["name", "description", "parameters"]);
     // About four characters per token: keep all nine well under 2,500 tokens.

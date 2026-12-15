@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type Effort,
@@ -13,6 +13,8 @@ import {
   FRY_VERSION,
   fryPaths,
   type ModelInfo,
+  type ModelProvider,
+  isAgentModel,
   modelRef,
   PERMISSION_MODES,
   type PermissionMode,
@@ -24,10 +26,18 @@ import {
   type SandboxConfig,
   sandboxAvailable,
   TrustStore,
+  withBuiltinAgents,
 } from "@fry/core";
-import { DEFAULT_MODEL_ORDER, MODEL_ALIASES, PiProvider } from "@fry/providers";
+import { DEFAULT_MODEL_ORDER } from "@fry/providers";
 import { ChatApp, modelLabel, ProcessTerminal, relativeTime, renderTranscript, Theme } from "@fry/tui";
-import { AuthStore, KEY_PROVIDERS, maskKey, readSecret } from "./auth.js";
+import { runAcpServer } from "./acp-server.js";
+import { AGENTS_SAFETY_NOTE, agentsCommand, createAgentHost } from "./agents.js";
+import { authCommand } from "./auth-command.js";
+import { AuthStore } from "./auth.js";
+import { DELEGATE_OPTIONS, DELEGATE_USAGE, delegateCommand, delegateLauncher } from "./delegate.js";
+import { buildProvider, modelsCommand } from "./models.js";
+import { runMcpServer } from "./mcp-server.js";
+import { createWorkerHost } from "./worker.js";
 import { loadConfig, withProjectSettings } from "./config.js";
 import { extensionsReport, loadExtensions } from "./extensions.js";
 import { type WorkflowContext, workflowCommand, workflowLauncher } from "./workflows.js";
@@ -43,10 +53,16 @@ Usage
   fry sessions              List recent sessions in this directory (--all for every directory)
   fry replay [id]           Print a session transcript from the log (default: most recent)
   fry export [id]           Write a session as Markdown (--format json for raw events, -o file)
-  fry models                List models and whether their API key is set
-  fry auth set <provider>   Save an API key (anthropic, google, openai, openrouter)
-  fry auth list             Show saved keys
-  fry auth remove <provider>
+  fry models                Models from providers with a key (--all for every provider, --refresh for models.dev)
+  fry auth set <provider>   Save an API key for a provider (anthropic, google, openai, groq, …)
+  fry auth add <provider>   Add another key to a provider's pool (--label name)
+  fry auth list             Show saved keys (labels and last four characters)
+  fry auth remove <provider> [--label name]
+  fry delegate <goal>       Split a goal into tasks for agents in git worktrees; verify, then merge what passes
+                            (--agents claude,opencode  --check "pnpm test"  --review  --clean)
+  fry agents                Coding agents Fry can drive (--all, --refresh for the ACP registry)
+  fry acp                   Run Fry as an ACP agent on stdio, for Zed, JetBrains or another manager
+  fry mcp [--mode plan]     Run Fry as an MCP server on stdio (fry_run, fry_sessions, fry_workflow)
   fry trust [path]          Trust a folder: its .fry/settings.json may then allow tools and set the mode
   fry untrust [path]        Stop trusting a folder
   fry trust list            List trusted folders
@@ -57,7 +73,7 @@ Usage
   fry workflow runs         List recent runs; \`fry workflow show <run>\` shows one
 
 Options
-  -m, --model <name>        Model, e.g. sonnet, opus, gemini, anthropic/claude-sonnet-5-5, demo
+  -m, --model <name>        Model, e.g. sonnet, gemini, groq/…, ollama/…, role:planner, agent/claude, demo
   -e, --effort <level>      Reasoning effort: off, low, medium, high, max
       --mode <mode>         Permissions: ask (default), auto-edit, full, plan
       --json                With -p, print events as JSON lines
@@ -83,6 +99,9 @@ async function main(): Promise<number> {
       mode: { type: "string" },
       json: { type: "boolean" },
       inline: { type: "boolean" },
+      label: { type: "string" },
+      refresh: { type: "boolean" },
+      ...DELEGATE_OPTIONS,
       all: { type: "boolean" },
       format: { type: "string" },
       output: { type: "string", short: "o" },
@@ -99,7 +118,10 @@ async function main(): Promise<number> {
   const cwd = process.cwd();
   const [command, ...rest] = positionals;
   const auth = new AuthStore(paths.config);
-  if (command === "auth") return await authCommand(auth, rest);
+  if (command === "auth") {
+    const { pi } = await buildProvider(loadConfig(paths.config), { version: FRY_VERSION, auth, dataDir: paths.data, ollama: false });
+    return await authCommand(rest, { auth, pi, print: (l) => void print(l), fail: (m) => void fail(m) }, values.label ? { label: values.label } : {});
+  }
 
   const trust = new TrustStore(paths.config);
   if (command === "trust" || command === "untrust") return trustCommand(trust, command, rest, cwd);
@@ -109,6 +131,7 @@ async function main(): Promise<number> {
   // MCP servers start later; until the UI exists their notices go to stderr.
   let noticeSink: (text: string) => void = (text) => void process.stderr.write(`${text}\n`);
   const ext = loadExtensions({ cwd, configDir: paths.config, trusted, version: FRY_VERSION, onNotice: (text) => noticeSink(text) });
+  const agents = withBuiltinAgents(ext.agents);
   if (command === "extensions") {
     ext.mcp?.start();
     await ext.mcp?.ready();
@@ -116,14 +139,19 @@ async function main(): Promise<number> {
     await ext.mcp?.close();
     return 0;
   }
-  const provider = new PiProvider({ version: FRY_VERSION, apiKey: (p) => auth.get(p) });
+  if (command === "agents") return await agentsCommand(rest, { config, dataDir: paths.data, print: (l) => void print(l), style: new Theme() });
+  const agentHost = createAgentHost(config, paths.data, { version: FRY_VERSION });
+  const built = await buildProvider(config, { version: FRY_VERSION, auth, dataDir: paths.data, agents: () => agentHost.list() });
+  const provider = built.provider;
   const log = new EventLog(paths.db);
 
   try {
     if (command === "sessions") return listSessions(log, values.all ? undefined : cwd);
     if (command === "replay") return replay(log, cwd, rest[0]);
     if (command === "export") return exportSession(log, cwd, rest[0], values.format, values.output);
-    if (command === "models") return await listModels(provider);
+    if (command === "models") {
+      return await modelsCommand({ all: values.all ?? false, refresh: values.refresh ?? false }, { pi: built.pi, dataDir: paths.data, config, resolve: built.resolve, style: new Theme(), print: (l) => void print(l) });
+    }
 
     const effortArg = values.effort ?? config.effort;
     if (effortArg && !EFFORTS.has(effortArg)) return fail(`--effort must be one of: ${[...EFFORTS].join(", ")}`);
@@ -133,11 +161,35 @@ async function main(): Promise<number> {
     if (modeArg && !PERMISSION_MODES.includes(modeArg as PermissionMode)) return fail(`--mode must be one of: ${PERMISSION_MODES.join(", ")}`);
     const mode = modeArg as PermissionMode | undefined;
 
-    const chosen = await chooseModel(provider, values.model ?? config.model);
+    const statePath = join(paths.data, "state.json");
+    const remembered = readState(statePath).lastModel;
+    const chosen = await chooseModel(provider, values.model ?? config.model, remembered);
     const { model } = chosen;
     if (!model) return fail(chosen.notice ?? "No model available.");
 
-    const smallModel = config.smallModel ? provider.resolveModel(MODEL_ALIASES[config.smallModel] ?? config.smallModel) : undefined;
+    if (command === "acp" || command === "mcp") {
+      if (chosen.notice) process.stderr.write(`fry: ${chosen.notice}\n`);
+      for (const n of built.notices) process.stderr.write(`fry: ${n}\n`);
+      const host = createWorkerHost({
+        paths,
+        auth,
+        provider,
+        log,
+        model,
+        defaultCwd: cwd,
+        version: FRY_VERSION,
+        agentBackends: agentHost,
+        ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
+        ...(values.effort ? { effort: values.effort as Effort } : {}),
+        // acp: an explicit --mode applies to every session; otherwise each folder's config decides.
+        ...(command === "acp" && values.mode ? { mode: values.mode as PermissionMode } : {}),
+      });
+      if (command === "acp") return await runAcpServer(host);
+      // mcp: --mode is the widest mode callers may ask for; plan unless given.
+      return await runMcpServer(host, { mode: (values.mode as PermissionMode | undefined) ?? "plan" });
+    }
+
+    const smallModel = config.smallModel ? provider.resolveModel(config.smallModel) : undefined;
     let checkpoints: Checkpoints | undefined;
     if (config.checkpoints !== false) {
       const store = new Checkpoints({ workspace: cwd, storeDir: join(paths.data, "checkpoints", createHash("sha256").update(cwd).digest("hex").slice(0, 16)) });
@@ -154,7 +206,9 @@ async function main(): Promise<number> {
       else sandboxNotice = `Shell commands are not sandboxed: ${check.reason}`;
     }
 
-    const notices = [chosen.notice, sandboxNotice, ignored.length > 0 ? `Ignored from .fry/settings.json because this folder is not trusted: ${ignored.join(", ")}. Run \`fry trust\` to allow them.` : undefined].filter(Boolean);
+    // On the demo model, say what can be used instead, from what is really installed and set up.
+    const hint = model.provider === "demo" && !values.model && !config.model ? await gettingStarted(provider, agentHost.list()) : undefined;
+    const notices = [chosen.notice, ...built.notices, sandboxNotice, ignored.length > 0 ? `Ignored from .fry/settings.json because this folder is not trusted: ${ignored.join(", ")}. Run \`fry trust\` to allow them.` : undefined].filter(Boolean);
     const notice = notices.length > 0 ? notices.join(" ") : undefined;
 
     const base: Omit<SessionOptions, "model"> = {
@@ -173,16 +227,32 @@ async function main(): Promise<number> {
       ...(config.context ? { context: config.context } : {}),
       ...(config.budget ? { budget: config.budget } : {}),
       ...(smallModel ? { smallModel } : {}),
+      ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
+      agentBackends: agentHost,
       ...(checkpoints ? { checkpoints } : {}),
       ...(sandbox ? { sandbox, secretFiles: [auth.path] } : {}),
-      tools: builtinTools({ agents: ext.agents, extra: ext.tools }),
-      ...(ext.agents.length > 0 ? { agents: ext.agents } : {}),
+      tools: builtinTools({ agents, extra: ext.tools }),
+      agents,
       ...(ext.hooks ? { hooks: ext.hooks } : {}),
     };
     ext.mcp?.start();
-    const wfContext: WorkflowContext = { base, cwd, configDir: paths.config, trusted, agents: ext.agents };
+    const wfContext: WorkflowContext = { base, cwd, configDir: paths.config, trusted, agents, dataDir: paths.data, agentBackends: agentHost, resolveModel: built.resolve };
     if (command === "workflow" || command === "workflows") {
       return await workflowCommand(wfContext, model, mode ?? "ask", rest, values.input ?? [], print);
+    }
+    if (command === "delegate") {
+      const args = process.argv.slice(process.argv.indexOf("delegate") + 1);
+      if (args.length === 0) return print(DELEGATE_USAGE);
+      return await delegateCommand(args, {
+        workflow: wfContext,
+        model,
+        mode: mode ?? "ask",
+        dataDir: paths.data,
+        resolveModel: built.resolve,
+        agentBackends: agentHost,
+        ...(config.checks ? { checks: config.checks } : {}),
+        print: (l) => void print(l),
+      });
     }
     // Interactive sessions only: a piped run has nobody looking away.
     const interactive = !values.print && process.stdout.isTTY && process.stdin.isTTY;
@@ -226,6 +296,24 @@ async function main(): Promise<number> {
       skills: ext.skills,
       extensionsReport: () => extensionsReport(ext),
       workflows: workflowLauncher(wfContext),
+      delegate: delegateLauncher(wfContext, { dataDir: paths.data, ...(config.checks ? { checks: config.checks } : {}) }),
+      agentsReport: () => {
+        const list = agentHost.list();
+        const ready = list.filter((a) => a.status === "ready").map((a) => `  ✓ ${a.id.padEnd(10)} ${a.name} · /model agent/${a.id}`);
+        const rest = list.filter((a) => a.status === "installable").map((a) => `  · ${a.id.padEnd(10)} ${a.name} · ${a.installHint ?? ""}`);
+        return [ready.length ? "Ready:" : "No agents are installed.", ...ready, ...(rest.length ? ["Not installed:", ...rest] : []), "", AGENTS_SAFETY_NOTE].join("\n");
+      },
+      agents: () => agentHost.list(),
+      agentModels: async (agentId) => (await agentHost.models?.(agentId, cwd)) ?? [],
+      ...(hint ? { hint } : {}),
+      onModelChange: (ref) => {
+        // A model picked in the app is the default next time, unless --model or config says otherwise.
+        if (!ref.startsWith("demo")) writeState(statePath, { ...readState(statePath), lastModel: ref });
+      },
+      saveKey: (providerId, key) => {
+        auth.set(providerId === "gemini" ? "google" : providerId, key);
+        return auth.path;
+      },
       fullscreen: !values.inline && config.fullscreen !== false,
     });
     noticeSink = (text) => app.showNotice("warning", text);
@@ -239,23 +327,69 @@ async function main(): Promise<number> {
   }
 }
 
-async function chooseModel(provider: PiProvider, wanted: string | undefined): Promise<{ model?: ModelInfo; notice?: string }> {
+interface FryState {
+  /** The model last picked with /model, used when neither --model nor config names one. */
+  lastModel?: string;
+}
+
+function readState(path: string): FryState {
+  try {
+    const data = JSON.parse(readFileSync(path, "utf8")) as FryState;
+    return data && typeof data === "object" ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeState(path: string, state: FryState): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`);
+  } catch {
+    // Remembering the model is a convenience; never fail over it.
+  }
+}
+
+/** What to say on the demo model: the agents that are ready and the providers with a key. */
+async function gettingStarted(provider: ModelProvider, agents: readonly { id: string; status: string }[]): Promise<string> {
+  const ready = agents.filter((a) => a.status === "ready").map((a) => `agent/${a.id}`);
+  const providers = [...new Set(provider.listModels().map((m) => m.provider))].filter((p) => p !== "demo" && p !== "agent");
+  const keyed: string[] = [];
+  for (const p of providers) {
+    const sample = provider.listModels().find((m) => m.provider === p);
+    if (sample && (await provider.isConfigured(sample))) keyed.push(p);
+  }
+  const parts = ["This is the offline demo model."];
+  if (keyed.length > 0) parts.push(`Keys are set for ${listText(keyed)}.`);
+  if (ready.length > 0) parts.push(`${ready.length === 1 ? "An agent is" : "Agents are"} ready: ${listText(ready)}.`);
+  parts.push(`Open /model to choose; ${providers.length - keyed.length} more providers take a key there. Your choice is remembered.`);
+  return parts.join(" ");
+}
+
+function listText(items: readonly string[]): string {
+  if (items.length <= 1) return items.join("");
+  return `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+async function chooseModel(provider: ModelProvider, wanted: string | undefined, remembered?: string): Promise<{ model?: ModelInfo; notice?: string }> {
   if (wanted) {
     const model = provider.resolveModel(wanted);
     if (!model) return { notice: `Unknown model "${wanted}". Run \`fry models\` to see the options.` };
     if (!(await provider.isConfigured(model))) {
+      if (isAgentModel(model)) return { notice: `The ${model.name} agent is not installed. Run \`fry agents\` to see how to install it.` };
       return { notice: `${modelRef(model)} needs an API key for ${model.provider}. Run \`fry auth set ${model.provider}\`, or use --model demo.` };
     }
     return { model };
+  }
+  if (remembered) {
+    const model = provider.resolveModel(remembered);
+    if (model && (await provider.isConfigured(model))) return { model };
   }
   for (const ref of DEFAULT_MODEL_ORDER) {
     const model = provider.resolveModel(ref);
     if (model && (await provider.isConfigured(model))) return { model };
   }
-  return {
-    model: provider.resolveModel("demo")!,
-    notice: "No API key found, so this is the offline demo model. Run `fry auth set anthropic` (or google) to use a real one.",
-  };
+  return { model: provider.resolveModel("demo")! };
 }
 
 /**
@@ -331,46 +465,6 @@ function firstLine(text: string): string {
   return text.split("\n", 1)[0] ?? "";
 }
 
-async function authCommand(auth: AuthStore, args: string[]): Promise<number> {
-  const [action, providerArg] = args;
-  const provider = providerArg === "gemini" ? "google" : providerArg;
-  const known = Object.keys(KEY_PROVIDERS).join(", ");
-  switch (action) {
-    case "set": {
-      if (!provider || !KEY_PROVIDERS[provider]) return fail(`Usage: fry auth set <provider>, where provider is one of: ${known}`);
-      let key: string;
-      try {
-        key = await readSecret(`API key for ${provider} (input hidden): `);
-      } catch {
-        return fail("Cancelled.");
-      }
-      if (!key) return fail("No key entered; nothing saved.");
-      if (/\s/.test(key)) return fail("That key contains spaces; nothing saved.");
-      auth.set(provider, key);
-      print(`Saved the ${provider} key (${maskKey(key)}) to ${auth.path}, readable only by you.`);
-      if (process.env[KEY_PROVIDERS[provider]!]) print(`Note: ${KEY_PROVIDERS[provider]} is set in your environment and takes priority.`);
-      return 0;
-    }
-    case "list":
-    case undefined: {
-      const t = new Theme();
-      for (const [p, envVar] of Object.entries(KEY_PROVIDERS)) {
-        const stored = auth.get(p);
-        const env = process.env[envVar];
-        const state = env ? t.fg("success", `✓ from ${envVar}`) : stored ? t.fg("success", `✓ saved ${maskKey(stored)}`) : t.fg("faint", "· not set");
-        print(`  ${p.padEnd(11)} ${state}`);
-      }
-      return 0;
-    }
-    case "remove": {
-      if (!provider) return fail(`Usage: fry auth remove <provider>, where provider is one of: ${known}`);
-      return auth.remove(provider) ? print(`Removed the saved ${provider} key.`) : fail(`No saved key for ${provider}.`);
-    }
-    default:
-      return fail("Usage: fry auth set <provider> | fry auth list | fry auth remove <provider>");
-  }
-}
-
 function listSessions(log: EventLog, cwd: string | undefined): number {
   const rows = log.listSessions({ ...(cwd ? { cwd } : {}), limit: 30 });
   if (rows.length === 0) return print(cwd ? "No sessions in this directory yet. Use --all to list every directory." : "No sessions yet.");
@@ -404,28 +498,6 @@ function exportSession(log: EventLog, cwd: string, id: string | undefined, forma
   }
   writeFileSync(resolve(output), text, { mode: 0o600 });
   return print(`Wrote ${shortId(row.id)} to ${output} (${events.length} events).`);
-}
-
-async function listModels(provider: PiProvider): Promise<number> {
-  const t = new Theme();
-  print(t.bold("Aliases"));
-  for (const [alias, ref] of Object.entries(MODEL_ALIASES)) {
-    const model = provider.resolveModel(ref);
-    const ok = model ? await provider.isConfigured(model) : false;
-    print(`  ${ok ? t.fg("success", "✓") : t.fg("faint", "·")} ${alias.padEnd(8)} ${t.fg("muted", ref)}`);
-  }
-  print("");
-  print(t.bold("Providers"));
-  const models = provider.listModels();
-  for (const p of [...new Set(models.map((m) => m.provider))].sort()) {
-    const sample = models.find((m) => m.provider === p)!;
-    const ok = await provider.isConfigured(sample);
-    const count = models.filter((m) => m.provider === p).length;
-    print(`  ${ok ? t.fg("success", "✓ key set") : t.fg("faint", "· no key ")}  ${p.padEnd(12)} ${t.fg("faint", `${count} models`)}`);
-  }
-  print("");
-  print(t.fg("faint", "Use any of them with --model provider/model-id."));
-  return 0;
 }
 
 async function readStdin(): Promise<string> {

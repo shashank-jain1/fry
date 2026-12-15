@@ -1,8 +1,9 @@
 import type { EventOf, LoggedEvent, ToolCallPart } from "@fry/core";
 import { type Component, Container } from "@earendil-works/pi-tui";
 import { AssistantMessageView, hookFeedback, ModeNoticeView, NoticeView, ShellView, TurnFooterView, turnSummary, UserMessageView } from "./components.js";
-import { modelLabel } from "./format.js";
+import { modelLabel, prettyModel } from "./format.js";
 import type { Theme } from "./theme.js";
+import { AgentToolCardView, type AgentToolState } from "./agent-tools.js";
 import { ToolCardView } from "./tools.js";
 
 export interface TranscriptOptions {
@@ -25,6 +26,7 @@ export class TranscriptBuilder {
   private step?: { view: AssistantMessageView; cards: ToolCardView[] };
   private model?: string;
   private liveShell?: ToolCardView;
+  private readonly agentCards = new Map<string, AgentToolCardView>();
 
   constructor(
     private readonly theme: Theme,
@@ -41,8 +43,34 @@ export class TranscriptBuilder {
         this.model = event.model;
         break;
       case "model.changed":
-        if (this.model !== undefined && this.model !== event.model) this.add(new NoticeView(t, "info", `Model changed to ${modelLabel(event.model)}`));
+        if (this.model !== undefined && this.model !== event.model) {
+          this.add(new NoticeView(t, "info", `Now using ${describeModel(event.model)}${event.compacted ? " · compacted first" : ""}`));
+        }
         this.model = event.model;
+        break;
+      case "model.fallback":
+        this.add(new NoticeView(t, "warning", `${modelLabel(event.from)} failed (${event.reason}); using ${modelLabel(event.to)} for this turn`));
+        break;
+      case "auth.rotated":
+        this.add(new NoticeView(t, "warning", `${event.reason} on ${event.provider} key "${event.from}"; switched to key "${event.to}"`));
+        break;
+      case "agent.tool":
+        this.agentTool(event);
+        break;
+      case "worktree.created":
+        this.add(new NoticeView(t, "info", `Task ${event.task}: worktree on branch ${event.branch}`));
+        break;
+      case "worktree.removed":
+        break;
+      case "task.verified": {
+        const failed = event.checks.filter((c) => !c.ok).map((c) => c.name);
+        const review = event.review ? ` · review ${event.review.verdict} (${modelLabel(event.review.model)})` : "";
+        const detail = event.passed ? `${event.checks.length} check${event.checks.length === 1 ? "" : "s"} passed` : `failed: ${failed.join(", ") || "review"}`;
+        this.add(new NoticeView(t, event.passed ? "success" : "error", `Task ${event.task} ${event.passed ? "verified" : "rejected"} · ${detail}${review}`));
+        break;
+      }
+      case "task.merged":
+        this.add(new NoticeView(t, "success", `Task ${event.task} merged from ${event.branch} (${event.commit.slice(0, 8)})`));
         break;
       case "user.message": {
         const feedback = hookFeedback(event.text);
@@ -93,6 +121,26 @@ export class TranscriptBuilder {
         // context.snapshot, context.instructions and permission.decided draw nothing.
         break;
     }
+  }
+
+  /** An agent backend's tool call: one card per call id, updated as the agent reports. */
+  agentTool(state: AgentToolState): AgentToolCardView {
+    const { type: _type, ...rest } = state as AgentToolState & { type?: string };
+    const existing = this.agentCards.get(rest.callId);
+    if (existing) {
+      existing.update(rest);
+      return existing;
+    }
+    const agent = this.model?.startsWith("agent/") ? this.model.slice(6) : "agent";
+    const card = new AgentToolCardView(this.theme, rest, agent);
+    this.agentCards.set(rest.callId, card);
+    this.add(card);
+    return card;
+  }
+
+  /** The agent card for a call id, if one is shown. */
+  agentCard(callId: string): AgentToolCardView | undefined {
+    return this.agentCards.get(callId);
   }
 
   // ── live-only events ───────────────────────────────────────────
@@ -158,6 +206,7 @@ export class TranscriptBuilder {
 
   awaitingApproval(callId: string, awaiting: boolean): void {
     this.cards.get(callId)?.setAwaitingApproval(awaiting);
+    this.agentCards.get(callId)?.setAwaitingApproval(awaiting);
   }
 
   /**
@@ -168,6 +217,8 @@ export class TranscriptBuilder {
   tick(view?: { width: number; rows: number }): void {
     // A running "!" command is always the newest thing in the transcript, so it is on screen.
     if (this.liveShell?.running) this.liveShell.tick();
+    // Agent cards are few and only the newest run at once; tick those that are running.
+    for (const card of this.agentCards.values()) if (card.running) card.tick();
     let running = 0;
     for (const card of this.cards.values()) if (card.running) running++;
     if (running === 0) return;
@@ -191,6 +242,7 @@ export class TranscriptBuilder {
   /** At the end of a replay: calls that never got a result are shown as unfinished. */
   finishReplay(): void {
     for (const card of this.cards.values()) card.markUnfinished();
+    for (const card of this.agentCards.values()) card.markUnfinished();
     this.cards.clear();
     this.step = undefined;
   }
@@ -308,4 +360,16 @@ export function viewsForEvents(theme: Theme, events: readonly LoggedEvent[], opt
 /** Render a whole session to plain lines at a fixed width, without a live terminal. */
 export function renderTranscript(theme: Theme, events: readonly LoggedEvent[], width: number, options: TranscriptOptions): string[] {
   return viewsForEvents(theme, events, options).flatMap((v) => [...v.render(width)]);
+}
+
+/** "agent/claude/haiku" → "the claude agent · Haiku"; "anthropic/claude-opus-5-5" → "Opus 5.5 (anthropic)". */
+function describeModel(ref: string): string {
+  if (ref.startsWith("agent/")) {
+    const [agent, ...rest] = ref.slice(6).split("/");
+    return `the ${agent} agent · ${rest.length > 0 ? prettyModel(rest.join("/")) : "its default model"}`;
+  }
+  const slash = ref.indexOf("/");
+  if (slash < 0) return ref;
+  const provider = ref.slice(0, slash);
+  return provider === "demo" ? "the offline demo model" : `${prettyModel(ref.slice(slash + 1))} (${provider})`;
 }

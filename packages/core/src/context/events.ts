@@ -17,7 +17,7 @@ export interface RestoredFile {
   shownLines: number;
 }
 
-export type CompactionTrigger = "auto" | "manual" | "overflow";
+export type CompactionTrigger = "auto" | "manual" | "overflow" | "model-switch";
 
 /**
  * Events that change what the model is shown without deleting anything. Each one is applied

@@ -353,3 +353,35 @@ describe("ApprovalPanel", () => {
     expect(answers).toEqual([["call_8", { decision: "allow-once" }]]);
   });
 });
+
+describe("prettyModel and the sizzle", () => {
+  it("names models as people say them", async () => {
+    const { prettyModel } = await import("../src/format.js");
+    expect(prettyModel("claude-opus-5-5")).toBe("Opus 5.5");
+    expect(prettyModel("claude-haiku-4-5-20251001")).toBe("Haiku 4.5");
+    expect(prettyModel("claude-fable-5-2[1m]")).toBe("Fable 5.2");
+    expect(prettyModel("gemini-3.8-flash")).toBe("Gemini 3.8 Flash");
+    expect(prettyModel("opencode/big-pickle")).toBe("Big Pickle");
+    expect(prettyModel("gpt-5")).toBe("GPT 5");
+    expect(prettyModel("opus")).toBe("Opus");
+  });
+
+  it("animates bubbles in a six-cell pan, one column each", async () => {
+    const { sizzle } = await import("../src/components.js");
+    const theme = new Theme(PALETTE, "truecolor");
+    const frames = [0, 1, 2, 3].map((f) => stripTerminalSequences(sizzle(theme, f)));
+    for (const f of frames) expect(visibleWidth(f)).toBe(8);
+    expect(new Set(frames).size).toBe(4);
+  });
+});
+
+describe("StatusBar", () => {
+  it("leads with the fry brand, then the agent and the model it uses", async () => {
+    const { StatusBar } = await import("../src/components.js");
+    const bar = new StatusBar(new Theme(PALETTE, "truecolor"));
+    bar.update({ model: "agent/claude", modelName: "Claude Agent", modelDetail: "Opus 5.5", source: "agent", mode: "ask", contextTokens: 0, contextWindow: 0, cacheHitRate: 0.5, cost: 0.1, session: "ses_1" });
+    const line = stripTerminalSequences(bar.render(120)[0]!);
+    expect(line).toMatch(/^ fry  ◆ Claude Agent · Opus 5\.5  » ask/);
+    expect(line).toContain("context kept by the agent");
+  });
+});

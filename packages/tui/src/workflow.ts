@@ -1,4 +1,4 @@
-import type { WorkflowEvent, WorkflowResult } from "@fry/core";
+import { TaskBoard, type TaskRow, type WorkflowEvent, type WorkflowResult } from "@fry/core";
 import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { formatCost, modelLabel } from "./format.js";
 import type { Theme } from "./theme.js";
@@ -26,6 +26,9 @@ export class WorkflowPanel implements Component {
   private frame = 0;
   private active = false;
   private cost = 0;
+  /** Manager runs report tasks; then the panel shows one row per task instead of every step. */
+  private board = new TaskBoard();
+  private tasks = false;
   private cache?: { width: number; lines: string[] };
 
   constructor(private readonly theme: Theme) {}
@@ -34,6 +37,8 @@ export class WorkflowPanel implements Component {
     this.name = name;
     this.rows = [];
     this.cost = 0;
+    this.board = new TaskBoard();
+    this.tasks = false;
     this.active = true;
     this.invalidate();
   }
@@ -43,6 +48,7 @@ export class WorkflowPanel implements Component {
   }
 
   apply(event: WorkflowEvent): void {
+    if (this.board.apply(event) && event.type === "task") this.tasks = true;
     if (event.type === "step") {
       let row = this.rows.find((r) => r.path === event.path);
       if (!row) {
@@ -72,7 +78,10 @@ export class WorkflowPanel implements Component {
 
   /** Advance spinners; true when something changed. */
   tick(): boolean {
-    if (!this.active || !this.rows.some((r) => r.status === "started" || r.status === "running")) return false;
+    const busy = this.tasks
+      ? this.board.rows().some((r) => r.status === "planning" || r.status === "working" || r.status === "verifying")
+      : this.rows.some((r) => r.status === "started" || r.status === "running");
+    if (!this.active || !busy) return false;
     this.frame++;
     this.invalidate();
     return true;
@@ -91,6 +100,7 @@ export class WorkflowPanel implements Component {
 
   private draw(): string[] {
     if (!this.active) return [];
+    if (this.tasks) return this.drawBoard();
     const t = this.theme;
     const done = this.rows.filter((r) => r.status === "finished" || r.status === "reused" || r.status === "skipped").length;
     const cost = this.cost > 0 ? ` · ${formatCost(this.cost)}` : "";
@@ -104,6 +114,39 @@ export class WorkflowPanel implements Component {
       else if (r.progress) lines.push(`     ${t.fg("faint", r.progress)}`);
     }
     return lines;
+  }
+
+  /** The task board of a manager run: who works on what, and how each task stands. */
+  private drawBoard(): string[] {
+    const t = this.theme;
+    const rows = this.board.rows().filter((r) => r.id !== "plan" || r.status === "planning");
+    const settled = rows.filter((r) => r.status === "merged" || r.status === "passed" || r.status === "failed").length;
+    const cost = this.cost > 0 ? ` · ${formatCost(this.cost)}` : "";
+    const lines = ["", ` ${t.fg("text", `Delegated · ${this.name}`, { bold: true })} ${t.fg("faint", `${settled}/${rows.length} tasks settled${cost} · esc to stop`)}`];
+    const now = Date.now();
+    for (const r of rows.slice(-MAX_ROWS)) {
+      const secs = r.startedAt ? Math.round(((r.endedAt ?? now) - r.startedAt) / 1000) : 0;
+      const time = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+      const meta = [r.agent, r.status, r.tool ?? "", secs > 0 ? time : "", r.cost > 0 ? formatCost(r.cost) : ""].filter(Boolean).join(" · ");
+      const color = r.status === "failed" ? "error" : r.status === "merged" || r.status === "passed" ? "text" : "text";
+      lines.push(`   ${this.taskGlyph(r)} ${t.fg(color, r.title)}${t.fg("faint", `  ${meta}`)}`);
+      if (r.reasons[0] && (r.status === "failed" || r.status === "passed")) lines.push(`     ${t.fg(r.status === "failed" ? "error" : "faint", r.reasons[0].split("\n")[0]!)}`);
+    }
+    return lines;
+  }
+
+  private taskGlyph(r: TaskRow): string {
+    const t = this.theme;
+    switch (r.status) {
+      case "merged":
+        return t.fg("success", "✓");
+      case "passed":
+        return t.fg("success", "◆");
+      case "failed":
+        return t.fg("error", "✗");
+      default:
+        return t.fg("accent", SPINNER[this.frame % SPINNER.length]!);
+    }
   }
 
   private glyph(r: Row): string {

@@ -1,0 +1,919 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  type AgentBackendHost,
+  type AgentCallbacks,
+  type AgentPermissionRequest,
+  type AgentSpec,
+  type AgentTransport,
+  type AgentUpdate,
+  agentModel,
+  agentParts,
+  checkPermission,
+  claudeCodeArgs,
+  chooseOption,
+  createAcpHost,
+  discoverAgents,
+  EventLog,
+  findOnPath,
+  fryKindOf,
+  projectConversation,
+  refreshRegistry,
+  REGISTRY_FILE,
+  Session,
+  type SessionEvent,
+  type SessionOptions,
+  splitFileBlocks,
+} from "../src/index.js";
+import { ScriptedProvider } from "./helpers.js";
+// @ts-expect-error: a plain .mjs fixture without type declarations
+import { fixtureAgent } from "./fixtures/acp-agent.mjs";
+
+const FIXTURE = fileURLToPath(new URL("./fixtures/acp-agent.mjs", import.meta.url));
+
+interface Step {
+  [key: string]: unknown;
+}
+interface FixtureScript {
+  auth?: boolean;
+  loadSession?: boolean;
+  embeddedContext?: boolean;
+  turns: { steps: Step[]; stopReason?: string }[];
+}
+
+function tmp(prefix = "fry-agents-"): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+const FIXTURE_SPEC: AgentSpec = { id: "fixture", name: "Fixture Agent", command: "fixture", args: [], source: "config", status: "ready" };
+
+/** A host whose agents run in-process on the SDK's in-memory connection. */
+function memoryHost(script: FixtureScript, closed: { count: number } = { count: 0 }): AgentBackendHost {
+  return createAcpHost({
+    agents: () => [FIXTURE_SPEC],
+    cancelGraceMs: 500,
+    transport: (): AgentTransport => ({
+      target: fixtureAgent(script),
+      stderrTail: () => "",
+      exited: new Promise(() => {}),
+      kill: async () => {
+        closed.count++;
+      },
+    }),
+  });
+}
+
+/** A host that spawns the fixture as a real process, as a config agent would be. */
+function spawnHost(script: FixtureScript, dir = tmp()): { host: AgentBackendHost; spec: AgentSpec; scriptPath: string } {
+  const scriptPath = join(dir, "script.json");
+  writeFileSync(scriptPath, JSON.stringify(script));
+  const agents = () => discoverAgents({ config: { fixture: { command: process.execPath, args: [FIXTURE], env: { FRY_ACP_SCRIPT: scriptPath }, name: "Fixture Agent" } }, env: { PATH: "" } });
+  const host = createAcpHost({ agents, cancelGraceMs: 500 });
+  return { host, spec: host.get("fixture")!, scriptPath };
+}
+
+function recorder(overrides: Partial<AgentCallbacks> = {}) {
+  const updates: AgentUpdate[] = [];
+  const permissions: AgentPermissionRequest[] = [];
+  const callbacks: AgentCallbacks = {
+    update: (u) => updates.push(u),
+    requestPermission: async (r) => {
+      permissions.push(r);
+      return "allow-once";
+    },
+    readTextFile: async () => "file text",
+    writeTextFile: async () => {},
+    ...overrides,
+  };
+  return { updates, permissions, callbacks };
+}
+
+function text(updates: AgentUpdate[]): string {
+  return updates.flatMap((u) => (u.type === "text" ? [u.delta] : [])).join("");
+}
+
+// ── discovery ────────────────────────────────────────────────────
+
+describe("agent discovery", () => {
+  function fakeBin(dir: string, name: string, executable = true) {
+    const p = join(dir, name);
+    writeFileSync(p, "#!/bin/sh\nexit 0\n");
+    chmodSync(p, executable ? 0o755 : 0o644);
+  }
+
+  it("merges known agents, the cached registry and config, and probes PATH", () => {
+    const bin = tmp();
+    fakeBin(bin, "opencode");
+    fakeBin(bin, "my-agent");
+    fakeBin(bin, "some-agent");
+    fakeBin(bin, "codex-acp", false);
+    const data = tmp();
+    writeFileSync(
+      join(data, REGISTRY_FILE),
+      JSON.stringify({
+        version: "1",
+        agents: [
+          { id: "opencode", name: "OpenCode", description: "The opencode agent", license: "MIT", distribution: { binary: { "linux-x86_64": { archive: "https://x/oc.tgz", cmd: "./opencode" } } } },
+          { id: "claude-acp", name: "Claude", description: "Claude over ACP", license: "Apache-2.0", distribution: { npx: { package: "@agentclientprotocol/claude-agent-acp@1.0.0" } } },
+          { id: "some-agent", name: "Some Agent", distribution: { npx: { package: "@x/some-agent", args: ["--acp"] } } },
+          { id: "uv-agent", name: "UV Agent", distribution: { uvx: { package: "uv-agent" } } },
+          { id: "mac-only", name: "Mac Only", distribution: { binary: { "darwin-aarch64": { archive: "https://x/m.tgz", cmd: "./mac-only" } } } },
+          { id: "../evil", name: "Bad id" },
+        ],
+      }),
+    );
+    const agents = discoverAgents({
+      dataDir: data,
+      env: { PATH: bin },
+      platform: "linux",
+      arch: "x64",
+      config: { mine: { command: "my-agent", args: ["--acp"] }, gemini: { command: "gemini-dev", args: ["--experimental-acp"] } },
+    });
+    const by = (id: string) => agents.find((a) => a.id === id);
+
+    expect(by("opencode")).toMatchObject({ status: "ready", command: "opencode", args: ["acp"], source: "known", description: "The opencode agent", license: "MIT", name: "opencode" });
+    expect(by("claude")).toMatchObject({ status: "installable", command: "claude-agent-acp", installHint: expect.stringContaining("@anthropic-ai/claude-code"), license: "Apache-2.0" });
+    // Not executable means not ready.
+    expect(by("codex")).toMatchObject({ status: "installable" });
+    expect(by("some-agent")).toMatchObject({ status: "ready", command: "some-agent", args: ["--acp"], source: "registry", installHint: "npm i -g @x/some-agent" });
+    expect(by("uv-agent")).toMatchObject({ status: "installable", installHint: "uv tool install uv-agent" });
+    expect(by("mac-only")).toMatchObject({ status: "unavailable" });
+    expect(by("../evil")).toBeUndefined();
+    expect(by("mine")).toMatchObject({ status: "ready", command: "my-agent", args: ["--acp"], source: "config" });
+    // Config overrides a known agent's command but keeps its name.
+    expect(by("gemini")).toMatchObject({ status: "installable", command: "gemini-dev", source: "config", name: "Gemini CLI" });
+    // Ready agents come first.
+    const firstNotReady = agents.findIndex((a) => a.status !== "ready");
+    expect(agents.slice(firstNotReady).every((a) => a.status !== "ready")).toBe(true);
+    // No npx -y anywhere: hints are commands for the user.
+    expect(agents.some((a) => /npx/.test(a.installHint ?? "") || a.command === "npx")).toBe(false);
+  });
+
+  it("works without a registry and finds commands only when executable", () => {
+    const bin = tmp();
+    fakeBin(bin, "hermes");
+    fakeBin(bin, "goose", false);
+    const agents = discoverAgents({ env: { PATH: bin }, platform: "linux" });
+    expect(agents.map((a) => a.id).sort()).toEqual(["claude", "codex", "copilot", "gemini", "goose", "hermes", "opencode", "qwen"]);
+    expect(agents[0]).toMatchObject({ id: "hermes", status: "ready", command: "hermes", args: ["acp"] });
+    expect(findOnPath("goose", { PATH: bin }, "linux")).toBeUndefined();
+    expect(findOnPath(join(bin, "hermes"), { PATH: "" }, "linux")).toBe(join(bin, "hermes"));
+  });
+
+  it("refreshes the registry only when asked, through the given fetch", async () => {
+    const data = tmp();
+    const urls: string[] = [];
+    const fetchImpl = (async (url: string) => {
+      urls.push(url);
+      return new Response(JSON.stringify({ version: "2", agents: [{ id: "new-agent", name: "New", distribution: { npx: { package: "new-agent" } } }] }));
+    }) as unknown as typeof fetch;
+    const registry = await refreshRegistry(data, fetchImpl);
+    expect(urls).toEqual(["https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"]);
+    expect(registry.agents).toHaveLength(1);
+    expect(existsSync(join(data, REGISTRY_FILE))).toBe(true);
+    expect(discoverAgents({ dataDir: data, env: { PATH: "" } }).find((a) => a.id === "new-agent")).toMatchObject({ status: "installable", installHint: "npm i -g new-agent" });
+
+    const failing = (async () => new Response("nope", { status: 503 })) as unknown as typeof fetch;
+    await expect(refreshRegistry(data, failing)).rejects.toThrow(/HTTP 503/);
+  });
+});
+
+// ── mapping helpers ──────────────────────────────────────────────
+
+describe("agent permission mapping", () => {
+  it("maps ACP kinds to Fry kinds", () => {
+    expect(["read", "search", "think", "fetch"].map(fryKindOf)).toEqual(["read", "read", "read", "read"]);
+    expect(["edit", "delete", "move"].map(fryKindOf)).toEqual(["write", "write", "write"]);
+    expect(["execute", "other", "switch_mode"].map(fryKindOf)).toEqual(["exec", "exec", "exec"]);
+  });
+
+  it("picks the agent's own option for a decision", () => {
+    const options = [
+      { optionId: "a1", name: "Allow", kind: "allow_once" as const },
+      { optionId: "a2", name: "Always", kind: "allow_always" as const },
+      { optionId: "r1", name: "Reject", kind: "reject_once" as const },
+    ];
+    expect(chooseOption(options, { allow: true, by: "user" })).toBe("a1");
+    expect(chooseOption(options, { allow: true, by: "user", rule: "agent(x:edit)" })).toBe("a2");
+    expect(chooseOption(options, { allow: true, by: "rule", rule: "agent(x:edit)" })).toBe("a1");
+    expect(chooseOption(options, { allow: false, by: "mode" })).toBe("r1");
+    expect(chooseOption(options, { allow: false, by: "user", interrupted: true })).toBeUndefined();
+    expect(chooseOption([{ optionId: "only", name: "Always", kind: "allow_always" }], { allow: true, by: "mode" })).toBe("only");
+  });
+
+  it("matches agent(<id>:<kind>) rules and keeps the hard floors", () => {
+    const input = { tool: "agent", kind: "exec" as const, subject: "claude:execute", paths: [], root: "/repo" };
+    expect(checkPermission(input, "ask", { allow: ["agent(claude:execute)"] })).toMatchObject({ decision: "allow", by: "rule" });
+    expect(checkPermission(input, "ask", { allow: ["agent(claude:*)"] })).toMatchObject({ decision: "allow" });
+    expect(checkPermission(input, "ask", { allow: ["agent(codex:*)"] })).toMatchObject({ decision: "ask" });
+    expect(checkPermission(input, "ask", { deny: ["agent"] })).toMatchObject({ decision: "deny", by: "rule" });
+    expect(checkPermission(input, "plan", { allow: ["agent(claude:execute)"] })).toMatchObject({ decision: "deny", by: "mode" });
+    expect(checkPermission({ ...input, command: "rm -rf /" }, "full", {})).toMatchObject({ decision: "deny", by: "floor" });
+    // An agent's "ls" is still its own claim, not a read-only command Fry checked.
+    expect(checkPermission({ ...input, subject: "ls" }, "ask", {})).toMatchObject({ decision: "ask" });
+  });
+
+  it("splits @file attachments off a message", () => {
+    const msg = 'look at this\n\n<file path="src/a.ts">\nconst a = 1;\n</file>\n\n<file path="b &quot;x&quot;.md">\n# B\n</file>';
+    expect(splitFileBlocks(msg)).toEqual({ body: "look at this", files: [{ path: "src/a.ts", text: "const a = 1;" }, { path: 'b "x".md', text: "# B" }] });
+    expect(splitFileBlocks("plain")).toEqual({ body: "plain", files: [] });
+  });
+});
+
+// ── the ACP client ───────────────────────────────────────────────
+
+describe("ACP client (in memory)", () => {
+  it("maps message, thought, tool, plan and usage updates", async () => {
+    const host = memoryHost({
+      turns: [
+        {
+          steps: [
+            { thought: "thinking hard" },
+            { text: "Editing " },
+            { text: "now." },
+            { tool: { id: "t1", title: "Edit a.ts", kind: "edit", content: [{ diff: { path: "/repo/a.ts", oldText: "a", newText: "b" } }], locations: [{ path: "/repo/a.ts", line: 3 }] } },
+            { toolUpdate: { id: "t1", status: "in_progress" } },
+            { toolUpdate: { id: "t1", status: "completed", content: [{ text: "done" }] } },
+            { plan: [{ content: "step one", status: "completed" }, { content: "step two", status: "in_progress", priority: "high" }] },
+            { usage: { cost: 0.25 } },
+          ],
+        },
+      ],
+    });
+    const r = recorder();
+    const session = await host.open({ agentId: "fixture", cwd: "/repo", callbacks: r.callbacks });
+    expect(session.agentSessionId).toMatch(/^fixture-/);
+    const result = await session.prompt([{ type: "text", text: "go" }]);
+    expect(result.stopReason).toBe("end_turn");
+    expect(result.usage?.cost).toBe(0.25);
+    expect(r.updates.find((u) => u.type === "thinking")).toEqual({ type: "thinking", delta: "thinking hard" });
+    expect(text(r.updates)).toBe("Editing now.");
+    const tools = r.updates.filter((u) => u.type === "tool");
+    expect(tools).toHaveLength(3);
+    expect(tools[0]).toEqual({
+      type: "tool",
+      callId: "t1",
+      title: "Edit a.ts",
+      kind: "edit",
+      status: "pending",
+      locations: [{ path: "/repo/a.ts", line: 3 }],
+      content: [{ type: "diff", path: "/repo/a.ts", oldText: "a", newText: "b" }],
+    });
+    // Updates merge into the call: the title, kind and locations stay; the content is replaced.
+    expect(tools[1]).toMatchObject({ status: "in_progress", title: "Edit a.ts", content: [{ type: "diff" }] });
+    expect(tools[2]).toMatchObject({ status: "completed", kind: "edit", locations: [{ path: "/repo/a.ts", line: 3 }], content: [{ type: "text", text: "done" }] });
+    expect(r.updates.find((u) => u.type === "plan")).toEqual({
+      type: "plan",
+      entries: [
+        { content: "step one", status: "completed", priority: "medium" },
+        { content: "step two", status: "in_progress", priority: "high" },
+      ],
+    });
+    await session.close();
+  });
+
+  it("asks for permission with the agent's options and returns the chosen one", async () => {
+    const host = memoryHost({
+      turns: [{ steps: [{ permission: { id: "p1", title: "Run tests", kind: "execute", rawInput: { command: "pnpm test" } } }, { permission: { id: "p2", title: "Write b.ts", kind: "edit", content: [{ diff: { path: "/repo/b.ts", newText: "x\n" } }] } }] }],
+    });
+    const answers = ["allow-always", "not-an-option"];
+    const r = recorder({
+      requestPermission: async (req) => {
+        r.permissions.push(req);
+        return answers.shift();
+      },
+    });
+    const session = await host.open({ agentId: "fixture", cwd: "/repo", callbacks: r.callbacks });
+    await session.prompt([{ type: "text", text: "go" }]);
+    expect(r.permissions[0]).toMatchObject({ callId: "p1", title: "Run tests", kind: "execute", detail: "pnpm test" });
+    expect(r.permissions[0]!.options.map((o) => o.kind)).toEqual(["allow_once", "allow_always", "reject_once"]);
+    expect(r.permissions[1]!.detail).toContain("+ x");
+    // An unknown option id is sent as "cancelled", never passed through.
+    expect(text(r.updates)).toBe("permission:allow-alwayspermission:cancelled");
+    await session.close();
+  });
+
+  it("serves file reads and writes through the callbacks, and passes refusals back", async () => {
+    const host = memoryHost({ turns: [{ steps: [{ read: { path: "/repo/a.txt", line: 2, limit: 1 } }, { write: { path: "/repo/b.txt", content: "new" } }, { write: { path: "/etc/passwd", content: "x" } }] }] });
+    const reads: unknown[][] = [];
+    const writes: string[] = [];
+    const r = recorder({
+      readTextFile: async (...args) => {
+        reads.push(args);
+        return "line two";
+      },
+      writeTextFile: async (path) => {
+        if (path.startsWith("/etc")) throw new Error("Blocked: outside the folder");
+        writes.push(path);
+      },
+    });
+    const session = await host.open({ agentId: "fixture", cwd: "/repo", callbacks: r.callbacks });
+    await session.prompt([{ type: "text", text: "go" }]);
+    expect(reads).toEqual([["/repo/a.txt", 2, 1]]);
+    expect(writes).toEqual(["/repo/b.txt"]);
+    expect(text(r.updates)).toMatch(/^read:line twowrite:okwrite:failed:.*Blocked: outside the folder/);
+    await session.close();
+  });
+
+  it("sends attachments as resources when the agent takes them, inline otherwise", async () => {
+    for (const embeddedContext of [true, false]) {
+      const host = memoryHost({ embeddedContext, turns: [{ steps: [{ echo: true }] }] });
+      const r = recorder();
+      const session = await host.open({ agentId: "fixture", cwd: "/repo", callbacks: r.callbacks });
+      await session.prompt([
+        { type: "text", text: "explain" },
+        { type: "resource", uri: "file:///repo/a.ts", text: "const a = 1;" },
+      ]);
+      expect(text(r.updates)).toBe(embeddedContext ? "echo:explain\n[resource file:///repo/a.ts]\nconst a = 1;" : 'echo:explain\n<file path="/repo/a.ts">\nconst a = 1;\n</file>');
+      await session.close();
+    }
+  });
+
+  it("refuses to log in for the agent", async () => {
+    const closed = { count: 0 };
+    const host = memoryHost({ auth: true, turns: [] }, closed);
+    await expect(host.open({ agentId: "fixture", cwd: "/repo", callbacks: recorder().callbacks })).rejects.toThrow("Log in to Fixture Agent with its own CLI first, then try again.");
+    expect(closed.count).toBe(1);
+    await expect(host.open({ agentId: "nobody", cwd: "/repo", callbacks: recorder().callbacks })).rejects.toThrow(/no agent called "nobody"/);
+  });
+
+  it("cancels a prompt with session/cancel", async () => {
+    const host = memoryHost({ turns: [{ steps: [{ text: "working" }, { wait: 5000 }, { text: "never" }] }] });
+    const r = recorder();
+    const session = await host.open({ agentId: "fixture", cwd: "/repo", callbacks: r.callbacks });
+    const controller = new AbortController();
+    const t0 = Date.now();
+    setTimeout(() => controller.abort(), 50);
+    const result = await session.prompt([{ type: "text", text: "go" }], controller.signal);
+    expect(result.stopReason).toBe("cancelled");
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(text(r.updates)).toBe("working");
+    await session.close();
+  });
+
+  it("turns an agent error into stopReason error and loads sessions without replaying them", async () => {
+    const host = memoryHost({ loadSession: true, turns: [{ steps: [{ text: "partial" }, { fail: "model overloaded" }] }] });
+    const r = recorder();
+    const session = await host.open({ agentId: "fixture", cwd: "/repo", resume: "old-session", callbacks: r.callbacks });
+    expect(session.agentSessionId).toBe("old-session");
+    // The history the agent replays on load is not shown again.
+    expect(r.updates).toEqual([]);
+    const result = await session.prompt([{ type: "text", text: "go" }]);
+    expect(result.stopReason).toBe("error");
+    expect(result.error).toMatch(/model overloaded|Internal error/);
+    await session.close();
+    // Closed sessions do not throw either.
+    expect((await session.prompt([{ type: "text", text: "again" }])).stopReason).toBe("error");
+  });
+});
+
+describe("ACP client (spawned process)", () => {
+  it("runs a config agent as a process and stops it on close", async () => {
+    const { host, spec } = spawnHost({ turns: [{ steps: [{ text: "hello from a process" }] }] });
+    expect(spec).toMatchObject({ status: "ready", source: "config", command: process.execPath });
+    const r = recorder();
+    const session = await host.open({ agentId: "fixture", cwd: tmp(), callbacks: r.callbacks });
+    const result = await session.prompt([{ type: "text", text: "hi" }]);
+    expect(result.stopReason).toBe("end_turn");
+    expect(text(r.updates)).toBe("hello from a process");
+    await session.close();
+  });
+
+  it("reports a crash with the end of stderr", async () => {
+    const { host } = spawnHost({ turns: [{ steps: [{ text: "about to crash" }, { crash: 3 }] }] });
+    const session = await host.open({ agentId: "fixture", cwd: tmp(), callbacks: recorder().callbacks });
+    const result = await session.prompt([{ type: "text", text: "hi" }]);
+    expect(result.stopReason).toBe("error");
+    expect(result.error).toContain("exited with code 3");
+    expect(result.error).toContain("something went badly wrong");
+    expect((await session.prompt([{ type: "text", text: "again" }])).stopReason).toBe("error");
+    await session.close();
+  });
+
+  it("says so when the command is missing", async () => {
+    const host = createAcpHost({ agents: () => [{ ...FIXTURE_SPEC, command: "fry-no-such-agent-xyz", installHint: "npm i -g fry-no-such-agent-xyz" }] });
+    await expect(host.open({ agentId: "fixture", cwd: tmp(), callbacks: recorder().callbacks })).rejects.toThrow(/fry-no-such-agent-xyz` was not found on your PATH\. Install it with: npm i -g/);
+  });
+});
+
+// ── sessions on an agent backend ─────────────────────────────────
+
+const sessions: Session[] = [];
+afterEach(() => {
+  for (const s of sessions.splice(0)) s.close();
+});
+
+function agentSession(host: AgentBackendHost, extra: Partial<SessionOptions> = {}) {
+  const log = extra.log ?? new EventLog(":memory:");
+  const cwd = extra.cwd ?? tmp();
+  const snapshots: string[] = [];
+  const opts: SessionOptions = {
+    log,
+    provider: new ScriptedProvider(),
+    model: extra.model ?? agentModel(host.get("fixture")!),
+    cwd,
+    version: "test",
+    snapshot: () => ({ cwd }),
+    instructions: false,
+    jobPollMs: 0,
+    agentBackends: host,
+    checkpoints: {
+      snapshot: async (label) => {
+        snapshots.push(label);
+        // Nothing changed on disk: the same snapshot, as the real store answers.
+        return { id: "cp1", label };
+      },
+      restore: async () => ({ before: { id: "x" }, changed: [] }),
+    },
+    ...extra,
+  };
+  const session = Session.create(opts);
+  sessions.push(session);
+  const seen: SessionEvent[] = [];
+  session.subscribe((e) => seen.push(e));
+  return { session, seen, log, cwd, opts, snapshots };
+}
+
+function replies(session: Session): string[] {
+  return session.events().flatMap((e) => (e.type === "assistant.message" ? [e.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("")] : []));
+}
+
+describe("Session on an agent backend", () => {
+  it("runs a turn through the agent and logs it so replay and projection work", async () => {
+    const host = memoryHost({
+      turns: [
+        {
+          steps: [
+            { thought: "plan first" },
+            { text: "I'll edit a.ts." },
+            { tool: { id: "t1", title: "Edit a.ts", kind: "edit", status: "in_progress", content: [{ diff: { path: "/x/a.ts", oldText: "a", newText: "b" } }] } },
+            { plan: [{ content: "edit a.ts", status: "in_progress" }] },
+            { toolUpdate: { id: "t1", status: "completed" } },
+            { text: "Done." },
+            { usage: { cost: 0.1 } },
+          ],
+        },
+      ],
+    });
+    const { session, seen, snapshots } = agentSession(host);
+    await session.prompt("edit a.ts please");
+    const events = session.events();
+    expect(events.map((e) => e.type)).toEqual([
+      "session.started",
+      "context.snapshot",
+      "checkpoint.created",
+      "user.message",
+      "agent.session",
+      "assistant.message",
+      "agent.tool",
+      "notice",
+      "assistant.message",
+      "turn.ended",
+    ]);
+    // The agent edited without asking Fry first: in ask mode that is said, once.
+    expect(events.find((e) => e.type === "notice")).toMatchObject({ level: "warning", text: expect.stringContaining("without asking Fry first") });
+    const [first, second] = events.filter((e) => e.type === "assistant.message");
+    expect(first).toMatchObject({ model: "agent/fixture", stopReason: "toolUse", parts: [{ type: "thinking", text: "plan first" }, { type: "text", text: "I'll edit a.ts." }] });
+    expect(second).toMatchObject({ model: "agent/fixture", stopReason: "stop", parts: [{ type: "text", text: "Done." }], usage: { cost: 0.1 } });
+    expect(events.find((e) => e.type === "agent.tool")).toMatchObject({ callId: "t1", title: "Edit a.ts", kind: "edit", status: "completed", content: [{ type: "diff", path: "/x/a.ts" }] });
+    expect(events.at(-1)).toMatchObject({ type: "turn.ended", reason: "done" });
+    expect(session.todos).toEqual([{ content: "edit a.ts", status: "in_progress" }]);
+    expect(session.stats().total.cost).toBe(0.1);
+
+    const types = seen.map((e) => e.type);
+    expect(types.filter((t) => t === "assistant.started")).toHaveLength(2);
+    expect(types).toContain("todo.updated");
+    const progress = seen.filter((e) => e.type === "agent.tool.progress");
+    expect(progress.map((e) => (e.type === "agent.tool.progress" ? e.tool.status : ""))).toEqual(["in_progress", "completed"]);
+    // The second reply view starts after the first reply is logged, so the card sits between them.
+    expect(types.indexOf("agent.tool.progress")).toBeGreaterThan(types.indexOf("assistant.message"));
+    expect(types.at(-1)).toBe("turn.idle");
+    // Before the turn and after it, so /rewind covers what the agent changed.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(snapshots).toEqual(["before turn", "after step"]);
+
+    const conversation = projectConversation(events);
+    expect(conversation.map((m) => m.role)).toEqual(["user", "assistant", "assistant"]);
+  });
+
+  it("keeps one agent process across turns and closes it with the session", async () => {
+    const closed = { count: 0 };
+    const host = memoryHost({ turns: [{ steps: [{ text: "one" }] }, { steps: [{ text: "two" }] }] }, closed);
+    const { session } = agentSession(host);
+    await session.prompt("first");
+    await session.prompt("second");
+    expect(replies(session)).toEqual(["one", "two"]);
+    expect(session.events().filter((e) => e.type === "agent.session")).toHaveLength(1);
+    session.close();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(closed.count).toBe(1);
+  });
+
+  it("allows agent requests that an agent(<id>:<kind>) rule covers", async () => {
+    const host = memoryHost({ turns: [{ steps: [{ permission: { id: "p1", title: "pnpm test", kind: "execute", rawInput: { command: "pnpm test" } } }] }] });
+    const { session, seen } = agentSession(host, { rules: { allow: ["agent(fixture:execute)"] } });
+    await session.prompt("run tests");
+    expect(replies(session).join("")).toBe("permission:allow-once");
+    expect(seen.some((e) => e.type === "permission.requested")).toBe(false);
+    expect(session.events().find((e) => e.type === "permission.decided")).toMatchObject({ callId: "p1", name: "agent/fixture", decision: "allow", by: "rule", rule: "agent(fixture:execute)" });
+  });
+
+  it("rejects edits and commands in plan mode, and the hard floors in full mode", async () => {
+    const script: FixtureScript = {
+      turns: [
+        {
+          steps: [
+            { permission: { id: "p1", title: "Edit a.ts", kind: "edit", locations: [{ path: "a.ts" }] } },
+            { permission: { id: "p2", title: "Read a.ts", kind: "read" } },
+            { permission: { id: "p3", title: "Wipe", kind: "execute", rawInput: { command: "rm -rf /" } } },
+          ],
+        },
+      ],
+    };
+    const plan = agentSession(memoryHost(script), { mode: "plan" });
+    await plan.session.prompt("go");
+    expect(replies(plan.session).join("")).toBe("permission:reject-oncepermission:allow-oncepermission:reject-once");
+    expect(plan.session.events().filter((e) => e.type === "permission.decided").map((e) => (e.type === "permission.decided" ? [e.callId, e.decision, e.by] : []))).toEqual([
+      ["p1", "deny", "mode"],
+      ["p3", "deny", "floor"],
+    ]);
+
+    const full = agentSession(memoryHost(script), { mode: "full" });
+    await full.session.prompt("go");
+    expect(replies(full.session).join("")).toBe("permission:allow-oncepermission:allow-oncepermission:reject-once");
+  });
+
+  it("asks the user through the approval panel and remembers 'allow for this session'", async () => {
+    const host = memoryHost({
+      turns: [
+        {
+          steps: [
+            { permission: { id: "p1", title: "Run build", kind: "execute", rawInput: { command: "make" } } },
+            { permission: { id: "p2", title: "Run build again", kind: "execute", rawInput: { command: "make" } } },
+            { permission: { id: "p3", title: "Delete b.ts", kind: "delete" } },
+          ],
+        },
+      ],
+    });
+    const { session, seen } = agentSession(host);
+    session.subscribe((e) => {
+      if (e.type !== "permission.requested") return;
+      if (e.request.callId === "p1") session.respond("p1", { decision: "allow-session" });
+      if (e.request.callId === "p3") session.respond("p3", { decision: "deny", feedback: "keep it" });
+    });
+    await session.prompt("build");
+    const requests = seen.flatMap((e) => (e.type === "permission.requested" ? [e.request] : []));
+    expect(requests.map((r) => r.callId)).toEqual(["p1", "p3"]);
+    expect(requests[0]).toMatchObject({ tool: "agent", title: "[Fixture Agent] Run build", detail: "make", suggestedRule: "agent(fixture:execute)", agent: { id: "fixture" } });
+    expect(requests[0]!.agent!.options.map((o) => o.optionId)).toEqual(["allow-once", "allow-always", "reject-once"]);
+    expect(replies(session).join("")).toBe("permission:allow-alwayspermission:allow-oncepermission:reject-once");
+    expect(session.allowedThisSession).toEqual(["agent(fixture:execute)"]);
+    expect(session.events().filter((e) => e.type === "permission.decided").map((e) => (e.type === "permission.decided" ? [e.callId, e.by, e.decision] : []))).toEqual([
+      ["p1", "user", "allow"],
+      ["p2", "rule", "allow"],
+      ["p3", "user", "deny"],
+    ]);
+  });
+
+  it("checks client file access like Fry's own read and write tools", async () => {
+    const cwd = tmp();
+    const outside = tmp();
+    writeFileSync(join(cwd, "a.txt"), "one\ntwo\nthree\n");
+    writeFileSync(join(cwd, ".env"), "SECRET=1\n");
+    writeFileSync(join(cwd, "key.json"), "{}");
+    writeFileSync(join(outside, "o.txt"), "outside\n");
+    mkdirSync(join(cwd, ".git"));
+    const host = memoryHost({
+      turns: [
+        {
+          steps: [
+            { read: { path: join(cwd, "a.txt"), line: 2, limit: 1 } },
+            { read: { path: join(cwd, ".env") } },
+            { read: { path: join(cwd, "key.json") } },
+            { write: { path: join(cwd, "sub", "new.txt"), content: "made by the agent\n" } },
+            { write: { path: join(cwd, ".git", "config"), content: "x" } },
+            { write: { path: join(outside, "o.txt"), content: "changed" } },
+            { read: { path: join(outside, "o.txt") } },
+          ],
+        },
+      ],
+    });
+    const { session, seen } = agentSession(host, { cwd, rules: { deny: ["read(.env*)"] }, secretFiles: [join(cwd, "key.json")] });
+    session.subscribe((e) => {
+      if (e.type !== "permission.requested") return;
+      // A write inside the folder that the agent never asked about is asked here; allow that one.
+      const allow = e.request.tool === "read" || e.request.title.endsWith(join("sub", "new.txt"));
+      session.respond(e.request.callId, { decision: allow ? "allow-once" : "deny" });
+    });
+    await session.prompt("files");
+    const out = replies(session).join("\n");
+    expect(out).toContain("read:two");
+    expect(out).toMatch(/read:failed:.*read\(\.env\*\)/);
+    expect(out).toMatch(/read:failed:.*secrets/);
+    expect(out).toMatch(/write:ok/);
+    expect(readFileSync(join(cwd, "sub", "new.txt"), "utf8")).toBe("made by the agent\n");
+    expect(out).toMatch(/write:failed:.*\.git/);
+    expect(out).toMatch(/write:failed:.*declined/);
+    expect(readFileSync(join(outside, "o.txt"), "utf8")).toBe("outside\n");
+    expect(out).toContain("read:outside");
+    const asked = seen.flatMap((e) => (e.type === "permission.requested" ? [e.request.title] : []));
+    expect(asked).toEqual([
+      `Fixture Agent wants to write ${join("sub", "new.txt")}`,
+      `Fixture Agent wants to write ${join(outside, "o.txt")}`,
+      `Fixture Agent wants to read ${join(outside, "o.txt")}`,
+    ]);
+
+    // After the user allows the agent's own edit request for a file, its client-fs write to
+    // that file is not asked about a second time.
+    const granted = agentSession(
+      memoryHost({ turns: [{ steps: [{ permission: { id: "g1", title: "Edit g.txt", kind: "edit", locations: [{ path: join(cwd, "g.txt") }] } }, { write: { path: join(cwd, "g.txt"), content: "granted\n" } }] }] }),
+      { cwd },
+    );
+    const grantedAsks: string[] = [];
+    granted.session.subscribe((e) => {
+      if (e.type !== "permission.requested") return;
+      grantedAsks.push(e.request.title);
+      granted.session.respond(e.request.callId, { decision: "allow-once" });
+    });
+    await granted.session.prompt("edit g");
+    expect(grantedAsks).toEqual(["[Fixture Agent] Edit g.txt"]);
+    expect(readFileSync(join(cwd, "g.txt"), "utf8")).toBe("granted\n");
+
+    const plan = agentSession(memoryHost({ turns: [{ steps: [{ write: { path: join(cwd, "p.txt"), content: "x" } }] }] }), { cwd, mode: "plan" });
+    await plan.session.prompt("write");
+    expect(replies(plan.session).join("")).toMatch(/write:failed:.*Plan mode/);
+    expect(existsSync(join(cwd, "p.txt"))).toBe(false);
+  });
+
+  it("cancels the agent's turn on abort", async () => {
+    const host = memoryHost({ turns: [{ steps: [{ text: "starting" }, { wait: 5000 }] }, { steps: [{ text: "back" }] }] });
+    const { session } = agentSession(host);
+    session.subscribe((e) => {
+      if (e.type === "assistant.delta") setTimeout(() => session.abort(), 10);
+    });
+    await session.prompt("long job");
+    expect(session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "interrupted" });
+    expect(session.events().findLast((e) => e.type === "assistant.message")).toMatchObject({ stopReason: "aborted", parts: [{ type: "text", text: "starting" }] });
+  });
+
+  it("ends the turn with the login message when the agent wants authentication", async () => {
+    const { session } = agentSession(memoryHost({ auth: true, turns: [] }));
+    await session.prompt("hi");
+    expect(session.events().findLast((e) => e.type === "assistant.message")).toMatchObject({ stopReason: "error", error: "Log in to Fixture Agent with its own CLI first, then try again." });
+    expect(session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "error" });
+  });
+
+  it("explains a missing backend host instead of calling the model provider", async () => {
+    const host = memoryHost({ turns: [] });
+    const { session } = agentSession(host, { agentBackends: undefined as unknown as AgentBackendHost });
+    await session.prompt("hi");
+    expect(session.events().find((e) => e.type === "notice")).toMatchObject({ level: "error" });
+    expect(session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "error" });
+  });
+});
+
+describe("Session on a spawned agent, end to end", () => {
+  it("runs, crashes cleanly, and resumes with session/load", async () => {
+    const dir = tmp();
+    const { host } = spawnHost({ loadSession: true, turns: [{ steps: [{ text: "first reply" }] }, { steps: [{ echo: true }] }] }, dir);
+    const log = new EventLog(":memory:");
+    const a = agentSession(host, { log });
+    await a.session.prompt("hello");
+    expect(replies(a.session)).toEqual(["first reply"]);
+    const logged = a.session.events().find((e) => e.type === "agent.session");
+    expect(logged).toMatchObject({ agent: "fixture", agentSessionId: expect.stringMatching(/^fixture-/) });
+    const id = a.session.id;
+    a.session.close();
+
+    // A new Fry process: same log, new host. The agent loads its session; no briefing is needed.
+    const { host: host2 } = spawnHost({ loadSession: true, turns: [{ steps: [{ echo: true }] }] }, dir);
+    const resumed = Session.resume(id, { ...a.opts, agentBackends: host2 });
+    sessions.push(resumed);
+    await resumed.prompt("again");
+    expect(replies(resumed).at(-1)).toBe("echo:again");
+    expect(resumed.events().filter((e) => e.type === "agent.session")).toHaveLength(1);
+  });
+
+  it("starts a fresh agent session with a briefing when the agent cannot load", async () => {
+    const dir = tmp();
+    const { host } = spawnHost({ turns: [{ steps: [{ text: "the answer is 42" }] }] }, dir);
+    const a = agentSession(host);
+    await a.session.prompt("what is the answer?");
+    const id = a.session.id;
+    a.session.close();
+
+    const { host: host2 } = spawnHost({ turns: [{ steps: [{ echo: true }] }] }, dir);
+    const resumed = Session.resume(id, { ...a.opts, agentBackends: host2 });
+    sessions.push(resumed);
+    await resumed.prompt("and why?");
+    const echo = replies(resumed).at(-1)!;
+    expect(echo).toContain("<earlier-conversation>");
+    expect(echo).toContain("User: what is the answer?");
+    expect(echo).toContain("Assistant: the answer is 42");
+    expect(echo.endsWith("and why?")).toBe(true);
+    expect(resumed.events().filter((e) => e.type === "agent.session")).toHaveLength(2);
+  });
+
+  it("restarts a crashed agent on the next turn", async () => {
+    const { host } = spawnHost({ turns: [{ steps: [{ crash: 1 }] }] });
+    const a = agentSession(host);
+    await a.session.prompt("crash please");
+    const msg = a.session.events().findLast((e) => e.type === "assistant.message");
+    expect(msg).toMatchObject({ stopReason: "error" });
+    expect(msg?.type === "assistant.message" && msg.error).toContain("something went badly wrong");
+    expect(a.session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "error" });
+    await a.session.prompt("again");
+    expect(a.session.events().filter((e) => e.type === "agent.session")).toHaveLength(2);
+  });
+});
+
+describe("agent read-only mode", () => {
+  it("finds a read-only mode offered as a config option or as session modes", async () => {
+    const { findModeControl } = await import("../src/agents/acp-client.js");
+    // opencode offers a "mode" config option with build and plan.
+    expect(
+      findModeControl({ configOptions: [{ id: "model", options: [{ value: "x" }] }, { id: "mode", currentValue: "build", options: [{ value: "build", name: "Build" }, { value: "plan", name: "Plan" }] }] }),
+    ).toEqual({ kind: "config", id: "mode", readOnly: "plan", initial: "build" });
+    expect(findModeControl({ modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }, { id: "read-only", name: "Read only" }] } })).toEqual({
+      kind: "mode",
+      id: "",
+      readOnly: "read-only",
+      initial: "default",
+    });
+    expect(findModeControl({ modes: { currentModeId: "a", availableModes: [{ id: "a" }, { id: "b" }] } })).toBeUndefined();
+    expect(findModeControl({})).toBeUndefined();
+  });
+});
+
+describe("claude (Claude Code) backend", () => {
+  const FAKE = fileURLToPath(new URL("./fixtures/claude-code.mjs", import.meta.url));
+  const claudeHost = (env: Record<string, string> = {}) => {
+    const spec: AgentSpec = { id: "claude", name: "Claude Agent", command: process.execPath, args: [FAKE], protocol: "claude-code", env, source: "known", status: "ready" };
+    return { host: createAcpHost({ agents: () => [spec], cancelGraceMs: 500 }), spec };
+  };
+  const sessions: Session[] = [];
+  afterEach(() => {
+    for (const s of sessions.splice(0)) s.close();
+  });
+
+  it("is found when only the claude command is installed, and starts it in headless mode", () => {
+    const bin = tmp();
+    writeFileSync(join(bin, "claude"), "#!/bin/sh\n");
+    chmodSync(join(bin, "claude"), 0o755);
+    const claude = discoverAgents({ env: { PATH: bin } }).find((a) => a.id === "claude");
+    expect(claude).toMatchObject({ status: "ready", command: "claude", protocol: "claude-code" });
+    // The lean tool set by default: about a quarter of claude's prompt with every tool.
+    expect(claude?.args).toEqual(["--tools", "Read,Edit,Write,Bash,Glob,Grep,TodoWrite,WebFetch,WebSearch"]);
+    expect(claudeCodeArgs("s1", false)).toEqual(expect.arrayContaining(["-p", "--input-format", "stream-json", "--permission-prompt-tool", "stdio", "--session-id", "s1"]));
+    expect(claudeCodeArgs("s1", true)).toEqual(expect.arrayContaining(["--resume", "s1"]));
+    expect(discoverAgents({ env: { PATH: "" } }).find((a) => a.id === "claude")?.status).toBe("installable");
+  });
+
+  it("streams a reply, counts usage and keeps one claude process for the session", async () => {
+    const argsFile = join(tmp(), "args.json");
+    const { host, spec } = claudeHost({ FAKE_CLAUDE_ARGS: argsFile });
+    const { session } = agentSession(host, { model: agentModel(spec) });
+    sessions.push(session);
+    await session.prompt("hello");
+    await session.prompt("again");
+    expect(replies(session)).toEqual(["echo: hello", "echo: again"]);
+    expect(session.stats().total.cost).toBeCloseTo(0.02);
+    expect(session.stats().total.cacheRead).toBe(200);
+    const agentSessions = session.events().filter((e) => e.type === "agent.session");
+    expect(agentSessions).toHaveLength(1);
+    const args = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
+    expect(args).toEqual(expect.arrayContaining(["--permission-mode", "manual", "--session-id"]));
+  });
+
+  it("sends claude's edit and command requests through Fry's approval, and shows its tool cards", async () => {
+    const cwd = tmp();
+    const file = join(cwd, "a.txt");
+    writeFileSync(file, "old\n");
+    const { host, spec } = claudeHost();
+    const { session, seen } = agentSession(host, { model: agentModel(spec), cwd });
+    sessions.push(session);
+    const asked: string[] = [];
+    session.subscribe((e) => {
+      if (e.type !== "permission.requested") return;
+      asked.push(e.request.title);
+      session.respond(e.request.callId, { decision: e.request.detail === "rm -rf build" ? "deny" : "allow-once" });
+    });
+    await session.prompt(`edit ${file}`);
+    expect(readFileSync(file, "utf8")).toBe("edited\n");
+    await session.prompt("bash");
+    expect(replies(session).at(-1)).toBe("deny");
+    expect(asked).toEqual(["[Claude Agent] Edit a.txt", "[Claude Agent] Clean the build"]);
+    const tool = session.events().find((e) => e.type === "agent.tool" && e.kind === "edit");
+    expect(tool).toMatchObject({ status: "completed", content: [{ type: "diff", path: file, newText: "edited\n" }] });
+    expect(seen.some((e) => e.type === "agent.tool.progress")).toBe(true);
+    // Allowed by the user, so no "edited without asking" warning.
+    expect(session.events().some((e) => e.type === "notice")).toBe(false);
+  });
+
+  it("lets Fry's mode answer without asking: auto-edit allows edits, plan switches claude to plan mode", async () => {
+    const cwd = tmp();
+    const file = join(cwd, "b.txt");
+    const logFile = join(tmp(), "log.txt");
+    const { host, spec } = claudeHost({ FAKE_CLAUDE_LOG: logFile });
+    const { session } = agentSession(host, { model: agentModel(spec), cwd, mode: "auto-edit" });
+    sessions.push(session);
+    let asked = 0;
+    session.subscribe((e) => {
+      if (e.type === "permission.requested") asked++;
+    });
+    await session.prompt(`edit ${file}`);
+    expect(readFileSync(file, "utf8")).toBe("edited\n");
+    expect(asked).toBe(0);
+    session.setMode("plan");
+    await session.prompt("hi");
+    session.setMode("ask");
+    await session.prompt("hi again");
+    const log = readFileSync(logFile, "utf8");
+    expect(log).toContain("control:set_permission_mode:plan");
+    expect(log).toContain("mode:plan prompt:hi");
+    expect(log).toContain("control:set_permission_mode:manual");
+  });
+
+  it("turns TodoWrite into Fry's todo list, reports errors, and stops on abort", async () => {
+    const { host, spec } = claudeHost();
+    const { session } = agentSession(host, { model: agentModel(spec) });
+    sessions.push(session);
+    await session.prompt("todo");
+    expect(session.todos).toEqual([
+      { content: "one", status: "in_progress" },
+      { content: "two", status: "pending" },
+    ]);
+    expect(session.events().some((e) => e.type === "agent.tool" && e.title.includes("TodoWrite"))).toBe(false);
+
+    await session.prompt("fail");
+    const failed = session.events().filter((e) => e.type === "assistant.message").at(-1);
+    expect(failed).toMatchObject({ stopReason: "error", error: expect.stringContaining("/login") });
+
+    const turn = session.prompt("wait");
+    await new Promise((r) => setTimeout(r, 200));
+    session.abort();
+    await turn;
+    expect(session.events().at(-1)).toMatchObject({ type: "turn.ended", reason: "interrupted" });
+    await session.prompt("after");
+    expect(replies(session).at(-1)).toBe("echo: after");
+  });
+
+  it("says why when claude exits", async () => {
+    const { host, spec } = claudeHost();
+    const { session } = agentSession(host, { model: agentModel(spec) });
+    sessions.push(session);
+    await session.prompt("die");
+    const last = session.events().filter((e) => e.type === "assistant.message").at(-1);
+    expect(last).toMatchObject({ stopReason: "error", error: expect.stringContaining("exited with code 3") });
+  });
+});
+
+describe("an agent's own model", () => {
+  const FAKE = fileURLToPath(new URL("./fixtures/claude-code.mjs", import.meta.url));
+  const spec: AgentSpec = { id: "claude", name: "Claude Agent", command: process.execPath, args: [FAKE], protocol: "claude-code", source: "known", status: "ready" };
+  const sessions: Session[] = [];
+  afterEach(() => {
+    for (const s of sessions.splice(0)) s.close();
+  });
+
+  it("names it in the ref: agent/<id>/<model>", () => {
+    expect(agentModel(spec, "opus")).toMatchObject({ provider: "agent", id: "claude/opus", name: "Claude Agent · opus" });
+    expect(agentParts({ id: "claude/opus" })).toEqual({ agentId: "claude", model: "opus" });
+    expect(agentParts({ id: "opencode/opencode/big-pickle" })).toEqual({ agentId: "opencode", model: "opencode/big-pickle" });
+    expect(agentParts({ id: "claude" })).toEqual({ agentId: "claude" });
+  });
+
+  it("starts claude on the chosen model, reports the model in use, and switches without a new session", async () => {
+    const logFile = join(tmp(), "log.txt");
+    const argsFile = join(tmp(), "args.json");
+    const s = { ...spec, env: { FAKE_CLAUDE_LOG: logFile, FAKE_CLAUDE_ARGS: argsFile } };
+    const host = createAcpHost({ agents: () => [s], cancelGraceMs: 500 });
+    expect((await host.models?.("claude", tmp()))?.map((m) => m.id)).toEqual(["fable", "opus", "sonnet", "haiku"]);
+    const { session, seen } = agentSession(host, { model: agentModel(s, "opus") });
+    sessions.push(session);
+    await session.prompt("hi");
+    expect(JSON.parse(readFileSync(argsFile, "utf8"))).toEqual(expect.arrayContaining(["--model", "opus"]));
+    const reported = () => seen.flatMap((e) => (e.type === "agent.model" ? [e.model] : []));
+    expect(reported()).toContain("claude-opus-5-5");
+
+    await session.switchModel(agentModel(s, "haiku"));
+    await session.prompt("again");
+    expect(readFileSync(logFile, "utf8")).toContain("control:set_model:haiku");
+    expect(reported().at(-1)).toBe("claude-haiku-5-5");
+    // Same agent: one agent session, no compaction.
+    expect(session.events().filter((e) => e.type === "agent.session")).toHaveLength(1);
+    expect(session.events().some((e) => e.type === "context.compacted")).toBe(false);
+    expect(replies(session)).toEqual(["echo: hi", "echo: again"]);
+  });
+
+  it("finds an ACP agent's models in its config options", async () => {
+    const { findModelControl } = await import("../src/agents/acp-client.js");
+    expect(
+      findModelControl({ configOptions: [{ id: "model", currentValue: "a/x", options: [{ value: "a/x", name: "X" }, { value: "b/y" }] }] }),
+    ).toEqual({ id: "model", current: "a/x", initial: "a/x", choices: [{ id: "a/x", name: "X" }, { id: "b/y", name: "b/y" }] });
+    expect(findModelControl({})).toBeUndefined();
+  });
+});

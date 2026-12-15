@@ -1,6 +1,6 @@
 # Fry
 
-A coding agent and personal assistant for the terminal. Fry is at **Phase 3** of [PLAN.md](PLAN.md). It reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky, and logs every step so a session can be resumed and replayed. It also keeps long sessions cheap through compaction and caching, and can undo its changes. It can be extended with skills, commands, agents, hooks and MCP servers (Claude Code's formats work unchanged), and it runs multi-step workflows that can be stopped and resumed.
+A coding agent and personal assistant for the terminal. Fry is at **Phase 4** of [PLAN.md](PLAN.md). It reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky, and logs every step so a session can be resumed and replayed. It also keeps long sessions cheap through compaction and caching, and can undo its changes. It can be extended with skills, commands, agents, hooks and MCP servers (Claude Code's formats work unchanged), and it runs multi-step workflows that can be stopped and resumed. It works with about 40 model providers, custom endpoints and local Ollama models, can hand a turn or a whole task to other coding agents on your machine (opencode, Claude Agent, Codex, Gemini CLI and anything else that speaks ACP), and checks their work before keeping it.
 
 The design is in [PLAN.md](PLAN.md); the checklist for each phase is in [docs/phases](docs/phases/).
 
@@ -38,18 +38,21 @@ ln -s "$PWD/packages/cli/dist/main.js" ~/.local/bin/fry
 | `fry -c` / `fry -r <id>` | Continue the latest session here / resume one by id |
 | `fry sessions` | Recent sessions in this directory (`--all` for every directory) |
 | `fry replay [id]` | Print a session from the log |
-| `fry models` | Model aliases, providers and which keys are set |
-| `fry auth set\|list\|remove` | Manage saved API keys |
+| `fry models` | Models from providers that have a key (`--all` for every provider, `--refresh` to pull models.dev) |
+| `fry auth set\|add\|list\|remove` | Manage saved API keys; `add --label name` adds another key to a provider's pool |
+| `fry agents` | Coding agents Fry can drive, and install commands for the rest (`--refresh` downloads the ACP registry) |
+| `fry delegate <goal>` | Manager mode: split a goal into tasks for agents in git worktrees, verify each, merge what passes |
+| `fry acp` / `fry mcp` | Run Fry as an ACP agent (for Zed, JetBrains or another manager) or as an MCP server |
 | `fry export [id]` | Write a session as Markdown (`--format json` for raw events, `-o file`) |
 | `fry extensions` | Skills, commands, agents, hooks and MCP servers found for this folder |
 | `fry workflow list\|run\|resume\|runs\|show` | Run workflows; `run <name> key=value …`, `resume <run-id>` |
 | `fry trust [path]` | Let a folder's settings allow tools, run hooks and start MCP servers |
 
-Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, or any `provider/model-id`), `-e, --effort` (`off`, `low`, `medium`, `high`, `max`), `--mode` (`ask`, `auto-edit`, `full`, `plan`) and `--inline`.
+Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, any `provider/model-id`, `ollama/<name>`, `role:<role>` or `agent/<id>`), `-e, --effort` (`off`, `low`, `medium`, `high`, `max`), `--mode` (`ask`, `auto-edit`, `full`, `plan`) and `--inline`.
 
 Fry uses the whole terminal window: the conversation scrolls in its own area and the input box stays at the bottom. When you quit, the conversation is printed to your normal terminal. `--inline`, or `"fullscreen": false` in the config, draws below your prompt instead, in the terminal's own scrollback.
 
-Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/review`, `/security-review`, `/exit`, plus your own commands and skills as `/name`.
+Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/delegate`, `/goal`, `/review`, `/security-review`, `/exit`, plus your own commands and skills as `/name`.
 
 - **Esc** interrupts the model and any running tools; work so far is kept.
 - **Mouse wheel, PageUp/PageDown, Home/End** scroll the conversation; **Ctrl+Shift+F** searches it. Dragging selects text and copies it to the clipboard.
@@ -60,7 +63,7 @@ Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/ses
 
 ## Tools and permissions
 
-Fry's tools are `read` (text, PDFs and notebooks), `write`, `edit`, `grep`, `glob`, `bash`, `todo`, `repo_map`, `task` (subagents), `session_search`, and, when configured, `skill`, `mcp_search` and `mcp_call`. Search uses a bundled copy of ripgrep, so nothing extra needs installing (set `FRY_RG` to use another binary). Calls that only read run in parallel; edits to different files run together; shell commands run one at a time.
+Fry's tools are `read` (text, PDFs and notebooks), `write`, `edit`, `grep`, `glob`, `bash`, `todo`, `repo_map`, `web_fetch`, `task` (subagents, including the built-in `oracle` and `librarian`), `session_search`, and, when configured, `skill`, `mcp_search` and `mcp_call`. Search uses a bundled copy of ripgrep, so nothing extra needs installing (set `FRY_RG` to use another binary). Calls that only read run in parallel; edits to different files run together; shell commands run one at a time.
 
 | Mode | Reads | Edits | Commands |
 |---|---|---|---|
@@ -124,6 +127,28 @@ steps:
 
 `fry workflow run fix bug="dates off by one"` runs it. Ctrl+C (or Esc in the TUI) stops it, and `fry workflow resume <run>` continues without repeating finished steps. Three workflows are built in: `plan-implement-review`, `research` and `bugfix`. The full design is in [docs/phases/phase-3-extensibility.md](docs/phases/phase-3-extensibility.md).
 
+## Models and agents
+
+Any provider pi-ai supports works with its usual API key: Anthropic, Google, OpenAI, OpenRouter, Groq, Mistral, xAI, DeepSeek, Cerebras, Fireworks, Together, Bedrock, Vertex, Azure and more. A running Ollama is picked up automatically as `ollama/<model>`. Your own OpenAI-compatible endpoint goes in the config:
+
+```json
+{
+  "providers": { "work": { "api": "openai-completions", "baseUrl": "https://llm.example.com/v1", "apiKeyEnv": "WORK_KEY", "models": [{ "id": "qwen3-coder" }] } },
+  "fallback": { "anthropic/claude-sonnet-5-5": ["google/gemini-3.8-flash"] },
+  "roles": { "planner": "opus", "reviewer": "gemini", "summariser": "haiku" }
+}
+```
+
+- **Fallback:** if a model fails before it has written anything (down, overloaded, rate-limited), the request moves to the next model in its chain, and Fry says so.
+- **Key pools:** `fry auth add anthropic --label work` adds a second key; a rate-limited key rests while the next one is used.
+- **Roles:** workflows and `--model role:planner` pick models by role, so the same workflow runs on any setup. Compaction uses the `summariser`.
+- **Switching** with `/model` mid-session compacts a long conversation first, so the new model starts from a summary.
+- **`/model`** lists every provider and agent Fry knows, set up or not. Pick a provider to choose one of its models, or to type its key in first (hidden, saved to Fry's key file). Pick an agent to choose its own model (`agent/claude/opus`, `agent/opencode/<model>`), or to see its install command when it is missing. The model you pick is used again next time, unless `--model` or the config names one.
+
+**Agent backends.** `fry agents` lists the coding agents installed on your machine that speak the Agent Client Protocol, plus your installed `claude` (Claude Code), which Fry drives through its own headless mode. `--model agent/claude` (or picking it in `/model`) makes that agent the model for the session: each turn runs on it, under Fry's screen, log, todo panel and permission prompts. Fry never installs an agent, never runs its login, and never reads its credentials: each agent uses its own account. For `claude`, Fry passes only its core tools (read, edit, write, bash, search, todos, web), which cuts its prompt to about a quarter: "hi" costs about 10k input tokens instead of about 40k. `"claude": { "tools": "full" }` in the config gives it every tool. Agents run with your rights: Fry checks what they ask it, but an agent whose own settings allow edits can change files without asking. Fry tells you when that happens, `/rewind` undoes it, and plan mode switches the agent into its own read-only mode where it has one.
+
+**Manager mode.** `fry delegate "add retries; add a --verbose flag" --agents opencode,claude --check "pnpm test" --review` asks the planner to split the goal, gives each task to an agent in its own git worktree, then verifies each one itself: the diff, your checks, and optionally a second model's review. Tasks that pass are merged one at a time with the checks re-run after each; failed ones stay on their `fry/…` branch. In ask mode every merge waits for your approval. `/delegate` does the same in the TUI with a live task board.
+
 ## Configuration
 
 `~/.config/fry/config.json` (all fields optional):
@@ -132,7 +157,7 @@ steps:
 { "model": "sonnet", "effort": "medium", "mode": "ask", "maxSteps": 100, "cacheRetention": "short", "fullscreen": true, "permissions": {} }
 ```
 
-A project's `.fry/settings.json` can add `deny` and `ask` rules. Its `allow` rules and `mode`, and any project hooks and MCP servers, are ignored until you run `fry trust` in that folder, so a cloned repository cannot grant itself access.
+A project's `.fry/settings.json` can add `deny` and `ask` rules and set `roles`. Its `allow` rules, `mode`, `checks`, an agent backend as its `model`, and any project hooks and MCP servers are ignored until you run `fry trust` in that folder, so a cloned repository cannot grant itself access or start programs.
 
 Sessions are stored in `~/.local/share/fry/fry.db`. Set `FRY_HOME` to keep everything in one directory instead.
 
@@ -141,7 +166,7 @@ Sessions are stored in `~/.local/share/fry/fry.db`. Set `FRY_HOME` to keep every
 | Package | Contents |
 |---|---|
 | `packages/core` | Event log (SQLite), agent loop, tools, scheduler, permission engine, conversation projection, provider interface. No vendor SDKs |
-| `packages/providers` | Model access through [pi-ai](https://github.com/earendil-works/pi): Anthropic, Google, OpenAI, OpenRouter, plus the demo model |
+| `packages/providers` | Model access through [pi-ai](https://github.com/earendil-works/pi): about 40 providers, custom endpoints, Ollama, key pools, plus the demo model |
 | `packages/tui` | Terminal UI on [pi-tui](https://github.com/earendil-works/pi): streaming Markdown, tool cards with live output and diffs, todo panel, approval panel, status line, pickers |
 | `packages/cli` | The `fry` command |
 

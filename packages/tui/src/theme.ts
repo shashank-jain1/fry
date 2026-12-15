@@ -34,6 +34,9 @@ export interface Palette {
   thinking: Color;
   code: Color;
   link: Color;
+  /** Dark text on bright pills, and the dim pill background. */
+  ink: Color;
+  panel: Color;
 }
 
 export const PALETTE: Palette = {
@@ -51,6 +54,8 @@ export const PALETTE: Palette = {
   thinking: solid("#b39ddb"),
   code: solid("#ffd59a"),
   link: solid("#7cc4ff"),
+  ink: solid("#1b120c"),
+  panel: solid("#2a221d"),
 };
 
 export class Theme {
@@ -68,6 +73,11 @@ export class Theme {
 
   fg(color: keyof Palette, text: string, attrs: Omit<TextStyle, "fg"> = {}): string {
     return this.style(text, { ...attrs, fg: this.palette[color] });
+  }
+
+  /** Text on a coloured block, padded by a space each side: the status line's segments. */
+  pill(text: string, bg: keyof Palette, fg: keyof Palette = "ink", bold = true): string {
+    return this.style(` ${text} `, { bg: this.palette[bg], fg: this.palette[fg], bold });
   }
 
   bold(text: string): string {

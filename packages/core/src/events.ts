@@ -28,7 +28,37 @@ export type LoggedEventData =
       /** Short hashes of the system prompt and tool list that were sent, to explain cache misses. */
       request?: { system: string; tools: string };
     }
-  | { type: "model.changed"; model: string }
+  /** `compacted`: the conversation was summarised before the switch (Phase 4 §2.4). */
+  | { type: "model.changed"; model: string; compacted?: boolean }
+  // ── Phase 4: models and agents ──
+  /** A request failed before any output and was retried on the next model in the chain. */
+  | { type: "model.fallback"; from: string; to: string; reason: string }
+  /** A provider key was rested and the next key in the pool used. Labels only, never keys. */
+  | { type: "auth.rotated"; provider: string; from: string; to: string; reason: string }
+  /** The ACP session behind this Fry session, for resuming it. */
+  | { type: "agent.session"; agent: string; agentSessionId: string }
+  /** An agent backend's tool call, as last updated. Shown as a card; the agent ran it, not Fry. */
+  | {
+      type: "agent.tool";
+      callId: string;
+      title: string;
+      /** ACP tool kind: read, edit, delete, move, search, execute, think, fetch, other. */
+      kind: string;
+      status: "pending" | "in_progress" | "completed" | "failed";
+      locations?: { path: string; line?: number }[];
+      /** Text output, or a diff as { path, oldText, newText }. */
+      content?: ({ type: "text"; text: string } | { type: "diff"; path: string; oldText?: string; newText: string })[];
+    }
+  | { type: "worktree.created"; path: string; branch: string; task: string }
+  | { type: "worktree.removed"; path: string; merged: boolean }
+  | {
+      type: "task.verified";
+      task: string;
+      passed: boolean;
+      checks: { name: string; ok: boolean; tail: string }[];
+      review?: { model: string; verdict: "pass" | "fail"; reasons: string[] };
+    }
+  | { type: "task.merged"; task: string; branch: string; commit: string }
   /** Project instruction files (AGENTS.md), sent ahead of the first user message. */
   | { type: "context.instructions"; files: { path: string; text: string }[]; update?: boolean }
   /** The result of one tool call. Every call gets exactly one, in the order the model made them. */
@@ -116,7 +146,16 @@ export type TransientEvent =
   | { type: "session.switched"; sessionId: string; from: string; to: string }
   /** Fry is summarising or handing off; shown in the working indicator. */
   | { type: "context.working"; sessionId: string; what: "compacting" | "handing off" }
-  | { type: "budget.warning"; sessionId: string; share: number; detail: string };
+  | { type: "budget.warning"; sessionId: string; share: number; detail: string }
+  /** An agent backend's tool call changed (live card updates); its final state is logged as `agent.tool`. */
+  | { type: "agent.tool.progress"; sessionId: string; tool: AgentToolState }
+  /** The todo list changed without a todo tool call (an agent backend's plan). Read `session.todos`. */
+  /** The model an agent backend reports using (claude-opus-5-5…), for the status line. */
+  | { type: "agent.model"; sessionId: string; agent: string; model: string }
+  | { type: "todo.updated"; sessionId: string; todos: { content: string; status: "pending" | "in_progress" | "completed" }[] };
+
+/** An agent backend's tool call as last reported: the payload of `agent.tool` and `agent.tool.progress`. */
+export type AgentToolState = Omit<Extract<LoggedEventData, { type: "agent.tool" }>, "type">;
 
 /** Why a turn ended. "done" means the model answered without asking for more tools. */
 export type TurnEndReason = "done" | "interrupted" | "error" | "step-limit" | "budget" | "repeated" | "hook";
@@ -131,6 +170,8 @@ export interface PermissionRequest {
   detail?: string;
   /** The rule "allow for this session" would add, e.g. "bash(pnpm test*)". */
   suggestedRule: string;
+  /** Set when an agent backend asked: its id, and the answers it offered. */
+  agent?: { id: string; options: { optionId: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" }[] };
 }
 
 export type SessionEvent = LoggedEvent | TransientEvent;
