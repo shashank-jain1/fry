@@ -1,0 +1,18 @@
+{
+  "name": "fry-agent",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "fry": "./dist/main.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@fry/core": "workspace:*",
+    "@fry/providers": "workspace:*",
+    "@fry/tui": "workspace:*"
+  }
+}

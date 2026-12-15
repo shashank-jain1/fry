@@ -1,0 +1,6 @@
+packages:
+  - "packages/*"
+
+# protobufjs ships a postinstall script that Fry does not need.
+allowBuilds:
+  protobufjs: false

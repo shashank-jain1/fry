@@ -1,0 +1,23 @@
+{
+  "name": "@fry/tui",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@fry/core": "workspace:*",
+    "@earendil-works/pi-tui": "1.10.0"
+  },
+  "devDependencies": {
+    "@fry/providers": "workspace:*"
+  }
+}
