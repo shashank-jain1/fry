@@ -3,13 +3,14 @@ import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type BackgroundJob, type Tool, type ToolContext, ToolError, type ToolOutput } from "./types.js";
+import { type BackgroundJob, type ShellSandbox, type Tool, type ToolContext, ToolError, type ToolOutput } from "./types.js";
 
 interface Args {
   command: string;
   timeout?: number;
   background?: boolean;
   description?: string;
+  unsandboxed?: boolean;
 }
 
 const DEFAULT_TIMEOUT_S = 120;
@@ -27,7 +28,7 @@ export const bashTool: Tool<Args> = {
   name: "bash",
   kind: "exec",
   description:
-    "Run a bash command. The working directory persists between calls. stdout and stderr are merged. Timeout 120 s by default, 600 max. Use background for servers and watchers; you get a job id and a log file. Prefer read, grep, glob and edit to cat, grep, find and sed.",
+    "Run a bash command. The working directory persists between calls. stdout and stderr are merged. Timeout 120 s by default, 600 max. Use background for servers and watchers; you get a job id and a log file. Prefer read, grep, glob and edit to cat, grep, find and sed. Commands run in a sandbox: writes outside the workspace and network hosts off the allowlist fail. Set unsandboxed only when that blocks the task; the user is always asked.",
   parameters: {
     type: "object",
     properties: {
@@ -35,10 +36,12 @@ export const bashTool: Tool<Args> = {
       timeout: { type: "number", description: "Seconds; default 120, max 600" },
       background: { type: "boolean", description: "Start it and return at once" },
       description: { type: "string", description: "A few words on what it does, shown to the user" },
+      unsandboxed: { type: "boolean", description: "Run outside the sandbox; always asks the user" },
     },
     required: ["command"],
   },
   describe(args) {
+    if (args.unsandboxed) return { subject: args.command, paths: [], title: `$ ${args.command}  (outside the sandbox)`, escapesSandbox: true };
     return { subject: args.command, paths: [], title: `$ ${args.command}` };
   },
   async execute(args, ctx) {
@@ -49,12 +52,24 @@ export const bashTool: Tool<Args> = {
       note = `${cwd} no longer exists; ran in ${state.root}.`;
       cwd = state.shellCwd = state.root;
     }
-    if (args.background) return startBackground(args.command, cwd, ctx);
-    return runForeground(args, cwd, ctx, note);
+    const sandbox = !args.unsandboxed && state.sandbox?.active() ? state.sandbox : undefined;
+    if (args.background) return startBackground(args.command, cwd, ctx, sandbox);
+    return runForeground(args, cwd, ctx, note, sandbox);
   },
 };
 
-async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: string | undefined): Promise<ToolOutput> {
+/** How to start bash: directly, or wrapped by the sandbox. Throws a ToolError when the sandbox cannot start. */
+async function launcher(script: string, cwd: string, sandbox: ShellSandbox | undefined): Promise<{ file: string; args: string[]; env: NodeJS.ProcessEnv }> {
+  const env = { ...process.env, ...SHELL_ENV };
+  if (!sandbox) return { file: "bash", args: ["-c", script], env };
+  try {
+    return await sandbox.prepare(script, cwd, env);
+  } catch (error) {
+    throw new ToolError(`${(error as Error).message} If the command cannot work in the sandbox, retry with unsandboxed: true and the user will be asked.`);
+  }
+}
+
+async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: string | undefined, sandbox: ShellSandbox | undefined): Promise<ToolOutput> {
   const { state } = ctx;
   const timeout = Math.min(Math.max(args.timeout ?? DEFAULT_TIMEOUT_S, 1), MAX_TIMEOUT_S);
   const base = { command: args.command, cwd, timedOut: false };
@@ -63,13 +78,15 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   }
 
   // After the command, record where the shell ended up so the next call starts there.
-  const cwdFile = join(tmpdir(), `fry-cwd-${randomUUID()}`);
+  // In the sandbox the file goes in its private temp folder, which has the same path inside.
+  const cwdFile = join(sandbox ? sandbox.tmpDir : tmpdir(), `fry-cwd-${randomUUID()}`);
   const script = `exec 2>&1\n${args.command}\n__fry_status=$?\npwd -P >| ${shellQuote(cwdFile)} 2>/dev/null\nexit $__fry_status\n`;
+  const launch = await launcher(script, cwd, sandbox);
   let child: ChildProcess;
   try {
-    child = spawn("bash", ["-c", script], {
+    child = spawn(launch.file, launch.args, {
       cwd,
-      env: { ...process.env, ...SHELL_ENV },
+      env: launch.env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true, // its own process group, so the whole tree can be stopped
     });
@@ -129,6 +146,8 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   }
 
   const notes: string[] = note ? [note] : [];
+  const blocked = sandbox?.blockedNote();
+  if (blocked) notes.push(blocked);
   const moved = readCwd(cwdFile, cwd);
   if (moved) {
     state.shellCwd = moved;
@@ -149,19 +168,20 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   };
 }
 
-function startBackground(command: string, cwd: string, ctx: ToolContext): ToolOutput {
+async function startBackground(command: string, cwd: string, ctx: ToolContext, sandbox: ShellSandbox | undefined): Promise<ToolOutput> {
   const { state } = ctx;
   let n = state.jobs.size + 1;
   while (state.jobs.has(`job${n}`)) n++;
   const id = `job${n}`;
   // The log lives in the session's spill folder, named by call id so it never overwrites another.
   const logPath = state.spill.save("", `job-${ctx.callId}`);
+  const launch = await launcher(command, cwd, sandbox);
   const fd = openSync(logPath, "a");
   let child: ChildProcess;
   try {
-    child = spawn("bash", ["-c", command], {
+    child = spawn(launch.file, launch.args, {
       cwd,
-      env: { ...process.env, ...SHELL_ENV },
+      env: launch.env,
       stdio: ["ignore", fd, fd],
       detached: true,
     });
@@ -191,7 +211,9 @@ function startBackground(command: string, cwd: string, ctx: ToolContext): ToolOu
   });
   state.jobs.set(id, job);
   return {
-    content: `Started background job ${id} (pid ${pid}). Output goes to ${logPath}. Read it with read or tail; stop it with kill -- -${pid}.`,
+    content: sandbox
+      ? `Started background job ${id} in its own sandbox. Output goes to ${logPath}; read it with read. You will be told when it ends. Later commands cannot signal it or reach its ports; it stops when the session ends.`
+      : `Started background job ${id} (pid ${pid}). Output goes to ${logPath}. Read it with read or tail; stop it with kill -- -${pid}.`,
     details: { command, exitCode: null, timedOut: false, interrupted: false, cwd, background: true, jobId: id, logPath },
   };
 }

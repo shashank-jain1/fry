@@ -1,5 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { environmentSnapshot, snapshotsEqual } from "./environment.js";
 import type { LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent } from "./events.js";
 import { type InstructionFile, loadInstructions } from "./instructions.js";
@@ -19,10 +20,32 @@ import {
   type ToolSchema,
   ZERO_USAGE,
 } from "./provider.js";
+import { type BudgetLimits, checkBudget } from "./budget.js";
+import { contextSize, DEFAULT_CONTEXT, type ContextSettings, estimateConversationTokens, estimateTextTokens, usableWindow } from "./context/accounting.js";
+import { type CacheReport, explainLastMiss, requestFingerprint, shortHash } from "./context/cache.js";
+import { buildRestoreSet, chooseKeptTail, keepTailBudget, recentFiles, restoreBudget, type SummaryResult, writeSummary } from "./context/compact.js";
+import type { CompactionTrigger } from "./context/events.js";
+import { cacheIsCold, planPrune } from "./context/prune.js";
+import { type StepStat, stepStats } from "./context/stats.js";
+import { activeCompaction, conversationFor, eventsFor, prunedCalls, visibleEvents } from "./context/view.js";
+import { SandboxRuntime } from "./sandbox/runtime.js";
+import type { SandboxConfig } from "./sandbox/policy.js";
 import { Redactor } from "./tools/redact.js";
+import { scanInstructions } from "./untrusted.js";
 import { builtinTools, createToolState, toolSchemas } from "./tools/registry.js";
 import { Scheduler } from "./tools/scheduler.js";
-import { type AnyTool, type TodoItem, ToolError, type ToolSessionState } from "./tools/types.js";
+import {
+  type AnyTool,
+  type SessionSearchHit,
+  type SessionSearchQuery,
+  type SessionSearchResult,
+  type SubagentRequest,
+  type SubagentResult,
+  type TodoItem,
+  type ToolContext,
+  ToolError,
+  type ToolSessionState,
+} from "./tools/types.js";
 import { coerceArgs, validateArgs } from "./tools/validate.js";
 
 export interface SessionOptions {
@@ -50,6 +73,39 @@ export interface SessionOptions {
   /** Model calls allowed in one turn. */
   maxSteps?: number;
   redactor?: Redactor;
+  /** Context thresholds; see DEFAULT_CONTEXT. */
+  context?: Partial<ContextSettings>;
+  budget?: BudgetLimits;
+  /** A cheap model for titles and, when configured, summaries. */
+  smallModel?: ModelInfo;
+  /** Workspace snapshots for undo and rewind. */
+  checkpoints?: CheckpointStore;
+  /** Set for subagents: they cannot start their own. */
+  subagent?: { parentId: string; agent: "explore" | "general"; forkUpto?: number };
+  /** How often to look for finished background jobs, in ms; 0 turns it off. */
+  jobPollMs?: number;
+  /** OS sandbox for shell commands. Off when absent or `enabled: false`; never used in full mode. */
+  sandbox?: SandboxConfig;
+  /** Files the sandbox must never expose, such as Fry's key file. */
+  secretFiles?: string[];
+}
+
+/** The parts of the checkpoint store the session uses. */
+export interface CheckpointStore {
+  snapshot(label: string): Promise<{ id: string; label: string } | undefined>;
+  restore(id: string): Promise<{ before: { id: string }; changed: { path: string; status: string }[] }>;
+}
+
+export interface ContextReport {
+  usable: number;
+  size: number;
+  system: number;
+  tools: number;
+  conversation: { user: number; assistant: number; tool: number };
+  free: number;
+  compactions: number;
+  prunedResults: number;
+  settings: ContextSettings;
 }
 
 export interface ApprovalResponse {
@@ -80,7 +136,12 @@ interface StepOutcome {
   calls: ToolCallPart[];
   stopReason: StopReason;
   halt: boolean;
+  /** The provider said the request was too long for the context window. */
+  overflow: boolean;
 }
+
+const OVERFLOW = /prompt is too long|context.{0,20}(length|window|limit)|maximum context|too many (input )?tokens|context_length_exceeded|exceeds? the (model'?s? )?(context|token)/i;
+const SUBAGENT_STEPS = 40;
 
 const DEFAULT_MAX_STEPS = 100;
 const NUDGE_AT = 3;
@@ -93,7 +154,7 @@ const HALT_AT = 6;
  * resume, replay or audit a session.
  */
 export class Session {
-  readonly id: string;
+  private currentId: string;
   private readonly opts: SessionOptions;
   private modelInfo: ModelInfo;
   private listeners = new Set<Listener>();
@@ -109,9 +170,20 @@ export class Session {
   private sessionRules: string[] = [];
   private approvals = new Map<string, { request: PermissionRequest; input: PermissionInput; resolve: (d: Decision) => void }>();
   private repeats = new Map<string, number>();
+  private readonly settings: ContextSettings;
+  private precompute: { sessionId: string; uptoSeq: number; promise: Promise<SummaryResult>; controller: AbortController } | undefined;
+  private lastCheckpointId: string | undefined;
+  private checkpointChain: Promise<unknown> = Promise.resolve();
+  private childApprovals = new Map<string, { child: Session; request: PermissionRequest }>();
+  private reportedJobs = new Set<string>();
+  private jobTimer: NodeJS.Timeout | undefined;
+  private budgetWarned = false;
+  private reportedScans = new Set<string>();
+  private sandbox: SandboxRuntime | undefined;
 
   private constructor(id: string, opts: SessionOptions, mode: PermissionMode) {
-    this.id = id;
+    this.currentId = id;
+    this.settings = { ...DEFAULT_CONTEXT, ...opts.context };
     this.opts = opts;
     this.modelInfo = opts.model;
     this.permissionMode = mode;
@@ -120,12 +192,56 @@ export class Session {
     this.schemas = toolSchemas(this.tools);
     this.state = createToolState(opts.cwd, join(opts.spillRoot ?? join(tmpdir(), "fry-spill"), id));
     this.redactor = opts.redactor ?? new Redactor();
+    this.state.services = {
+      searchSessions: (q) => this.searchSessions(q),
+      ...(opts.subagent ? {} : { runSubagent: (req: SubagentRequest, ctx: ToolContext) => this.runSubagent(req, ctx) }),
+    };
+    if (opts.sandbox && opts.sandbox.enabled !== false) {
+      const runtime = new SandboxRuntime(opts.sandbox, {
+        workspace: opts.cwd,
+        tmpDir: join(tmpdir(), `fry-${process.getuid?.() ?? "user"}`, `sandbox-${id}`),
+        socketDir: process.env.XDG_RUNTIME_DIR ?? tmpdir(),
+        ...(opts.secretFiles ? { secretFiles: opts.secretFiles } : {}),
+      });
+      this.sandbox = runtime;
+      this.state.sandbox = {
+        active: () => this.sandboxActive(),
+        tmpDir: runtime.tmpDir,
+        prepare: (script, cwd, env) => runtime.prepare(script, cwd, this.permissionMode === "plan", env),
+        blockedNote: () => runtime.blockedNote(),
+      };
+    }
+    const poll = opts.jobPollMs ?? 1000;
+    if (poll > 0) {
+      this.jobTimer = setInterval(() => this.checkJobs(), poll);
+      this.jobTimer.unref();
+    }
+  }
+
+  /** Shell commands run sandboxed: a sandbox is configured and the mode is not full. */
+  sandboxActive(): boolean {
+    return this.sandbox !== undefined && this.permissionMode !== "full";
+  }
+
+  /** The current session id. It changes when the session hands off to a fresh one. */
+  get id(): string {
+    return this.currentId;
   }
 
   static create(opts: SessionOptions): Session {
     const ref = modelRef(opts.model);
-    const id = opts.log.createSession({ cwd: opts.cwd, model: ref });
-    opts.log.append(id, { type: "session.started", cwd: opts.cwd, model: ref, version: opts.version });
+    const parentId = opts.subagent?.parentId;
+    const id = opts.log.createSession({ cwd: opts.cwd, model: ref, ...(parentId ? { parentId } : {}) });
+    opts.log.append(id, {
+      type: "session.started",
+      cwd: opts.cwd,
+      model: ref,
+      version: opts.version,
+      ...(parentId ? { parentId, kind: "subagent" as const } : {}),
+    });
+    if (parentId && opts.subagent?.forkUpto !== undefined) {
+      opts.log.append(id, { type: "context.fork", parentId, uptoSeq: opts.subagent.forkUpto });
+    }
     const session = new Session(id, opts, opts.mode ?? "ask");
     if (session.permissionMode !== "ask") session.record({ type: "mode.changed", mode: session.permissionMode });
     return session;
@@ -194,7 +310,7 @@ export class Session {
   }
 
   get pendingApprovals(): readonly PermissionRequest[] {
-    return [...this.approvals.values()].map((a) => a.request);
+    return [...[...this.approvals.values()].map((a) => a.request), ...[...this.childApprovals.values()].map((a) => a.request)];
   }
 
   /** Rules added with "allow for this session". */
@@ -262,6 +378,11 @@ export class Session {
 
   /** Answer a permission request. */
   respond(callId: string, response: ApprovalResponse): void {
+    const child = this.childApprovals.get(callId);
+    if (child) {
+      child.child.respond(callId, response);
+      return;
+    }
     const entry = this.approvals.get(callId);
     if (!entry) return;
     if (response.decision === "allow-session") {
@@ -321,27 +442,47 @@ export class Session {
 
     const snapshot = { ...(this.opts.snapshot ?? environmentSnapshot)(cwd), "permission mode": this.permissionMode };
     if (!snapshotsEqual(lastSnapshot(before), snapshot)) this.record({ type: "context.snapshot", values: snapshot });
-    const isFirst = !before.some((e) => e.type === "user.message");
+    const continues = before.some((e) => e.type === "context.handoff" || e.type === "context.fork");
+    const isFirst = !before.some((e) => e.type === "user.message") && !continues;
     if (isFirst) {
-      const files = this.opts.instructions === false ? [] : (this.opts.instructions ?? loadInstructions(cwd, this.opts.configDir ?? ""));
+      const files = this.currentInstructions();
       if (files.length > 0) this.record({ type: "context.instructions", files });
+    } else {
+      this.recordInstructionChanges(before);
     }
+    await this.checkpointChain;
+    await this.checkpoint("before turn");
     this.record({ type: "user.message", text });
-    if (isFirst) log.setTitle(this.id, titleFrom(text));
+    if (isFirst) {
+      log.setTitle(this.id, titleFrom(text));
+      void this.writeTitle(text);
+    }
 
     const controller = new AbortController();
     this.controller = controller;
     this.repeats.clear();
-    const maxSteps = this.opts.maxSteps ?? DEFAULT_MAX_STEPS;
+    const maxSteps = this.opts.subagent ? Math.min(this.opts.maxSteps ?? SUBAGENT_STEPS, SUBAGENT_STEPS) : (this.opts.maxSteps ?? DEFAULT_MAX_STEPS);
+    let retriedOverflow = false;
     try {
       for (let step = 1; ; step++) {
         if (step > maxSteps) {
           this.record({ type: "notice", level: "warning", text: `Stopped after ${maxSteps} steps. Say "continue" to carry on.` });
           break;
         }
+        if (this.budgetExceeded()) break;
+        await this.manageContext(controller.signal);
+        if (controller.signal.aborted) break;
         this.emit({ type: "turn.step", sessionId: this.id, step });
         const outcome = await this.step(controller.signal);
         if (controller.signal.aborted || outcome.halt) break;
+        if (outcome.overflow && !retriedOverflow) {
+          retriedOverflow = true;
+          const ok = await this.compact({ trigger: "overflow", signal: controller.signal });
+          if (ok) {
+            step--;
+            continue;
+          }
+        }
         if (outcome.stopReason === "error") break;
         if (outcome.calls.length === 0) {
           if (outcome.stopReason === "length") {
@@ -375,7 +516,7 @@ export class Session {
       const stream = provider.stream({
         model,
         system: this.opts.systemPrompt ?? SYSTEM_PROMPT,
-        messages: projectConversation(log.events(this.id), this.opts.cwd),
+        messages: conversationFor(log, this.id, this.opts.cwd),
         tools: this.schemas,
         sessionId: this.id,
         ...(this.opts.effort ? { effort: this.opts.effort } : {}),
@@ -435,6 +576,7 @@ export class Session {
       durationMs: Math.round(performance.now() - started),
       ...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
       ...(thinkingStart !== undefined ? { thinkingMs: thinkingMs ?? Math.round(performance.now() - thinkingStart) } : {}),
+      request: requestFingerprint(this.opts.systemPrompt ?? SYSTEM_PROMPT, this.schemas),
     });
 
     // Commit results in the order the model made the calls.
@@ -478,7 +620,12 @@ export class Session {
     if (halt) {
       this.record({ type: "notice", level: "warning", text: "Stopped: the same tool call was repeated six times. Try rephrasing the request." });
     }
-    return { calls, stopReason: result.stopReason, halt };
+    if (calls.some((c) => c.name === "write" || c.name === "edit" || c.name === "bash" || (c.name === "task" && c.args.agent === "general"))) {
+      // Snapshot in the background; the next turn waits for it before its own.
+      this.checkpointChain = this.checkpointChain.then(() => this.checkpoint("after step"));
+    }
+    const overflow = result.stopReason === "error" && calls.length === 0 && OVERFLOW.test(result.error ?? "");
+    return { calls, stopReason: result.stopReason, halt, overflow };
   }
 
   /** Validate, check permission, and schedule one tool call. Never rejects. */
@@ -498,7 +645,14 @@ export class Session {
       return fail(error instanceof Error ? error.message : String(error));
     }
 
-    const input: PermissionInput = { tool: tool.name, kind: tool.kind, subject: action.subject, paths: action.paths, root: this.opts.cwd };
+    const input: PermissionInput = {
+      tool: tool.name,
+      kind: tool.kind,
+      subject: action.subject,
+      paths: action.paths,
+      root: this.opts.cwd,
+      ...(tool.kind === "exec" && this.sandboxActive() ? (action.escapesSandbox ? { escapesSandbox: true } : { sandboxed: true }) : {}),
+    };
     const verdict = checkPermission(input, this.permissionMode, this.effectiveRules());
     const gate: Promise<Decision> =
       verdict.decision === "ask"
@@ -511,7 +665,7 @@ export class Session {
           });
 
     return scheduler
-      .schedule(tool.kind, action.paths, async (): Promise<CallOutcome> => {
+      .schedule(action.schedule ?? tool.kind, action.paths, async (): Promise<CallOutcome> => {
         const decision = await gate;
         if (decision.interrupted || signal.aborted) {
           return { content: "Interrupted by the user before this ran.", isError: true, durationMs: 0, decision };
@@ -591,6 +745,572 @@ export class Session {
     this.emit({ type: "permission.resolved", sessionId: this.id, callId });
   }
 
+  // ── context management ─────────────────────────────────────────
+
+  private fixedTokens(): number {
+    return estimateTextTokens(this.opts.systemPrompt ?? SYSTEM_PROMPT) + estimateTextTokens(JSON.stringify(this.schemas));
+  }
+
+  /** Tokens the next request will hold, by the same rules the thresholds use. */
+  contextTokens(): number {
+    return contextSize(this.events(), this.fixedTokens(), this.opts.cwd);
+  }
+
+  private compactionCount(): number {
+    return visibleEvents(this.events()).filter((e) => e.type === "context.compacted").length;
+  }
+
+  /** Before each model call: prune, start a background summary, compact or hand off, cheapest first. */
+  private async manageContext(signal: AbortSignal): Promise<void> {
+    const settings = this.settings;
+    const usable = usableWindow(this.modelInfo);
+    const events = this.events();
+    const size = contextSize(events, this.fixedTokens(), this.opts.cwd);
+
+    if (size >= settings.compactAt * usable) {
+      // Hand off after repeated compactions, or when the last one left the window nearly full:
+      // another summary of a summary would free little and lose more.
+      const lastCompaction = visibleEvents(events).findLast((e) => e.type === "context.compacted");
+      const ineffective = lastCompaction?.type === "context.compacted" && lastCompaction.tokensAfter >= settings.pruneAt * usable;
+      if (!this.opts.subagent && (this.compactionCount() >= settings.handoffAfter || ineffective)) await this.handoff("auto", signal);
+      else await this.compact({ trigger: "auto", signal });
+      return;
+    }
+    if (size >= settings.pruneAt * usable) {
+      const cold = cacheIsCold(events, Date.now(), this.opts.cacheRetention);
+      const plan = planPrune(events, settings);
+      if (plan.callIds.length > 0 && (plan.freedTokens >= settings.pruneMinTokens || cold)) {
+        this.record({ type: "context.pruned", callIds: plan.callIds, freedTokens: plan.freedTokens, reason: cold ? "cold-cache" : "threshold" });
+        this.record({ type: "notice", level: "info", text: `Cleared ${formatK(plan.freedTokens)} tokens of old tool output to save context.` });
+      }
+    }
+    if (size >= settings.precomputeAt * usable && !this.precompute) this.startPrecompute();
+  }
+
+  private summaryModel(): ModelInfo {
+    return this.settings.summaryModel === "small" && this.opts.smallModel ? this.opts.smallModel : this.modelInfo;
+  }
+
+  private summarise(kind: "compaction" | "handoff", signal?: AbortSignal, focus?: string): Promise<SummaryResult> {
+    return writeSummary({
+      provider: this.opts.provider,
+      model: this.summaryModel(),
+      system: this.opts.systemPrompt ?? SYSTEM_PROMPT,
+      tools: this.schemas,
+      messages: conversationFor(this.opts.log, this.id, this.opts.cwd),
+      sessionId: this.id,
+      kind,
+      ...(focus ? { focus } : {}),
+      ...(this.opts.effort ? { effort: this.opts.effort } : {}),
+      ...(this.opts.cacheRetention ? { cacheRetention: this.opts.cacheRetention } : {}),
+      ...(signal ? { signal } : {}),
+    });
+  }
+
+  /** Write the summary in the background while work goes on, so compaction is instant when it comes. */
+  private startPrecompute(): void {
+    const controller = new AbortController();
+    const uptoSeq = this.events().at(-1)?.seq ?? 0;
+    const promise = this.summarise("compaction", controller.signal).catch(
+      (e: unknown): SummaryResult => ({ summary: "", usage: ZERO_USAGE, durationMs: 0, error: String(e) }),
+    );
+    this.precompute = { sessionId: this.id, uptoSeq, promise, controller };
+  }
+
+  /**
+   * Replace the older part of the conversation with a summary, keeping recent messages
+   * verbatim and re-reading the working set. Returns false if no summary could be made.
+   */
+  async compact(opts: { trigger: CompactionTrigger; signal?: AbortSignal; focus?: string } = { trigger: "manual" }): Promise<boolean> {
+    const { log, cwd } = this.opts;
+    const events = this.events();
+    const usable = usableWindow(this.modelInfo);
+    const tokensBefore = contextSize(events, this.fixedTokens(), cwd);
+    this.emit({ type: "context.working", sessionId: this.id, what: "compacting" });
+
+    let summary: SummaryResult | undefined;
+    let firstKeptSeq: number | undefined;
+    let precomputed = false;
+    const pre = this.precompute;
+    this.precompute = undefined;
+    if (pre && pre.sessionId === this.id && !opts.focus) {
+      const rewritten = events.some((e) => e.seq > pre.uptoSeq && (e.type === "context.pruned" || e.type === "context.compacted" || e.type === "conversation.rewound" || e.type === "conversation.restored"));
+      const tail = events.filter((e) => e.seq > pre.uptoSeq);
+      const tailTokens = estimateConversationTokens(conversationFor({ events: () => tail }, this.id, cwd));
+      const result = rewritten ? undefined : await pre.promise;
+      if (result && !result.error && tailTokens < usable * 0.5) {
+        summary = result;
+        firstKeptSeq = pre.uptoSeq + 1;
+        precomputed = true;
+      }
+    } else {
+      pre?.controller.abort();
+    }
+    if (!summary) {
+      for (let attempt = 0; attempt < 2 && !summary; attempt++) {
+        const result = await this.summarise("compaction", opts.signal, opts.focus);
+        if (!result.error) summary = result;
+        else if (opts.signal?.aborted) return false;
+      }
+      firstKeptSeq = chooseKeptTail(events, keepTailBudget(usable, this.settings), cwd);
+    }
+    if (!summary || firstKeptSeq === undefined) {
+      const plan = planPrune(events, this.settings, false);
+      if (plan.callIds.length > 0) this.record({ type: "context.pruned", callIds: plan.callIds, freedTokens: plan.freedTokens, reason: "fallback" });
+      this.record({ type: "notice", level: "error", text: "Could not summarise the conversation, so old tool output was cleared instead. Consider /handoff or /new." });
+      return false;
+    }
+
+    const restored = buildRestoreSet({
+      events: visibleEvents(events),
+      root: cwd,
+      instructions: this.latestInstructions(events),
+      snapshot: this.snapshotNow(),
+      todos: [...this.state.todos],
+      keptFromSeq: firstKeptSeq,
+      filesBudget: restoreBudget(usable),
+    });
+    const data = {
+      type: "context.compacted" as const,
+      summary: summary.summary,
+      firstKeptSeq,
+      restored,
+      trigger: opts.trigger,
+      tokensBefore,
+      tokensAfter: 0,
+      model: modelRef(this.summaryModel()),
+      usage: summary.usage,
+      durationMs: summary.durationMs,
+      ...(precomputed ? { precomputed } : {}),
+    };
+    // Measure the result before logging it, so the event says what it achieved.
+    const last = events.at(-1);
+    const probe = { ...data, sessionId: this.id, seq: (last?.seq ?? 0) + 1, ts: Date.now() } as LoggedEvent;
+    const after = contextSize([...events, probe], this.fixedTokens(), cwd);
+    this.record({ ...data, tokensAfter: after });
+    for (const f of restored.files) this.state.files.mark(resolvePathIn(cwd, f.path));
+    void log;
+    this.record({ type: "notice", level: "info", text: `Compacted the conversation: about ${formatK(tokensBefore)} → ${formatK(after)} tokens${precomputed ? " (summary written in the background)" : ""}.` });
+    return true;
+  }
+
+  /**
+   * Continue in a fresh, linked session seeded with a reference brief. The running turn
+   * carries on under the new id; the old session is kept and can be resumed.
+   */
+  async handoff(reason: "auto" | "manual" = "manual", signal?: AbortSignal): Promise<string | undefined> {
+    const { log, cwd } = this.opts;
+    this.emit({ type: "context.working", sessionId: this.id, what: "handing off" });
+    this.precompute?.controller.abort();
+    this.precompute = undefined;
+    let summary: SummaryResult | undefined;
+    for (let attempt = 0; attempt < 2 && !summary; attempt++) {
+      const result = await this.summarise("handoff", signal);
+      if (!result.error) summary = result;
+      else if (signal?.aborted) return undefined;
+    }
+    if (!summary) {
+      this.record({ type: "notice", level: "error", text: "Could not write a handoff brief; staying in this session." });
+      return undefined;
+    }
+    const events = visibleEvents(this.events());
+    const files = recentFiles(events, cwd).map((f) => ({ path: displayPathIn(cwd, f.path), changed: f.changed }));
+    const spills = [...new Set(events.flatMap((e) => (e.type === "tool.result" ? [...e.content.matchAll(/Full output: (\S+?) —/g)].map((m) => m[1]!) : [])))].filter((p) => existsSync(p));
+    const restored = buildRestoreSet({
+      events,
+      root: cwd,
+      instructions: this.latestInstructions(events),
+      snapshot: {},
+      todos: [...this.state.todos],
+      keptFromSeq: Number.POSITIVE_INFINITY,
+      filesBudget: restoreBudget(usableWindow(this.modelInfo)),
+    });
+    const parentId = this.id;
+    const ref = modelRef(this.modelInfo);
+    const childId = log.createSession({ cwd, model: ref, parentId });
+    log.append(childId, { type: "session.started", cwd, model: ref, version: this.opts.version, parentId, kind: "handoff" });
+    if (this.permissionMode !== "ask") log.append(childId, { type: "mode.changed", mode: this.permissionMode });
+    log.append(childId, { type: "context.handoff", parentId, summary: summary.summary, restored, files, spills, reason, usage: summary.usage });
+    const title = log.getSession(parentId)?.title;
+    if (title) log.setTitle(childId, title.endsWith("(cont.)") ? title : `${title} (cont.)`);
+    this.record({ type: "session.handoff", childId, reason });
+    this.currentId = childId;
+    this.opts.provider.closeSession?.(parentId);
+    for (const f of restored.files) this.state.files.mark(resolvePathIn(cwd, f.path));
+    this.emit({ type: "session.switched", sessionId: childId, from: parentId, to: childId });
+    this.record({ type: "notice", level: "info", text: `Continued in a new session (${childId}); the previous one (${parentId}) is kept and searchable.` });
+    return childId;
+  }
+
+  /** Go back to the session this one was handed off from. */
+  undoHandoff(): string | undefined {
+    if (this.busy) return undefined;
+    const start = this.events().find((e) => e.type === "context.handoff");
+    if (start?.type !== "context.handoff") return undefined;
+    const from = this.id;
+    this.currentId = start.parentId;
+    this.emit({ type: "session.switched", sessionId: this.id, from, to: this.id });
+    this.record({ type: "notice", level: "info", text: `Returned from ${from} to this session.` });
+    return this.id;
+  }
+
+  /** What fills the context window now. */
+  contextReport(): ContextReport {
+    const events = this.events();
+    const usable = usableWindow(this.modelInfo);
+    const size = contextSize(events, this.fixedTokens(), this.opts.cwd);
+    const conversation = { user: 0, assistant: 0, tool: 0 };
+    for (const m of conversationFor(this.opts.log, this.id, this.opts.cwd)) conversation[m.role] += estimateConversationTokens([m]);
+    return {
+      usable,
+      size,
+      system: estimateTextTokens(this.opts.systemPrompt ?? SYSTEM_PROMPT),
+      tools: estimateTextTokens(JSON.stringify(this.schemas)),
+      conversation,
+      free: Math.max(usable - size, 0),
+      compactions: this.compactionCount(),
+      prunedResults: prunedCalls(visibleEvents(events)).size,
+      settings: this.settings,
+    };
+  }
+
+  cacheReport(): CacheReport {
+    return explainLastMiss(this.events(), this.opts.cacheRetention, this.opts.cwd);
+  }
+
+  stepStats(): StepStat[] {
+    return stepStats(this.events());
+  }
+
+  // ── instructions ───────────────────────────────────────────────
+
+  /**
+   * Instruction files as the model will see them: invisible characters removed. Anything
+   * else suspicious (hidden comments, "ignore previous instructions", curl | sh) is kept,
+   * since the user wrote most of these files, but reported once per change.
+   */
+  private currentInstructions() {
+    if (this.opts.instructions === false) return [];
+    if (this.opts.instructions) return this.opts.instructions;
+    return loadInstructions(this.opts.cwd, this.opts.configDir ?? "").map((f) => {
+      const { cleaned, findings } = scanInstructions(f.text);
+      const key = `${f.path}:${shortHash(f.text)}`;
+      if (findings.length > 0 && !this.reportedScans.has(key)) {
+        this.reportedScans.add(key);
+        const shown = findings.slice(0, 5).map((x) => `line ${x.line}: ${x.detail}`).join("; ");
+        this.record({
+          type: "notice",
+          level: "warning",
+          text: `${displayPathIn(this.opts.cwd, f.path)} has content worth checking: ${shown}${findings.length > 5 ? `; and ${findings.length - 5} more` : ""}. Invisible characters were removed; read the file if you did not write it.`,
+        });
+      }
+      return { ...f, text: cleaned };
+    });
+  }
+
+  /** The instruction files the model last saw, from the log. */
+  private latestInstructions(events: readonly LoggedEvent[]) {
+    let files: { path: string; text: string }[] = [];
+    for (const e of visibleEvents(events)) {
+      if (e.type === "context.instructions") files = e.files;
+      else if (e.type === "context.compacted" || e.type === "context.handoff") files = e.restored.instructions;
+    }
+    return files;
+  }
+
+  /** When AGENTS.md changed on disk, append the new text; the original stays, so the cached prefix holds. */
+  private recordInstructionChanges(events: readonly LoggedEvent[]): void {
+    if (this.opts.instructions !== undefined) return;
+    const current = this.currentInstructions();
+    const seen = this.latestInstructions(events);
+    if (JSON.stringify(current) === JSON.stringify(seen)) return;
+    this.record({ type: "context.instructions", files: current, update: true });
+  }
+
+  private snapshotNow(): Record<string, string> {
+    return { ...(this.opts.snapshot ?? environmentSnapshot)(this.opts.cwd), "permission mode": this.permissionMode };
+  }
+
+  private async writeTitle(firstMessage: string): Promise<void> {
+    const small = this.opts.smallModel;
+    if (!small) return;
+    try {
+      const stream = this.opts.provider.stream({
+        model: small,
+        system: "You name chat sessions. Reply with a title of three to six words that says what the user wants. No quotes, no full stop.",
+        messages: [{ role: "user", text: firstMessage.slice(0, 2000) }],
+        sessionId: `${this.id}-title`,
+      });
+      for await (const event of stream) {
+        if (event.type !== "done" || event.result.stopReason !== "stop") continue;
+        const title = event.result.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim().replace(/^["']|["'.]$/g, "");
+        if (title && title.length <= 80) this.opts.log.setTitle(this.id, title);
+      }
+    } catch {
+      // The first message stays as the title.
+    }
+  }
+
+  // ── checkpoints and rewind ─────────────────────────────────────
+
+  private async checkpoint(label: string): Promise<string | undefined> {
+    const store = this.opts.checkpoints;
+    if (!store || this.opts.subagent) return undefined;
+    try {
+      const cp = await store.snapshot(label);
+      if (!cp) return undefined;
+      if (cp.id !== this.lastCheckpointId) {
+        this.record({ type: "checkpoint.created", id: cp.id, label });
+        this.lastCheckpointId = cp.id;
+      }
+      return cp.id;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** User messages that can be rewound to, oldest first. */
+  rewindPoints(): { seq: number; text: string; ts: number }[] {
+    return visibleEvents(this.events()).flatMap((e) => (e.type === "user.message" ? [{ seq: e.seq, text: e.text, ts: e.ts }] : []));
+  }
+
+  /** Undo the last turn: files back to how they were before it, and the turn hidden from the model. */
+  async undo(): Promise<string> {
+    const last = this.rewindPoints().at(-1);
+    if (!last) return "Nothing to undo.";
+    return this.rewind(last.seq, { files: true, conversation: true });
+  }
+
+  /**
+   * Go back to just before a user message. Files are restored from the checkpoint taken
+   * when that turn started; the conversation from that message on is hidden. Both can be
+   * undone with redo.
+   */
+  async rewind(userSeq: number, what: { files: boolean; conversation: boolean }): Promise<string> {
+    if (this.busy) return "Wait for the current turn to finish, or press esc first.";
+    await this.checkpointChain;
+    const events = this.events();
+    const target = events.find((e) => e.seq === userSeq && e.type === "user.message");
+    if (!target) return "That message is not in this session.";
+    let checkpoint: string | undefined;
+    for (const e of events) if (e.type === "checkpoint.created" && e.seq < userSeq) checkpoint = e.id;
+    const lines: string[] = [];
+    let before: string | undefined;
+    let filesDone = false;
+    if (what.files) {
+      const store = this.opts.checkpoints;
+      if (!store || !checkpoint) {
+        lines.push("Files were not changed: there is no checkpoint from before that message.");
+      } else {
+        const result = await store.restore(checkpoint);
+        before = result.before.id;
+        this.lastCheckpointId = undefined;
+        filesDone = true;
+        lines.push(result.changed.length === 0 ? "No files needed changing." : `Restored ${result.changed.length} file(s): ${result.changed.slice(0, 8).map((c) => `${c.path} (${c.status === "added" ? "removed" : c.status === "deleted" ? "brought back" : "reverted"})`).join(", ")}${result.changed.length > 8 ? ", …" : ""}.`);
+      }
+    }
+    const ranCommands = events.some((e) => e.seq > userSeq && e.type === "assistant.message" && e.parts.some((p) => p.type === "toolCall" && p.name === "bash"));
+    this.record({
+      type: "conversation.rewound",
+      toSeq: userSeq - 1,
+      ...(checkpoint ? { checkpoint } : {}),
+      ...(before ? { before } : {}),
+      files: filesDone,
+      conversation: what.conversation,
+    });
+    if (what.conversation) {
+      lines.unshift("The conversation from that message on is hidden from the model.");
+      this.state.todos = todosFrom(visibleEvents(this.events()));
+    }
+    if (filesDone && ranCommands) lines.push("Commands ran in that range: changes outside the workspace, or to things that are not files, were not undone.");
+    lines.push("Use /redo to bring it back.");
+    const message = lines.join(" ");
+    this.record({ type: "notice", level: "info", text: message });
+    return message;
+  }
+
+  /** Undo the last rewind, if nothing has been said since. */
+  async redo(): Promise<string> {
+    if (this.busy) return "Wait for the current turn to finish, or press esc first.";
+    const events = this.events();
+    const restored = new Set(events.flatMap((e) => (e.type === "conversation.restored" ? [e.rewindSeq] : [])));
+    const rewind = [...events].reverse().find((e) => e.type === "conversation.rewound" && !restored.has(e.seq));
+    if (rewind?.type !== "conversation.rewound") return "Nothing to redo.";
+    if (events.some((e) => e.seq > rewind.seq && e.type === "user.message")) return "Cannot redo: the conversation has moved on since the rewind.";
+    let filesNote = "";
+    if (rewind.files && rewind.before && this.opts.checkpoints) {
+      const result = await this.opts.checkpoints.restore(rewind.before);
+      this.lastCheckpointId = undefined;
+      filesNote = ` Restored ${result.changed.length} file(s).`;
+    }
+    this.record({ type: "conversation.restored", rewindSeq: rewind.seq, ...(rewind.before ? { checkpoint: rewind.before } : {}) });
+    this.state.todos = todosFrom(visibleEvents(this.events()));
+    const message = `Brought back what was undone.${filesNote}`;
+    this.record({ type: "notice", level: "info", text: message });
+    return message;
+  }
+
+  // ── budgets ────────────────────────────────────────────────────
+
+  setBudget(limits: BudgetLimits | undefined): void {
+    if (limits) this.opts.budget = limits;
+    else delete this.opts.budget;
+    this.budgetWarned = false;
+  }
+
+  get budget(): BudgetLimits | undefined {
+    return this.opts.budget;
+  }
+
+  private budgetExceeded(): boolean {
+    const stats = this.stats();
+    const steps = this.events().filter((e) => e.type === "assistant.message").length;
+    const t = stats.total;
+    const state = checkBudget(this.opts.budget, { usd: t.cost, tokens: t.input + t.output + t.cacheRead + t.cacheWrite, steps });
+    if (!state) return false;
+    if (state.exceeded) {
+      this.record({ type: "notice", level: "warning", text: `Stopped: the session budget is used up (${state.detail}). Raise it with /budget to continue.` });
+      return true;
+    }
+    if (state.warn && !this.budgetWarned) {
+      this.budgetWarned = true;
+      this.emit({ type: "budget.warning", sessionId: this.id, share: state.share, detail: state.detail });
+    }
+    return false;
+  }
+
+  // ── session search ─────────────────────────────────────────────
+
+  /** This session and every session it continues, newest first. */
+  lineage(): string[] {
+    const ids: string[] = [];
+    let id: string | undefined = this.id;
+    while (id && !ids.includes(id)) {
+      ids.push(id);
+      id = this.opts.log.getSession(id)?.parentId ?? undefined;
+    }
+    return ids;
+  }
+
+  private searchSessions(q: SessionSearchQuery): SessionSearchResult {
+    const sessions = this.lineage();
+    const limit = q.limit ?? 10;
+    const hits: SessionSearchHit[] = [];
+    let truncated = false;
+    const needle = q.query?.toLowerCase();
+    const snippet = (text: string): string => {
+      if (!needle || text.length <= 800) return text;
+      const at = Math.max(text.toLowerCase().indexOf(needle), 0);
+      const start = Math.max(at - 300, 0);
+      return `${start > 0 ? "…" : ""}${text.slice(start, at + needle.length + 300)}${at + needle.length + 300 < text.length ? "…" : ""}`;
+    };
+    for (const sessionId of sessions) {
+      const events = this.opts.log.events(sessionId);
+      for (let i = events.length - 1; i >= 0; i--) {
+        const e = events[i]!;
+        if (q.callId) {
+          if (e.type === "tool.result" && e.callId === q.callId) return { hits: [{ sessionId, seq: e.seq, kind: "tool result", tool: e.name, callId: e.callId, text: e.content }], sessions, truncated: false };
+          continue;
+        }
+        if (!needle) continue;
+        const candidates: { kind: string; text: string; tool?: string; callId?: string }[] = [];
+        if (e.type === "user.message") candidates.push({ kind: "user message", text: e.text });
+        else if (e.type === "assistant.message") {
+          const text = e.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
+          if (text) candidates.push({ kind: "assistant reply", text });
+          for (const p of e.parts) if (p.type === "toolCall") candidates.push({ kind: "tool call", tool: p.name, callId: p.id, text: JSON.stringify(p.args) });
+        } else if (e.type === "tool.result") candidates.push({ kind: "tool result", tool: e.name, callId: e.callId, text: e.content });
+        else if (e.type === "context.compacted" || e.type === "context.handoff") candidates.push({ kind: "summary", text: e.summary });
+        else if (e.type === "user.shell") candidates.push({ kind: "user shell command", text: `$ ${e.command}\n${e.output}` });
+        for (const c of candidates) {
+          if (!c.text.toLowerCase().includes(needle)) continue;
+          if (hits.length >= limit) {
+            truncated = true;
+            break;
+          }
+          hits.push({ sessionId, seq: e.seq, kind: c.kind, ...(c.tool ? { tool: c.tool } : {}), ...(c.callId ? { callId: c.callId } : {}), text: snippet(c.text) });
+        }
+        if (truncated) return { hits, sessions, truncated };
+      }
+    }
+    return { hits, sessions, truncated };
+  }
+
+  // ── subagents ──────────────────────────────────────────────────
+
+  private async runSubagent(req: SubagentRequest, ctx: ToolContext): Promise<SubagentResult> {
+    const parentId = this.id;
+    const forkUpto = req.fork ? (this.events().at(-1)?.seq ?? 0) : undefined;
+    const remaining = this.opts.budget?.usd !== undefined ? Math.max(this.opts.budget.usd - this.stats().total.cost, 0) : undefined;
+    const { mode: _mode, subagent: _sub, budget: _budget, checkpoints: _cp, ...base } = this.opts;
+    // Same system prompt and tools as the parent, so a fork's first request reuses the parent's cache.
+    // Explore agents are held to reading by plan mode, not by a smaller tool list.
+    const child = Session.create({
+      ...base,
+      model: this.modelInfo,
+      tools: this.tools,
+      mode: req.agent === "explore" ? "plan" : this.permissionMode,
+      rules: { ...this.opts.rules, allow: [...(this.opts.rules?.allow ?? []), ...this.sessionRules] },
+      ...(req.fork ? { instructions: false as const } : {}),
+      subagent: { parentId, agent: req.agent, ...(forkUpto !== undefined ? { forkUpto } : {}) },
+      ...(remaining !== undefined ? { budget: { usd: remaining } } : {}),
+      jobPollMs: 0,
+    });
+    const label = req.agent === "explore" ? "explore" : "general";
+    const unsubscribe = child.subscribe((event) => {
+      if (event.type === "tool.started") {
+        const a = event.call.args;
+        const what = typeof a.path === "string" ? a.path : typeof a.command === "string" ? a.command : typeof a.pattern === "string" ? a.pattern : "";
+        ctx.progress(`${event.call.name} ${what}`.trim().slice(0, 120) + "\n");
+      } else if (event.type === "permission.requested") {
+        const request = { ...event.request, title: `[${label} agent] ${event.request.title}` };
+        this.childApprovals.set(event.request.callId, { child, request });
+        this.emit({ type: "permission.requested", sessionId: this.id, request });
+      } else if (event.type === "permission.resolved") {
+        if (this.childApprovals.delete(event.callId)) this.emit({ type: "permission.resolved", sessionId: this.id, callId: event.callId });
+      }
+    });
+    const onAbort = () => child.abort();
+    ctx.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      await child.prompt(req.prompt);
+    } finally {
+      ctx.signal.removeEventListener("abort", onAbort);
+      unsubscribe();
+    }
+    const events = child.events();
+    const replies = events.filter((e) => e.type === "assistant.message");
+    const last = replies.at(-1);
+    const text = last?.type === "assistant.message" ? last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim() : "";
+    const ended = events.at(-1);
+    const incomplete = ctx.signal.aborted || ended?.type === "notice" || (last?.type === "assistant.message" && last.stopReason !== "stop");
+    const result: SubagentResult = { childId: child.id, text, incomplete, steps: replies.length, usage: child.stats().total };
+    child.close();
+    void parentId;
+    return result;
+  }
+
+  // ── background jobs ────────────────────────────────────────────
+
+  private checkJobs(): void {
+    for (const job of this.state.jobs.values()) {
+      if (job.exitCode === undefined || this.reportedJobs.has(job.id)) continue;
+      this.reportedJobs.add(job.id);
+      let tail = "";
+      try {
+        const text = readFileSync(job.logPath, "utf8");
+        tail = text.length > 2000 ? `…${text.slice(-2000)}` : text;
+      } catch {
+        tail = "(no output)";
+      }
+      this.record({ type: "job.finished", jobId: job.id, command: job.command, exitCode: job.exitCode, tail: this.redactor.redact(tail) });
+      // Idle: start a turn so "run it and tell me" works without waiting. Busy: the note goes with the next step.
+      if (!this.busy && this.events().some((e) => e.type === "user.message")) {
+        void this.prompt(`[Background job ${job.id} finished. Its output is above.]`);
+      }
+    }
+  }
+
   // ── plumbing ───────────────────────────────────────────────────
 
   /** Persist first, then publish: a viewer never sees an event the log does not have. */
@@ -612,6 +1332,9 @@ export class Session {
 
   close(): void {
     this.abort();
+    if (this.jobTimer) clearInterval(this.jobTimer);
+    void this.sandbox?.stop();
+    this.precompute?.controller.abort();
     for (const job of this.state.jobs.values()) {
       if (job.exitCode === undefined) job.kill();
     }
@@ -627,6 +1350,25 @@ function denialText(d: Decision): string {
       : "The user declined this call. Do not retry it; ask what they would like instead, or take a different approach.";
   }
   return d.reason ?? "This call is not allowed.";
+}
+
+function formatK(n: number): string {
+  return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+}
+
+function resolvePathIn(root: string, path: string): string {
+  return isAbsolute(path) ? path : join(root, path);
+}
+
+function displayPathIn(root: string, path: string): string {
+  const rel = relative(root, path);
+  return rel.startsWith("..") || isAbsolute(rel) ? path : rel;
+}
+
+function todosFrom(events: readonly LoggedEvent[]): TodoItem[] {
+  let todos: TodoItem[] = [];
+  for (const e of events) if (e.type === "tool.result" && e.name === "todo" && Array.isArray(e.details?.todos)) todos = e.details.todos as TodoItem[];
+  return todos;
 }
 
 function appendDelta(parts: Part[], kind: "text" | "thinking", delta: string): void {

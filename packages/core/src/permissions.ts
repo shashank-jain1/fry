@@ -20,6 +20,10 @@ export interface PermissionInput {
   /** Absolute paths the call touches. */
   paths: string[];
   root: string;
+  /** A shell command that will run in the OS sandbox. */
+  sandboxed?: boolean;
+  /** A shell command that asks to leave the sandbox: always asks, whatever the mode or rules. */
+  escapesSandbox?: boolean;
 }
 
 export interface Verdict {
@@ -50,18 +54,20 @@ export function checkPermission(input: PermissionInput, mode: PermissionMode, ru
     if (input.kind === "exec" && !readOnlyShell) return { decision: "deny", by: "mode", reason: "Plan mode: only read-only commands may run." };
   }
 
+  if (input.escapesSandbox) return { decision: "ask", by: "mode" };
   const ask = matchRule(rules.ask, input);
   if (ask) return { decision: "ask", by: "rule", rule: ask };
   const allow = matchRule(rules.allow, input);
   if (allow) return { decision: "allow", by: "rule", rule: allow };
 
-  return { decision: modeDefault(input.kind, mode, outside, readOnlyShell), by: "mode" };
+  return { decision: modeDefault(input.kind, mode, outside, readOnlyShell, input.sandboxed === true), by: "mode" };
 }
 
-function modeDefault(kind: ToolKind, mode: PermissionMode, outside: boolean, readOnlyShell: boolean): Verdict["decision"] {
+function modeDefault(kind: ToolKind, mode: PermissionMode, outside: boolean, readOnlyShell: boolean, sandboxed: boolean): Verdict["decision"] {
   if (mode === "full" || kind === "meta") return "allow";
   if (kind === "read") return outside ? "ask" : "allow";
-  if (kind === "exec") return readOnlyShell ? "allow" : "ask";
+  // In auto-edit, a sandboxed command can do no more than the edits that mode already allows.
+  if (kind === "exec") return readOnlyShell || (sandboxed && mode === "auto-edit") ? "allow" : "ask";
   // write
   if (mode === "auto-edit" && !outside) return "allow";
   return "ask";

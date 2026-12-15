@@ -28,7 +28,13 @@ export function projectConversation(events: readonly LoggedEvent[], cwd = ""): C
         notes.push(renderSnapshot(event.values));
         break;
       case "context.instructions":
-        if (event.files.length > 0) notes.unshift(renderInstructions(event.files, cwd));
+        if (event.files.length === 0) break;
+        // A mid-session change is appended as an update; the original stays where it was.
+        if (event.update) notes.push(renderInstructions(event.files, cwd, true));
+        else notes.unshift(renderInstructions(event.files, cwd));
+        break;
+      case "job.finished":
+        notes.push(renderJob(event.jobId, event.command, event.exitCode, event.tail));
         break;
       case "user.shell":
         notes.push(renderShell(event.command, event.output, event.exitCode));
@@ -62,6 +68,10 @@ function renderShell(command: string, output: string, exitCode: number | null): 
   return `<user-shell-command>\nThe user ran this command themselves:\n$ ${command}\n${output}${status}\n</user-shell-command>`;
 }
 
+function renderJob(id: string, command: string, exitCode: number | null, tail: string): string {
+  return `<background-job-finished id="${id}">\n$ ${command}\n${tail}\n[exit code ${exitCode ?? "unknown"}]\n</background-job-finished>`;
+}
+
 export interface SessionStats {
   turns: number;
   total: Usage;
@@ -80,6 +90,8 @@ export function sessionStats(events: readonly LoggedEvent[]): SessionStats {
   for (const event of events) {
     if (event.type === "session.started" || event.type === "model.changed") model = event.model;
     if (event.type === "user.message") turns++;
+    if (event.type === "context.compacted" || event.type === "context.handoff") total = addUsage(total, event.usage);
+    if (event.type === "tool.result" && event.name === "task" && isUsage(event.details?.usage)) total = addUsage(total, event.details.usage);
     if (event.type === "assistant.message") {
       total = addUsage(total, event.usage);
       const prompt = promptTokens(event.usage);
@@ -88,6 +100,10 @@ export function sessionStats(events: readonly LoggedEvent[]): SessionStats {
   }
   const prompt = promptTokens(total);
   return { turns, total, contextTokens, cacheHitRate: prompt > 0 ? total.cacheRead / prompt : 0, model };
+}
+
+function isUsage(value: unknown): value is Usage {
+  return typeof value === "object" && value !== null && typeof (value as Usage).cost === "number" && typeof (value as Usage).input === "number";
 }
 
 /** The values of the most recent environment snapshot, if any. */

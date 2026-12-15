@@ -381,12 +381,13 @@ describe("todo", () => {
 });
 
 describe("registry", () => {
-  it("lists the seven tools sorted by name, with compact schemas", () => {
+  it("lists the nine tools sorted by name, with compact schemas", () => {
     const tools = builtinTools();
-    expect(tools.map((t) => t.name)).toEqual(["bash", "edit", "glob", "grep", "read", "todo", "write"]);
+    expect(tools.map((t) => t.name)).toEqual(["bash", "edit", "glob", "grep", "read", "session_search", "task", "todo", "write"]);
     const schemas = toolSchemas(tools);
     expect(Object.keys(schemas[0]!)).toEqual(["name", "description", "parameters"]);
-    // About four characters per token: keep all seven well under 2,000 tokens.
-    expect(JSON.stringify(schemas).length).toBeLessThan(8000);
+    // About four characters per token: keep all nine well under 2,500 tokens.
+    const size = JSON.stringify(schemas).length;
+    expect(size).toBeLessThan(10_000);
   });
 });
