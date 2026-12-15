@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type Effort,
+  builtinTools,
   EventLog,
+  exportJsonl,
+  exportMarkdown,
   FRY_VERSION,
   fryPaths,
   type ModelInfo,
@@ -25,6 +29,8 @@ import { DEFAULT_MODEL_ORDER, MODEL_ALIASES, PiProvider } from "@fry/providers";
 import { ChatApp, modelLabel, ProcessTerminal, relativeTime, renderTranscript, Theme } from "@fry/tui";
 import { AuthStore, KEY_PROVIDERS, maskKey, readSecret } from "./auth.js";
 import { loadConfig, withProjectSettings } from "./config.js";
+import { extensionsReport, loadExtensions } from "./extensions.js";
+import { type WorkflowContext, workflowCommand, workflowLauncher } from "./workflows.js";
 import { watchForNotifications } from "./notify.js";
 
 const USAGE = `fry ${FRY_VERSION} — coding agent and personal assistant
@@ -36,6 +42,7 @@ Usage
   fry -r <id>               Resume a session by id
   fry sessions              List recent sessions in this directory (--all for every directory)
   fry replay [id]           Print a session transcript from the log (default: most recent)
+  fry export [id]           Write a session as Markdown (--format json for raw events, -o file)
   fry models                List models and whether their API key is set
   fry auth set <provider>   Save an API key (anthropic, google, openai, openrouter)
   fry auth list             Show saved keys
@@ -43,6 +50,11 @@ Usage
   fry trust [path]          Trust a folder: its .fry/settings.json may then allow tools and set the mode
   fry untrust [path]        Stop trusting a folder
   fry trust list            List trusted folders
+  fry extensions            List skills, commands, agents, hooks and MCP servers for this folder
+  fry workflow list         List workflows (project, user and built-in)
+  fry workflow run <name> [key=value …]   Run a workflow; steps print as they finish
+  fry workflow resume <run> Continue a stopped run without repeating finished steps
+  fry workflow runs         List recent runs; \`fry workflow show <run>\` shows one
 
 Options
   -m, --model <name>        Model, e.g. sonnet, opus, gemini, anthropic/claude-sonnet-5-5, demo
@@ -70,6 +82,9 @@ async function main(): Promise<number> {
       mode: { type: "string" },
       json: { type: "boolean" },
       all: { type: "boolean" },
+      format: { type: "string" },
+      output: { type: "string", short: "o" },
+      input: { type: "string", short: "i", multiple: true },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -87,13 +102,25 @@ async function main(): Promise<number> {
   const trust = new TrustStore(paths.config);
   if (command === "trust" || command === "untrust") return trustCommand(trust, command, rest, cwd);
 
-  const { config, ignored } = withProjectSettings(loadConfig(paths.config), cwd, trust.isTrusted(cwd));
+  const trusted = trust.isTrusted(cwd);
+  const { config, ignored } = withProjectSettings(loadConfig(paths.config), cwd, trusted);
+  // MCP servers start later; until the UI exists their notices go to stderr.
+  let noticeSink: (text: string) => void = (text) => void process.stderr.write(`${text}\n`);
+  const ext = loadExtensions({ cwd, configDir: paths.config, trusted, version: FRY_VERSION, onNotice: (text) => noticeSink(text) });
+  if (command === "extensions") {
+    ext.mcp?.start();
+    await ext.mcp?.ready();
+    print(extensionsReport(ext));
+    await ext.mcp?.close();
+    return 0;
+  }
   const provider = new PiProvider({ version: FRY_VERSION, apiKey: (p) => auth.get(p) });
   const log = new EventLog(paths.db);
 
   try {
     if (command === "sessions") return listSessions(log, values.all ? undefined : cwd);
     if (command === "replay") return replay(log, cwd, rest[0]);
+    if (command === "export") return exportSession(log, cwd, rest[0], values.format, values.output);
     if (command === "models") return await listModels(provider);
 
     const effortArg = values.effort ?? config.effort;
@@ -146,7 +173,15 @@ async function main(): Promise<number> {
       ...(smallModel ? { smallModel } : {}),
       ...(checkpoints ? { checkpoints } : {}),
       ...(sandbox ? { sandbox, secretFiles: [auth.path] } : {}),
+      tools: builtinTools({ agents: ext.agents, extra: ext.tools }),
+      ...(ext.agents.length > 0 ? { agents: ext.agents } : {}),
+      ...(ext.hooks ? { hooks: ext.hooks } : {}),
     };
+    ext.mcp?.start();
+    const wfContext: WorkflowContext = { base, cwd, configDir: paths.config, trusted, agents: ext.agents };
+    if (command === "workflow" || command === "workflows") {
+      return await workflowCommand(wfContext, model, mode ?? "ask", rest, values.input ?? [], print);
+    }
     // Interactive sessions only: a piped run has nobody looking away.
     const interactive = !values.print && process.stdout.isTTY && process.stdin.isTTY;
     const watched = (session: Session): Session => {
@@ -185,12 +220,18 @@ async function main(): Promise<number> {
       newSession,
       openSession,
       ...(notice ? { notice } : {}),
+      commands: ext.commands,
+      skills: ext.skills,
+      extensionsReport: () => extensionsReport(ext),
+      workflows: workflowLauncher(wfContext),
     });
+    noticeSink = (text) => app.showNotice("warning", text);
     const done = app.run();
     if (promptText) app.submit(promptText);
     await done;
     return 0;
   } finally {
+    await ext.mcp?.close();
     log.close();
   }
 }
@@ -346,6 +387,20 @@ function replay(log: EventLog, cwd: string, id: string | undefined): number {
   print(t.fg("faint", `Session ${shortId(row.id)} · ${row.title ?? "(untitled)"} · ${relativeTime(row.updatedAt)}`));
   for (const line of renderTranscript(t, log.events(row.id), width, { showThinking: () => false })) print(line);
   return 0;
+}
+
+function exportSession(log: EventLog, cwd: string, id: string | undefined, format: string | undefined, output: string | undefined): number {
+  const row = id ? log.findSession(id) : log.listSessions({ cwd, limit: 1 })[0];
+  if (!row) return fail(id ? `No session matches "${id}".` : "No sessions in this directory yet.");
+  if (format && format !== "md" && format !== "json") return fail("--format must be md or json.");
+  const events = log.events(row.id);
+  const text = format === "json" ? exportJsonl(events) : exportMarkdown(row, events);
+  if (!output) {
+    process.stdout.write(text);
+    return 0;
+  }
+  writeFileSync(resolve(output), text, { mode: 0o600 });
+  return print(`Wrote ${shortId(row.id)} to ${output} (${events.length} events).`);
 }
 
 async function listModels(provider: PiProvider): Promise<number> {

@@ -1,6 +1,6 @@
 # Fry
 
-A coding agent and personal assistant for the terminal. Fry is at **Phase 1** of [PLAN.md](PLAN.md): it reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky, and logs every step so a session can be resumed and replayed.
+A coding agent and personal assistant for the terminal. Fry is at **Phase 3** of [PLAN.md](PLAN.md). It reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky, and logs every step so a session can be resumed and replayed. It also keeps long sessions cheap through compaction and caching, and can undo its changes. It can be extended with skills, commands, agents, hooks and MCP servers (Claude Code's formats work unchanged), and it runs multi-step workflows that can be stopped and resumed.
 
 The design is in [PLAN.md](PLAN.md); the checklist for each phase is in [docs/phases](docs/phases/).
 
@@ -36,10 +36,14 @@ To get a `fry` command, add an alias: `alias fry="node $PWD/packages/cli/dist/ma
 | `fry replay [id]` | Print a session from the log |
 | `fry models` | Model aliases, providers and which keys are set |
 | `fry auth set\|list\|remove` | Manage saved API keys |
+| `fry export [id]` | Write a session as Markdown (`--format json` for raw events, `-o file`) |
+| `fry extensions` | Skills, commands, agents, hooks and MCP servers found for this folder |
+| `fry workflow list\|run\|resume\|runs\|show` | Run workflows; `run <name> key=value …`, `resume <run-id>` |
+| `fry trust [path]` | Let a folder's settings allow tools, run hooks and start MCP servers |
 
 Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, or any `provider/model-id`), `-e, --effort` (`off`, `low`, `medium`, `high`, `max`) and `--mode` (`ask`, `auto-edit`, `full`, `plan`).
 
-Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/exit`.
+Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/review`, `/security-review`, `/exit`, plus your own commands and skills as `/name`.
 
 - **Esc** interrupts the model and any running tools; work so far is kept.
 - **Shift+Tab** cycles the permission mode.
@@ -49,7 +53,7 @@ Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/ses
 
 ## Tools and permissions
 
-Fry has seven tools: `read`, `write`, `edit`, `grep`, `glob`, `bash` and `todo`. Search uses a bundled copy of ripgrep, so nothing extra needs installing (set `FRY_RG` to use another binary). Calls that only read run in parallel; edits to different files run together; shell commands run one at a time.
+Fry's tools are `read` (text, PDFs and notebooks), `write`, `edit`, `grep`, `glob`, `bash`, `todo`, `repo_map`, `task` (subagents), `session_search`, and, when configured, `skill`, `mcp_search` and `mcp_call`. Search uses a bundled copy of ripgrep, so nothing extra needs installing (set `FRY_RG` to use another binary). Calls that only read run in parallel; edits to different files run together; shell commands run one at a time.
 
 | Mode | Reads | Edits | Commands |
 |---|---|---|---|
@@ -73,6 +77,46 @@ With `-p`, nobody can answer an approval prompt, so calls that need one are refu
 
 Fry reads `AGENTS.md` (or `CLAUDE.md`) from `~/.config/fry/` and from the repository root down to the current folder, and sends it with the first message.
 
+## Extending Fry
+
+Fry reads the same files as Claude Code, so existing setups work unchanged. `fry extensions` (or `/extensions`) shows what was found.
+
+| What | Where | How it is used |
+|---|---|---|
+| Skills | `.fry/skills/<name>/SKILL.md`, `.claude/skills/…`, `.agents/skills/…`, and the same under `~/.config/fry`, `~/.claude`, `~/.agents` | Listed by name for the model, which loads one when it needs it; also `/name` |
+| Commands | `.fry/commands/*.md`, `.claude/commands/*.md` | `/name args`; `$ARGUMENTS` and `$1`… are filled in |
+| Agents | `.fry/agents/*.md`, `.claude/agents/*.md` | The model can hand work to them; each has its own prompt, tools and model |
+| Hooks | `hooks` in `.claude/settings.json`, `.fry/settings.json`, `~/.config/fry/config.json` | Shell commands around tool calls, prompts and stops, with Claude Code's JSON and exit-code contract |
+| MCP servers | `.mcp.json`, `mcpServers` in `~/.config/fry/config.json` | stdio and HTTP servers; their tools cost almost no prompt space until the model searches for them |
+| Workflows | `.fry/workflows/*.yaml` (or `.mjs` scripts) | Steps with their own agent, model, tools and budget; loops, parallel steps, gates; resumable |
+
+Hooks, project MCP servers and script workflows run code, so a project's own copies load only after `fry trust`. Skills, commands and agents load anywhere, because they can only ask the model to do things, and every action still goes through the permission check.
+
+A workflow looks like this:
+
+```yaml
+name: fix
+inputs:
+  bug: { type: string, required: true }
+steps:
+  - id: plan
+    agent: explore
+    model: sonnet
+    prompt: "Find the cause of: {{ inputs.bug }}"
+  - id: loop
+    loop:
+      max: 3
+      until: "{{ steps.test.ok }}"
+      steps:
+        - id: fix
+          agent: general
+          prompt: "Fix it. Plan: {{ steps.plan.output }} {{ steps.test.output }}"
+        - id: test
+          run: { tool: bash, args: { command: "npm test" } }
+```
+
+`fry workflow run fix bug="dates off by one"` runs it. Ctrl+C (or Esc in the TUI) stops it, and `fry workflow resume <run>` continues without repeating finished steps. Three workflows are built in: `plan-implement-review`, `research` and `bugfix`. The full design is in [docs/phases/phase-3-extensibility.md](docs/phases/phase-3-extensibility.md).
+
 ## Configuration
 
 `~/.config/fry/config.json` (all fields optional):
@@ -81,7 +125,7 @@ Fry reads `AGENTS.md` (or `CLAUDE.md`) from `~/.config/fry/` and from the reposi
 { "model": "sonnet", "effort": "medium", "mode": "ask", "maxSteps": 100, "cacheRetention": "short", "permissions": {} }
 ```
 
-A project's `.fry/settings.json` can add `deny` and `ask` rules. Its `allow` rules and `mode` are ignored until workspace trust arrives in Phase 2, so a cloned repository cannot grant itself access.
+A project's `.fry/settings.json` can add `deny` and `ask` rules. Its `allow` rules and `mode`, and any project hooks and MCP servers, are ignored until you run `fry trust` in that folder, so a cloned repository cannot grant itself access.
 
 Sessions are stored in `~/.local/share/fry/fry.db`. Set `FRY_HOME` to keep everything in one directory instead.
 

@@ -39,6 +39,9 @@ export function projectConversation(events: readonly LoggedEvent[], cwd = ""): C
       case "user.shell":
         notes.push(renderShell(event.command, event.output, event.exitCode));
         break;
+      case "workflow.result":
+        notes.push(renderWorkflowResult(event.name, event.runId, event.status, event.output, event.error));
+        break;
       case "user.message": {
         const text = notes.length > 0 ? `${notes.join("\n\n")}\n\n${event.text}` : event.text;
         notes = [];
@@ -61,6 +64,11 @@ export function projectConversation(events: readonly LoggedEvent[], cwd = ""): C
     }
   }
   return out;
+}
+
+function renderWorkflowResult(name: string, runId: string, status: string, output: string, error?: string): string {
+  const why = error ? `\nError: ${error}` : "";
+  return `<workflow-result name="${name}" run="${runId}" status="${status}">\nThe user ran this workflow; its result:${why}\n${output}\n</workflow-result>`;
 }
 
 function renderShell(command: string, output: string, exitCode: number | null): string {

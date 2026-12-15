@@ -1,6 +1,6 @@
 import type { EventOf, LoggedEvent, ToolCallPart } from "@fry/core";
 import { type Component, Container } from "@earendil-works/pi-tui";
-import { AssistantMessageView, ModeNoticeView, NoticeView, ShellView, TurnFooterView, turnSummary, UserMessageView } from "./components.js";
+import { AssistantMessageView, hookFeedback, ModeNoticeView, NoticeView, ShellView, TurnFooterView, turnSummary, UserMessageView } from "./components.js";
 import { modelLabel } from "./format.js";
 import type { Theme } from "./theme.js";
 import { ToolCardView } from "./tools.js";
@@ -44,8 +44,23 @@ export class TranscriptBuilder {
         if (this.model !== undefined && this.model !== event.model) this.add(new NoticeView(t, "info", `Model changed to ${modelLabel(event.model)}`));
         this.model = event.model;
         break;
-      case "user.message":
-        this.add(new UserMessageView(t, event.text));
+      case "user.message": {
+        const feedback = hookFeedback(event.text);
+        if (feedback) this.add(new NoticeView(t, "info", `${feedback.event} hook: ${feedback.text}`));
+        else this.add(new UserMessageView(t, event.text));
+        break;
+      }
+      case "workflow.result": {
+        const level = event.status === "done" ? "success" : event.status === "stopped" ? "warning" : "error";
+        const cost = event.cost > 0 ? ` · $${event.cost.toFixed(4)}` : "";
+        const head = `Workflow ${event.name} ${event.status === "done" ? "finished" : event.status}${cost} · run ${event.runId.slice(-8)}`;
+        const output = event.output.length > 1200 ? `${event.output.slice(0, 1200)}…` : event.output;
+        const body = `${event.error ? `${event.error}\n` : ""}${output}`.trim();
+        this.add(new NoticeView(t, level, body ? `${head}\n${body}` : head));
+        break;
+      }
+      case "hook.message":
+        this.add(new NoticeView(t, "warning", `${event.event} hook: ${event.text}`));
         break;
       case "assistant.message":
         this.assistantMessage(event);

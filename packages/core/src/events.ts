@@ -49,7 +49,7 @@ export type LoggedEventData =
       callId: string;
       name: string;
       decision: "allow" | "deny";
-      by: "mode" | "rule" | "user" | "floor";
+      by: "mode" | "rule" | "user" | "floor" | "hook";
       rule?: string;
       feedback?: string;
     }
@@ -58,6 +58,26 @@ export type LoggedEventData =
   | { type: "user.shell"; command: string; output: string; exitCode: number | null }
   /** A turn finished, for whatever reason. Lets every turn get a summary, even one that stopped early. */
   | { type: "turn.ended"; reason: TurnEndReason }
+  /** A workflow the user ran from this session finished; the model sees it with the next message. */
+  | { type: "workflow.result"; runId: string; name: string; status: "done" | "failed" | "stopped"; output: string; error?: string; cost: number }
+  /** Messages from hooks for the user (warnings, systemMessage). Never sent to the model. */
+  | { type: "hook.message"; event: string; text: string }
+  // ── workflow runs: sessions of their own, whose model is "workflow:<name>" ──
+  | { type: "workflow.started"; name: string; source: string; digest: string; inputs: Record<string, unknown> }
+  | {
+      type: "workflow.step";
+      /** Deterministic step path, e.g. "fix-loop[1].test" or "reviews.security". */
+      path: string;
+      status: "started" | "finished" | "failed" | "skipped";
+      output?: unknown;
+      ok?: boolean;
+      /** The child session that ran an agent step. */
+      childId?: string;
+      model?: string;
+      usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+      error?: string;
+    }
+  | { type: "workflow.finished"; status: "done" | "failed" | "stopped"; output?: unknown; error?: string }
   /** A notice from Fry itself, such as a limit being reached. Shown to the user, not the model. */
   | { type: "notice"; level: "info" | "warning" | "error"; text: string };
 
@@ -99,7 +119,7 @@ export type TransientEvent =
   | { type: "budget.warning"; sessionId: string; share: number; detail: string };
 
 /** Why a turn ended. "done" means the model answered without asking for more tools. */
-export type TurnEndReason = "done" | "interrupted" | "error" | "step-limit" | "budget" | "repeated";
+export type TurnEndReason = "done" | "interrupted" | "error" | "step-limit" | "budget" | "repeated" | "hook";
 
 /** A tool call waiting for the user's approval. */
 export interface PermissionRequest {

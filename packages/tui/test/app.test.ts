@@ -3,6 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type AnyTool,
+  type CommandInfo,
+  type SkillInfo,
+  parseWorkflow,
+  startWorkflow,
+  type WorkflowHost,
   EventLog,
   type LoggedEvent,
   type ModelInfo,
@@ -20,6 +25,7 @@ import { PiProvider } from "@fry/providers";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { Container } from "@earendil-works/pi-tui";
+import { type WorkflowLauncher } from "../src/app.js";
 import { ChatApp, PALETTE, renderTranscript, splitAttachments, Theme, ToolCardView, TranscriptBuilder, turnSummary } from "../src/index.js";
 import { CaptureTerminal } from "./capture-terminal.js";
 
@@ -337,7 +343,7 @@ function fakeTools(gate?: Gate): AnyTool[] {
   ] as AnyTool[];
 }
 
-function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: number; rows?: number } = {}) {
+function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: number; rows?: number; commands?: CommandInfo[]; skills?: SkillInfo[]; workflows?: WorkflowLauncher } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fry-tui-"));
   const provider = new ScriptedProvider();
   const log = new EventLog(":memory:");
@@ -366,6 +372,9 @@ function setupScripted(options: { mode?: PermissionMode; gate?: Gate; columns?: 
     approvalDelayMs: 0,
     newSession: (m: ModelInfo) => Session.create({ ...base, model: m }),
     openSession: (id: string, m: ModelInfo) => Session.resume(id, { ...base, model: m }),
+    ...(options.commands ? { commands: options.commands } : {}),
+    ...(options.skills ? { skills: options.skills } : {}),
+    ...(options.workflows ? { workflows: options.workflows } : {}),
   });
   return { app, session, provider, terminal, log, theme, dir };
 }
@@ -648,6 +657,116 @@ describe("ChatApp with tools", () => {
     expect(renderTranscript(theme, log.events(session.id), 100, { showThinking: () => false })).toEqual(live);
     const footer = plain(live).find((l) => l.includes("scripted ·"));
     expect(footer).toMatch(/1 tool call .* · interrupted$/);
+    app.stop();
+  });
+
+  it("runs custom commands and skills: the transcript shows what was typed, the model gets the expansion", async () => {
+    const commands: CommandInfo[] = [
+      { name: "fix-issue", description: "Fix an issue", body: "Fix issue #$ARGUMENTS and read @notes.txt.", source: { scope: "project", origin: "claude", file: "/x/fix-issue.md" } },
+    ];
+    const skills: SkillInfo[] = [{ name: "greet", description: "Greets people", dir: "/s/greet", source: { scope: "user", origin: "fry", file: "/s/greet/SKILL.md" } }];
+    const { app, session, provider, terminal, log, theme, dir } = setupScripted({ commands, skills });
+    writeFileSync(join(dir, "notes.txt"), "remember\n");
+    provider.queue({ text: "On it." }, { text: "Ahoy." });
+    void app.run();
+    let done = idle(session);
+    app.submit("/fix-issue 42");
+    await done;
+    done = idle(session);
+    app.submit("/greet Sam");
+    await done;
+    await settle(terminal);
+    const messages = session.events().flatMap((e) => (e.type === "user.message" ? [e.text] : []));
+    expect(messages[0]).toBe('/fix-issue 42\n\n<command-expansion name="fix-issue">\nFix issue #42 and read @notes.txt.\n</command-expansion>\n\n<file path="notes.txt">\nremember\n</file>');
+    expect(messages[1]).toBe('/greet Sam\n\n<command-expansion name="greet">\nUse the greet skill.\n\nSam\n</command-expansion>');
+    const screen = screenText(terminal);
+    expect(screen).toContain("› /fix-issue 42");
+    expect(screen).toContain("⎿ notes.txt · 1 line");
+    expect(screen).not.toContain("command-expansion");
+    expect(renderTranscript(theme, log.events(session.id), 100, { showThinking: () => false })).toEqual(app.transcriptLines(100));
+    app.submit("/nope");
+    await settle(terminal);
+    expect(screenText(terminal)).toContain("Unknown command /nope");
+    app.stop();
+  });
+
+  it("runs a workflow with a live step list, asks at its gate, and adds the result to the conversation", async () => {
+    let host: WorkflowHost | undefined;
+    const yaml = [
+      "name: demo",
+      "inputs:",
+      "  topic: { type: string }",
+      "steps:",
+      "  - id: plan",
+      "    agent: general",
+      "    prompt: Plan {{ inputs.topic }}",
+      "  - id: ok",
+      "    gate: { approval: Ship the plan? }",
+      "  - id: check",
+      "    run: { tool: read, args: { path: src/a.ts } }",
+    ].join("\n");
+    const launcher: WorkflowLauncher = {
+      list: () => [{ name: "demo", description: "A demo", kind: "yaml" }],
+      start: async (target, inputs) => {
+        if (target !== "demo") throw new Error(`No workflow called "${target}".`);
+        return { run: startWorkflow(parseWorkflow(yaml, "/demo.yaml"), host!, { inputs }), name: "demo" };
+      },
+    };
+    const { app, session, provider, terminal, log, theme, dir } = setupScripted({ workflows: launcher, mode: "full" });
+    host = {
+      log,
+      cwd: dir,
+      base: { provider, version: "test", instructions: false, spillRoot: join(dir, ".spill"), snapshot: () => ({ cwd: dir }) },
+      defaultModel: SCRIPTED,
+      resolveModel: () => SCRIPTED,
+      tools: fakeTools(),
+      agents: [],
+      mode: "full",
+    };
+    provider.queue({ text: "Plan: do it." });
+    void app.run();
+    app.submit("/workflow");
+    await settle(terminal);
+    expect(screenText(terminal)).toContain("demo");
+
+    const asked = new Promise<void>((resolve) => {
+      const timer = setInterval(() => {
+        if (terminal.visible().join("\n").includes("Ship the plan?")) {
+          clearInterval(timer);
+          resolve();
+        }
+      }, 10);
+    });
+    app.submit("/workflow demo topic=cats");
+    await asked;
+    await settle(terminal);
+    let visible = terminal.visible().join("\n");
+    expect(visible).toContain("Workflow demo");
+    expect(visible).toMatch(/✓ plan/);
+    expect(provider.requests.at(-1)?.messages.at(-1)).toMatchObject({ role: "user" });
+
+    const result = next(session, "workflow.result");
+    terminal.input("\r");
+    const logged = await result;
+    await settle(terminal);
+    expect(logged).toMatchObject({ name: "demo", status: "done" });
+    visible = terminal.visible().join("\n");
+    expect(visible).toContain("Workflow demo finished");
+    expect(visible).not.toContain("esc to stop");
+    // The /workflow listing is a UI notice and is not logged; the result is, so a replay shows it.
+    const replayed = plain(renderTranscript(theme, log.events(session.id), 100, { showThinking: () => false }));
+    expect(replayed.some((l) => l.includes("Workflow demo finished"))).toBe(true);
+
+    // The model sees the result with the next message.
+    provider.queue({ text: "Seen." });
+    const done = idle(session);
+    app.submit("what happened?");
+    await done;
+    const sent = JSON.stringify(provider.requests.at(-1)?.messages.at(-1));
+    expect(sent).toContain("workflow-result name=\\\"demo\\\"");
+    app.submit("/workflow nope");
+    await settle(terminal);
+    expect(screenText(terminal)).toContain('No workflow called "nope"');
     app.stop();
   });
 

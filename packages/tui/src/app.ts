@@ -1,8 +1,10 @@
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
+  type CommandInfo,
   type Effort,
   type EventLog,
+  expandCommand,
   type LoggedEvent,
   type ModelInfo,
   type ModelProvider,
@@ -12,7 +14,12 @@ import {
   type PermissionRequest,
   type Session,
   type SessionEvent,
+  type SkillInfo,
   shortId,
+  skillCommandText,
+  splitWords,
+  type WorkflowEvent,
+  type WorkflowRun,
 } from "@fry/core";
 import { CONTEXT_COMMANDS, runContextCommand } from "./context-commands.js";
 import {
@@ -36,6 +43,7 @@ import { formatCost, formatPercent, formatTokens, modelLabel, relativeTime, shor
 import { Theme } from "./theme.js";
 import { TodoPanel, todoLine } from "./todos.js";
 import { TranscriptBuilder } from "./transcript.js";
+import { WorkflowPanel } from "./workflow.js";
 
 export interface ChatAppOptions {
   terminal: Terminal;
@@ -53,6 +61,21 @@ export interface ChatAppOptions {
   theme?: Theme;
   /** Keys that would approve a tool call are ignored this long after the prompt appears. */
   approvalDelayMs?: number;
+  /** Prompt templates run as /name (from .fry/commands, .claude/commands and built-ins). */
+  commands?: readonly CommandInfo[];
+  /** Skills the user can start as /name. */
+  skills?: readonly SkillInfo[];
+  /** Text for /extensions: what was loaded, from where, and what was skipped. */
+  extensionsReport?: () => string;
+  /** Workflows the user can run with /workflow. */
+  workflows?: WorkflowLauncher;
+}
+
+/** What the TUI needs to list and start workflows; the CLI builds it from the session's options. */
+export interface WorkflowLauncher {
+  list(): { name: string; description?: string; kind: string }[];
+  /** Start a workflow by name, or resume a run by id. Throws with a readable message on bad input. */
+  start(target: string, inputs: Record<string, unknown>, opts: { resume: boolean; session: Session }): Promise<{ run: WorkflowRun; name: string }>;
 }
 
 /** What /init asks the model to do. */
@@ -71,6 +94,8 @@ const COMMANDS = [
   { name: "todos", description: "Show the task list" },
   { name: "init", description: "Write an AGENTS.md describing this project" },
   { name: "thinking", description: "Show or hide the model's thinking" },
+  { name: "extensions", description: "Skills, commands, agents, hooks and MCP servers that were loaded" },
+  { name: "workflow", description: "Run a workflow: /workflow <name> key=value …, or list them", argumentHint: "<name> [key=value …]" },
   { name: "exit", description: "Quit Fry" },
   ...CONTEXT_COMMANDS,
 ];
@@ -84,6 +109,8 @@ export class ChatApp {
   private readonly transcript = new Container();
   private readonly working: WorkingIndicator;
   private readonly todos: TodoPanel;
+  private readonly workflowPanel: WorkflowPanel;
+  private workflow?: { run: WorkflowRun; name: string; off: () => void };
   /** Holds the editor, or the approval panel while a tool call waits for approval. */
   private readonly inputSlot = new Container();
   private readonly editor: Editor;
@@ -113,13 +140,14 @@ export class ChatApp {
     });
     this.working = new WorkingIndicator(this.theme);
     this.todos = new TodoPanel(this.theme);
+    this.workflowPanel = new WorkflowPanel(this.theme);
     this.status = new StatusBar(this.theme);
     this.builder = this.newBuilder();
     this.editor = new Editor(this.tui, {
       borderColor: (s) => this.theme.fg("faint", s),
       selectList: this.theme.selectList(),
     }, { paddingX: 1 });
-    this.editor.setAutocompleteProvider(new CombinedAutocompleteProvider(COMMANDS, opts.cwd));
+    this.editor.setAutocompleteProvider(new CombinedAutocompleteProvider(this.allCommands(), opts.cwd));
     this.editor.onSubmit = (text) => this.submit(text);
     this.approval = new ApprovalPanel(this.theme, { armDelayMs: opts.approvalDelayMs ?? 300 });
     this.approval.onDecision = (callId, answer) => this.decide(callId, answer);
@@ -129,10 +157,16 @@ export class ChatApp {
     this.tui.addChild(this.transcript);
     this.tui.addChild(this.working);
     this.tui.addChild(this.todos);
+    this.tui.addChild(this.workflowPanel);
     this.tui.addChild(this.inputSlot);
     this.tui.addChild(this.status);
     this.tui.setFocus(this.editor);
     this.tui.addInputListener((data) => this.handleKey(data));
+  }
+
+  /** Show a note in the transcript, e.g. from an MCP server that failed to start. Not logged. */
+  showNotice(level: NoticeLevel, text: string): void {
+    this.notice(level, text);
   }
 
   /** Number of full-screen redraws so far; differential frames do not count. */
@@ -176,7 +210,36 @@ export class ChatApp {
     void this.session.prompt(message);
   }
 
+  /** Built-in commands, then the user's commands and skills that do not clash with them. */
+  private allCommands(): { name: string; description: string; argumentHint?: string }[] {
+    const taken = new Set(COMMANDS.map((c) => c.name));
+    const out: { name: string; description: string; argumentHint?: string }[] = [...COMMANDS];
+    for (const c of this.opts.commands ?? []) {
+      if (taken.has(c.name)) continue;
+      taken.add(c.name);
+      out.push({ name: c.name, description: c.description ?? "Custom command", ...(c.argumentHint ? { argumentHint: c.argumentHint } : {}) });
+    }
+    for (const s of this.opts.skills ?? []) {
+      if (taken.has(s.name)) continue;
+      taken.add(s.name);
+      out.push({ name: s.name, description: `Skill: ${s.description.slice(0, 80)}` });
+    }
+    return out;
+  }
+
+  /**
+   * Send a command or skill prompt. The transcript shows what was typed; the model also gets
+   * the expansion, and any @files the expansion names.
+   */
+  private sendExpanded(typed: string, name: string, expanded: string): void {
+    const { text: withFiles, read } = this.withAttachments(expanded);
+    const files = withFiles.slice(expanded.length);
+    this.session.markRead(read);
+    void this.session.prompt(`${typed}\n\n<command-expansion name="${name}">\n${expanded}\n</command-expansion>${files}`);
+  }
+
   stop(): void {
+    this.workflow?.run.abort();
     this.stopTicker();
     this.unsubscribe?.();
     this.session.close();
@@ -264,10 +327,13 @@ export class ChatApp {
         this.working.setQueued(this.queuedTexts());
         break;
       case "turn.idle":
-        this.working.stop();
-        this.stopTicker();
-        if (this.approvals.length > 0) {
-          this.approvals = [];
+        if (!this.workflow) {
+          this.working.stop();
+          this.stopTicker();
+        }
+        // Approvals of a running workflow outlive the chat turn.
+        if (this.approvals.some((r) => !this.isWorkflowApproval(r.callId))) {
+          this.approvals = this.approvals.filter((r) => this.isWorkflowApproval(r.callId));
           this.syncInput();
         }
         this.updateTodos();
@@ -311,6 +377,7 @@ export class ChatApp {
     this.ticker = setInterval(() => {
       this.working.tick();
       this.builder.tick(this.transcriptView());
+      this.workflowPanel.tick();
       this.tui.requestRender();
     }, 80);
   }
@@ -318,7 +385,7 @@ export class ChatApp {
   /** The terminal width, and how many transcript lines fit on screen above the live area. */
   private transcriptView(): { width: number; rows: number } {
     const { columns: width, rows } = this.tui.terminal;
-    const below = [this.working, this.todos, this.inputSlot, this.status].reduce((n, c) => n + c.render(width).length, 0);
+    const below = [this.working, this.todos, this.workflowPanel, this.inputSlot, this.status].reduce((n, c) => n + c.render(width).length, 0);
     return { width, rows: Math.max(0, rows - below) };
   }
 
@@ -358,8 +425,84 @@ export class ChatApp {
   // ── approvals ──────────────────────────────────────────────────
 
   private decide(callId: string, answer: ApprovalAnswer): void {
-    this.session.respond(callId, answer);
+    if (this.isWorkflowApproval(callId)) this.workflow!.run.respond(callId, answer);
+    else this.session.respond(callId, answer);
     this.removeApproval(callId);
+  }
+
+  private isWorkflowApproval(callId: string): boolean {
+    return this.workflow?.run.pendingApprovals().some((r) => r.callId === callId) ?? false;
+  }
+
+  // ── workflows ──────────────────────────────────────────────────
+
+  private async workflowCommand(arg: string): Promise<void> {
+    const launcher = this.opts.workflows;
+    if (!launcher) return this.notice("warning", "Workflows are not available here.");
+    if (!arg) {
+      const rows = launcher.list().map((w) => `${this.theme.fg("accent", w.name.padEnd(22))} ${this.theme.fg("muted", w.description ?? "")}${w.kind === "builtin" ? this.theme.fg("faint", " (built-in)") : ""}`);
+      return this.notice("info", ["Run one with /workflow <name> key=value …, or /workflow resume <run-id>.", ...rows].join("\n"));
+    }
+    if (this.workflow) return this.notice("warning", `Workflow ${this.workflow.name} is still running. Press esc to stop it first.`);
+    const words = splitWords(arg);
+    const resume = words[0] === "resume";
+    const target = resume ? words[1] : words[0];
+    if (!target) return this.notice("warning", "Usage: /workflow resume <run-id>");
+    const inputs: Record<string, unknown> = {};
+    for (const word of words.slice(resume ? 2 : 1)) {
+      const eq = word.indexOf("=");
+      if (eq <= 0) return this.notice("warning", `Inputs are key=value; "${word}" is not.`);
+      inputs[word.slice(0, eq)] = word.slice(eq + 1);
+    }
+    let started: { run: WorkflowRun; name: string };
+    try {
+      started = await launcher.start(target, inputs, { resume, session: this.session });
+    } catch (error) {
+      return this.notice("warning", error instanceof Error ? error.message : String(error));
+    }
+    const { run, name } = started;
+    this.workflowPanel.start(name);
+    if (!this.working.running) this.working.start();
+    this.startTicker();
+    const off = run.subscribe((event) => this.onWorkflowEvent(event));
+    this.workflow = { run, name, off };
+    this.tui.requestRender();
+  }
+
+  private onWorkflowEvent(event: WorkflowEvent): void {
+    switch (event.type) {
+      case "permission.requested":
+        if (!this.approvals.some((r) => r.callId === event.request.callId)) this.approvals.push(event.request);
+        this.syncInput();
+        break;
+      case "permission.resolved":
+        this.removeApproval(event.callId);
+        break;
+      case "warning":
+        this.notice("warning", event.text);
+        break;
+      case "run.finished": {
+        const wf = this.workflow;
+        if (!wf) break;
+        wf.off();
+        this.workflow = undefined;
+        this.workflowPanel.finish(event.result);
+        const r = event.result;
+        const output = typeof r.output === "string" ? r.output : r.output === undefined ? "" : JSON.stringify(r.output, null, 2);
+        this.session.recordWorkflowResult({ runId: r.runId, name: wf.name, status: r.status, output, ...(r.error ? { error: r.error } : {}), cost: r.cost });
+        const pending = new Set(wf.run.pendingApprovals().map((p) => p.callId));
+        this.approvals = this.approvals.filter((a) => !pending.has(a.callId));
+        this.syncInput();
+        if (!this.session.busy) {
+          this.working.stop();
+          this.stopTicker();
+        }
+        break;
+      }
+      default:
+        this.workflowPanel.apply(event);
+    }
+    this.tui.requestRender();
   }
 
   private removeApproval(callId: string): void {
@@ -454,6 +597,10 @@ export class ChatApp {
         this.session.abort();
         return { consume: true };
       }
+      if (this.workflow) {
+        this.workflow.run.abort();
+        return { consume: true };
+      }
       return undefined;
     }
     if (matchesKey(data, Key.ctrl("c"))) {
@@ -483,7 +630,7 @@ export class ChatApp {
     const arg = rest.join(" ").trim();
     switch (name) {
       case "help":
-        return this.notice("info", helpText(this.theme));
+        return this.notice("info", helpText(this.theme, this.opts.commands, this.opts.skills));
       case "exit":
       case "quit":
         return this.stop();
@@ -512,11 +659,22 @@ export class ChatApp {
       case "init":
         void this.session.prompt(INIT_PROMPT);
         return;
+      case "workflow":
+      case "workflows":
+        return this.workflowCommand(arg);
+      case "extensions":
+        return this.notice("info", this.opts.extensionsReport?.() ?? "No extensions loaded.");
       default: {
-        if (!CONTEXT_COMMANDS.some((c) => c.name === name)) return this.notice("warning", `Unknown command /${name}. Type /help for the list.`);
-        const out = await runContextCommand(this.session, name, arg, this.theme);
-        if (out) this.notice(out.level, out.text);
-        return;
+        if (CONTEXT_COMMANDS.some((c) => c.name === name)) {
+          const out = await runContextCommand(this.session, name, arg, this.theme);
+          if (out) this.notice(out.level, out.text);
+          return;
+        }
+        const custom = this.opts.commands?.find((c) => c.name === name);
+        if (custom) return this.sendExpanded(line.trim(), name, expandCommand(custom, arg));
+        const skill = this.opts.skills?.find((s) => s.name === name);
+        if (skill) return this.sendExpanded(line.trim(), name, skillCommandText(skill, arg));
+        return this.notice("warning", `Unknown command /${name}. Type /help for the list.`);
       }
     }
   }
@@ -646,8 +804,13 @@ export class ChatApp {
   }
 }
 
-function helpText(t: Theme): string {
+function helpText(t: Theme, custom: readonly CommandInfo[] = [], skills: readonly SkillInfo[] = []): string {
   const rows = COMMANDS.map((c) => `${t.fg("accent", `/${c.name}`.padEnd(11))} ${c.description}`);
+  const extra = [
+    ...custom.map((c) => `${t.fg("accent", `/${c.name}`.padEnd(11))} ${c.description ?? ""}${c.source.scope === "builtin" ? "" : t.fg("faint", ` (${c.source.scope})`)}`),
+    ...skills.map((s) => `${t.fg("accent", `/${s.name}`.padEnd(11))} ${t.fg("muted", "skill:")} ${s.description.slice(0, 90)}`),
+  ];
+  if (extra.length > 0) rows.push("", t.bold("Your commands and skills"), ...extra);
   return [
     t.bold("Commands"),
     ...rows,

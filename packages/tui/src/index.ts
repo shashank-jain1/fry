@@ -1,4 +1,5 @@
-export { ChatApp, type ChatAppOptions } from "./app.js";
+export { ChatApp, type ChatAppOptions, type WorkflowLauncher } from "./app.js";
+export { WorkflowPanel } from "./workflow.js";
 export { type ApprovalAnswer, ApprovalPanel, type ApprovalPanelOptions } from "./approval.js";
 export { Banner, type BannerInfo } from "./banner.js";
 export * from "./components.js";

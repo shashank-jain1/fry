@@ -46,7 +46,11 @@ export interface Attachment {
  * Split a logged user message into what the user typed and the files attached with `@path`,
  * so the transcript shows the message as typed.
  */
-export function splitAttachments(text: string): { text: string; files: Attachment[] } {
+export function splitAttachments(full: string): { text: string; files: Attachment[] } {
+  // Context added by hooks goes to the model only; the transcript shows what was typed.
+  const text = full
+    .replace(/\n\n<hook-context>\n[\s\S]*\n<\/hook-context>$/, "")
+    .replace(/\n\n<command-expansion name="[^"]*">\n[\s\S]*?\n<\/command-expansion>/, "");
   const start = text.indexOf(ATTACHMENT_START);
   if (start < 0) return { text, files: [] };
   const files: Attachment[] = [];
@@ -57,6 +61,12 @@ export function splitAttachments(text: string): { text: string; files: Attachmen
     files.push({ path: m[1]!.replace(/&quot;/g, '"'), lines: m[2] ? m[2].split("\n").length : 0 });
   }
   return { text: text.slice(0, start), files };
+}
+
+/** A Stop hook's reason for sending the model back to work, logged as a user message. */
+export function hookFeedback(text: string): { event: string; text: string } | undefined {
+  const m = /^<hook-feedback event="([^"]+)">\n([\s\S]*)\n<\/hook-feedback>$/.exec(text);
+  return m ? { event: m[1]!, text: m[2]! } : undefined;
 }
 
 export class UserMessageView extends Cached {

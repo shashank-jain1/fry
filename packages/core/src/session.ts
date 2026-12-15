@@ -8,6 +8,7 @@ import type { EventLog } from "./log.js";
 import { checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "./permissions.js";
 import { lastSnapshot, projectConversation, type SessionStats, sessionStats } from "./projection.js";
 import { SYSTEM_PROMPT } from "./prompt.js";
+import { type AgentDefinition, type HookOutcome, type HookPayload, type HookRunner, NO_HOOKS } from "./extensions/types.js";
 import {
   type Effort,
   type ModelInfo,
@@ -44,6 +45,7 @@ import {
   type TodoItem,
   type ToolContext,
   ToolError,
+  type ToolOutput,
   type ToolSessionState,
 } from "./tools/types.js";
 import { coerceArgs, validateArgs } from "./tools/validate.js";
@@ -81,7 +83,13 @@ export interface SessionOptions {
   /** Workspace snapshots for undo and rewind. */
   checkpoints?: CheckpointStore;
   /** Set for subagents: they cannot start their own. */
-  subagent?: { parentId: string; agent: "explore" | "general"; forkUpto?: number };
+  subagent?: { parentId: string; agent: string; forkUpto?: number };
+  /** Appended to the system prompt under "# Agent instructions" (custom agents, workflow steps). */
+  systemPromptAppend?: string;
+  /** Custom agents the task tool can start, besides explore and general. */
+  agents?: AgentDefinition[];
+  /** Shell hooks with the Claude Code contract. */
+  hooks?: HookRunner;
   /** How often to look for finished background jobs, in ms; 0 turns it off. */
   jobPollMs?: number;
   /** OS sandbox for shell commands. Off when absent or `enabled: false`; never used in full mode. */
@@ -117,7 +125,7 @@ type Listener = (event: SessionEvent) => void;
 
 interface Decision {
   allow: boolean;
-  by: "mode" | "rule" | "user" | "floor";
+  by: "mode" | "rule" | "user" | "floor" | "hook";
   rule?: string;
   reason?: string;
   feedback?: string;
@@ -161,6 +169,9 @@ export class Session {
   private queue: string[] = [];
   private controller: AbortController | undefined;
   private shellController: AbortController | undefined;
+  private sessionStartRan = false;
+  /** Set by a PostToolUse hook answering `continue: false`; ends the turn after this step. */
+  private hookStop: string | undefined;
   private running: Promise<void> | undefined;
   private readonly tools: AnyTool[];
   private readonly toolsByName: Map<string, AnyTool>;
@@ -188,7 +199,7 @@ export class Session {
     this.opts = opts;
     this.modelInfo = opts.model;
     this.permissionMode = mode;
-    this.tools = [...(opts.tools ?? builtinTools())].sort((a, b) => a.name.localeCompare(b.name));
+    this.tools = [...(opts.tools ?? builtinTools({ ...(opts.agents ? { agents: opts.agents } : {}) }))].sort((a, b) => a.name.localeCompare(b.name));
     this.toolsByName = new Map(this.tools.map((t) => [t.name, t]));
     this.schemas = toolSchemas(this.tools);
     this.state = createToolState(opts.cwd, join(opts.spillRoot ?? join(tmpdir(), "fry-spill"), id));
@@ -279,6 +290,25 @@ export class Session {
   setEffort(effort: Effort | undefined): void {
     if (effort) this.opts.effort = effort;
     else delete this.opts.effort;
+  }
+
+  /** The system prompt: fixed for the life of the session. */
+  private get systemText(): string {
+    const base = this.opts.systemPrompt ?? SYSTEM_PROMPT;
+    return this.opts.systemPromptAppend ? `${base}\n\n# Agent instructions\n\n${this.opts.systemPromptAppend.trim()}` : base;
+  }
+
+  private get hooks(): HookRunner {
+    return this.opts.hooks ?? NO_HOOKS;
+  }
+
+  private hookPayload(extra: Partial<HookPayload> = {}): HookPayload {
+    return { sessionId: this.id, cwd: this.opts.cwd, mode: this.permissionMode, ...extra };
+  }
+
+  /** Show hook messages to the user; they are logged so a replay shows them too. */
+  private hookMessages(event: string, outcome: HookOutcome): void {
+    for (const text of outcome.messages) if (text.trim()) this.record({ type: "hook.message", event, text: text.trim() });
   }
 
   get mode(): PermissionMode {
@@ -433,6 +463,11 @@ export class Session {
     this.record({ type: "user.shell", command: trimmed, output: this.redactor.redact(output), exitCode });
   }
 
+  /** Record a finished workflow run, so the model sees its result with the next message. */
+  recordWorkflowResult(result: { runId: string; name: string; status: "done" | "failed" | "stopped"; output: string; error?: string; cost: number }): void {
+    this.record({ type: "workflow.result", ...result, output: this.redactor.redact(result.output) });
+  }
+
   /** Whether a "!" command is running. */
   get shellRunning(): boolean {
     return this.shellController !== undefined;
@@ -470,9 +505,27 @@ export class Session {
     } else {
       this.recordInstructionChanges(before);
     }
+    // Hooks: SessionStart once per session object, then UserPromptSubmit for every prompt.
+    const hookContext: string[] = [];
+    if (!this.sessionStartRan && this.hooks.has("SessionStart")) {
+      this.sessionStartRan = true;
+      const started = await this.hooks.run("SessionStart", this.hookPayload({ source: before.some((e) => e.type === "user.message") ? "resume" : "startup" }));
+      this.hookMessages("SessionStart", started);
+      if (started.context) hookContext.push(started.context);
+    }
+    if (this.hooks.has("UserPromptSubmit")) {
+      const submitted = await this.hooks.run("UserPromptSubmit", this.hookPayload({ prompt: text }));
+      this.hookMessages("UserPromptSubmit", submitted);
+      const refused = submitted.block ?? submitted.stop;
+      if (refused !== undefined) {
+        this.record({ type: "notice", level: "warning", text: `A hook blocked this message: ${refused || "no reason given"}` });
+        return;
+      }
+      if (submitted.context) hookContext.push(submitted.context);
+    }
     await this.checkpointChain;
     await this.checkpoint("before turn");
-    this.record({ type: "user.message", text });
+    this.record({ type: "user.message", text: hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text });
     if (isFirst) {
       log.setTitle(this.id, titleFrom(text));
       void this.writeTitle(text);
@@ -483,6 +536,7 @@ export class Session {
     this.repeats.clear();
     const maxSteps = this.opts.subagent ? Math.min(this.opts.maxSteps ?? SUBAGENT_STEPS, SUBAGENT_STEPS) : (this.opts.maxSteps ?? DEFAULT_MAX_STEPS);
     let retriedOverflow = false;
+    let stopHookContinued = false;
     let reason: TurnEndReason = "done";
     try {
       for (let step = 1; ; step++) {
@@ -515,9 +569,26 @@ export class Session {
           reason = "error";
           break;
         }
+        if (this.hookStop !== undefined) {
+          this.record({ type: "notice", level: "warning", text: `A hook stopped the turn: ${this.hookStop || "no reason given"}` });
+          this.hookStop = undefined;
+          reason = "hook";
+          break;
+        }
         if (outcome.calls.length === 0) {
           if (outcome.stopReason === "length") {
             this.record({ type: "notice", level: "warning", text: 'The reply hit the output limit. Say "continue" for the rest.' });
+          }
+          // A Stop hook may send the model back to work, once per turn so it cannot loop forever.
+          const stopEvent = this.opts.subagent ? "SubagentStop" : "Stop";
+          if (outcome.stopReason === "stop" && this.hooks.has(stopEvent)) {
+            const stopped = await this.hooks.run(stopEvent, this.hookPayload({ stopActive: stopHookContinued }), controller.signal);
+            this.hookMessages(stopEvent, stopped);
+            if (stopped.block && !stopHookContinued && !controller.signal.aborted) {
+              stopHookContinued = true;
+              this.record({ type: "user.message", text: hookFeedbackBlock(stopEvent, stopped.block) });
+              continue;
+            }
           }
           break;
         }
@@ -548,7 +619,7 @@ export class Session {
     try {
       const stream = provider.stream({
         model,
-        system: this.opts.systemPrompt ?? SYSTEM_PROMPT,
+        system: this.systemText,
         messages: conversationFor(log, this.id, this.opts.cwd),
         tools: this.schemas,
         sessionId: this.id,
@@ -609,7 +680,7 @@ export class Session {
       durationMs: Math.round(performance.now() - started),
       ...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
       ...(thinkingStart !== undefined ? { thinkingMs: thinkingMs ?? Math.round(performance.now() - thinkingStart) } : {}),
-      request: requestFingerprint(this.opts.systemPrompt ?? SYSTEM_PROMPT, this.schemas),
+      request: requestFingerprint(this.systemText, this.schemas),
     });
 
     // Commit results in the order the model made the calls.
@@ -679,16 +750,18 @@ export class Session {
       return fail(error instanceof Error ? error.message : String(error));
     }
 
+    // An MCP tool marked read-only is judged as a read; the OS sandbox does not contain MCP servers.
+    const isMcp = tool.name === "mcp_call";
     const input: PermissionInput = {
       tool: tool.name,
-      kind: tool.kind,
+      kind: isMcp ? (action.schedule ?? tool.kind) : tool.kind,
       subject: action.subject,
       paths: action.paths,
       root: this.opts.cwd,
-      ...(tool.kind === "exec" && this.sandboxActive() ? (action.escapesSandbox ? { escapesSandbox: true } : { sandboxed: true }) : {}),
+      ...(tool.kind === "exec" && !isMcp && this.sandboxActive() ? (action.escapesSandbox ? { escapesSandbox: true } : { sandboxed: true }) : {}),
     };
-    const verdict = checkPermission(input, this.permissionMode, this.effectiveRules());
-    const gate: Promise<Decision> =
+    const checked = checkPermission(input, this.permissionMode, this.effectiveRules());
+    const fromVerdict = (verdict: typeof checked): Promise<Decision> =>
       verdict.decision === "ask"
         ? this.requestApproval(call, tool, args, action, input, signal)
         : Promise.resolve({
@@ -696,6 +769,18 @@ export class Session {
             by: verdict.by,
             ...(verdict.rule ? { rule: verdict.rule } : {}),
             ...(verdict.reason ? { reason: verdict.reason } : {}),
+          });
+    // A PreToolUse hook adjusts the check's answer, but never loosens a denial (floor, deny rule, plan mode).
+    const gate: Promise<Decision> =
+      checked.decision === "deny" || !this.hooks.has("PreToolUse")
+        ? fromVerdict(checked)
+        : this.hooks.run("PreToolUse", this.hookPayload({ tool: { name: tool.name, args } }), signal).then((hook): Promise<Decision> => {
+            this.hookMessages("PreToolUse", hook);
+            if (hook.stop !== undefined) this.hookStop = hook.stop;
+            if (hook.decision === "deny") return Promise.resolve({ allow: false, by: "hook", reason: hook.reason ? `A hook blocked this call: ${hook.reason}` : "A hook blocked this call." });
+            if (hook.decision === "ask") return fromVerdict({ decision: "ask", by: "mode" });
+            if (hook.decision === "allow" && checked.decision === "ask") return Promise.resolve({ allow: true, by: "hook" });
+            return fromVerdict(checked);
           });
 
     return scheduler
@@ -713,8 +798,9 @@ export class Session {
             signal,
             progress: (text) => this.emit({ type: "tool.progress", sessionId: this.id, callId: call.id, text }),
           });
+          const feedback = await this.postToolHooks(tool.name, args, out, signal);
           return {
-            content: this.redactor.redact(out.content),
+            content: this.redactor.redact(feedback ? `${out.content}\n\n${feedback}` : out.content),
             ...(out.details ? { details: out.details } : {}),
             isError: out.isError ?? false,
             durationMs: Math.round(performance.now() - t0),
@@ -732,6 +818,17 @@ export class Session {
         }
       })
       .catch((error: unknown) => ({ content: `Internal error: ${String(error)}`, isError: true, durationMs: 0 }));
+  }
+
+  /** PostToolUse hooks: their feedback is appended to the result, so the log holds what the model saw. */
+  private async postToolHooks(name: string, args: Record<string, unknown>, out: ToolOutput, signal: AbortSignal): Promise<string | undefined> {
+    if (!this.hooks.has("PostToolUse")) return undefined;
+    const result = { content: out.content, isError: out.isError ?? false, ...(out.details ? { details: out.details } : {}) };
+    const hook = await this.hooks.run("PostToolUse", this.hookPayload({ tool: { name, args, result } }), signal);
+    this.hookMessages("PostToolUse", hook);
+    if (hook.stop !== undefined) this.hookStop = hook.stop;
+    const notes = [hook.block, hook.context].filter((t): t is string => Boolean(t?.trim()));
+    return notes.length > 0 ? notes.map((t) => `[hook] ${t.trim()}`).join("\n") : undefined;
   }
 
   private async requestApproval(
@@ -768,6 +865,9 @@ export class Session {
       });
       signal.addEventListener("abort", onAbort, { once: true });
       this.emit({ type: "permission.requested", sessionId: this.id, request });
+      if (this.hooks.has("Notification")) {
+        void this.hooks.run("Notification", this.hookPayload({ message: `Fry needs your permission: ${request.title}` })).catch(() => {});
+      }
     });
   }
 
@@ -782,7 +882,7 @@ export class Session {
   // ── context management ─────────────────────────────────────────
 
   private fixedTokens(): number {
-    return estimateTextTokens(this.opts.systemPrompt ?? SYSTEM_PROMPT) + estimateTextTokens(JSON.stringify(this.schemas));
+    return estimateTextTokens(this.systemText) + estimateTextTokens(JSON.stringify(this.schemas));
   }
 
   /** Tokens the next request will hold, by the same rules the thresholds use. */
@@ -829,7 +929,7 @@ export class Session {
     return writeSummary({
       provider: this.opts.provider,
       model: this.summaryModel(),
-      system: this.opts.systemPrompt ?? SYSTEM_PROMPT,
+      system: this.systemText,
       tools: this.schemas,
       messages: conversationFor(this.opts.log, this.id, this.opts.cwd),
       sessionId: this.id,
@@ -860,6 +960,9 @@ export class Session {
     const events = this.events();
     const usable = usableWindow(this.modelInfo);
     const tokensBefore = contextSize(events, this.fixedTokens(), cwd);
+    if (this.hooks.has("PreCompact")) {
+      this.hookMessages("PreCompact", await this.hooks.run("PreCompact", this.hookPayload({ source: opts.trigger === "manual" ? "manual" : "auto" }), opts.signal));
+    }
     this.emit({ type: "context.working", sessionId: this.id, what: "compacting" });
 
     let summary: SummaryResult | undefined;
@@ -998,7 +1101,7 @@ export class Session {
     return {
       usable,
       size,
-      system: estimateTextTokens(this.opts.systemPrompt ?? SYSTEM_PROMPT),
+      system: estimateTextTokens(this.systemText),
       tools: estimateTextTokens(JSON.stringify(this.schemas)),
       conversation,
       free: Math.max(usable - size, 0),
@@ -1276,21 +1379,31 @@ export class Session {
     const parentId = this.id;
     const forkUpto = req.fork ? (this.events().at(-1)?.seq ?? 0) : undefined;
     const remaining = this.opts.budget?.usd !== undefined ? Math.max(this.opts.budget.usd - this.stats().total.cost, 0) : undefined;
-    const { mode: _mode, subagent: _sub, budget: _budget, checkpoints: _cp, ...base } = this.opts;
+    const { mode: _mode, subagent: _sub, budget: _budget, checkpoints: _cp, systemPromptAppend: _append, ...base } = this.opts;
+    const custom = req.agent === "explore" || req.agent === "general" ? undefined : this.opts.agents?.find((a) => a.name === req.agent);
+    if (req.agent !== "explore" && req.agent !== "general" && !custom) {
+      const known = ["explore", "general", ...(this.opts.agents ?? []).map((a) => a.name)];
+      return { childId: "", text: `There is no agent called "${req.agent}". Available: ${known.join(", ")}.`, incomplete: true, steps: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } };
+    }
     // Same system prompt and tools as the parent, so a fork's first request reuses the parent's cache.
-    // Explore agents are held to reading by plan mode, not by a smaller tool list.
+    // Explore agents are held to reading by plan mode, not by a smaller tool list. Custom agents
+    // get their own prompt, tools and model, and never a mode wider than the parent's.
+    const tools = custom ? this.tools.filter((t) => t.name !== "task" && (!custom.tools || custom.tools.includes(t.name))) : this.tools;
+    const model = (custom?.model && this.opts.provider.resolveModel(custom.model)) || this.modelInfo;
+    const mode = req.agent === "explore" ? "plan" : custom?.mode ? narrowerMode(custom.mode, this.permissionMode) : this.permissionMode;
     const child = Session.create({
       ...base,
-      model: this.modelInfo,
-      tools: this.tools,
-      mode: req.agent === "explore" ? "plan" : this.permissionMode,
+      model,
+      tools,
+      mode,
       rules: { ...this.opts.rules, allow: [...(this.opts.rules?.allow ?? []), ...this.sessionRules] },
       ...(req.fork ? { instructions: false as const } : {}),
+      ...(custom ? { systemPromptAppend: custom.prompt } : {}),
       subagent: { parentId, agent: req.agent, ...(forkUpto !== undefined ? { forkUpto } : {}) },
       ...(remaining !== undefined ? { budget: { usd: remaining } } : {}),
       jobPollMs: 0,
     });
-    const label = req.agent === "explore" ? "explore" : "general";
+    const label = req.agent;
     const unsubscribe = child.subscribe((event) => {
       if (event.type === "tool.started") {
         const a = event.call.args;
@@ -1365,6 +1478,7 @@ export class Session {
   }
 
   close(): void {
+    if (this.hooks.has("SessionEnd")) void this.hooks.run("SessionEnd", this.hookPayload({ source: "other" })).catch(() => {});
     this.abort();
     if (this.jobTimer) clearInterval(this.jobTimer);
     void this.sandbox?.stop();
@@ -1384,6 +1498,22 @@ function denialText(d: Decision): string {
       : "The user declined this call. Do not retry it; ask what they would like instead, or take a different approach.";
   }
   return d.reason ?? "This call is not allowed.";
+}
+
+/** Hook text added to a user message; the TUI hides it, the model reads it. */
+function hookContextBlock(parts: string[]): string {
+  return `<hook-context>\n${parts.map((p) => p.trim()).join("\n\n")}\n</hook-context>`;
+}
+
+function hookFeedbackBlock(event: string, text: string): string {
+  return `<hook-feedback event="${event}">\n${text.trim()}\n</hook-feedback>`;
+}
+
+const MODE_ORDER: PermissionMode[] = ["plan", "ask", "auto-edit", "full"];
+
+/** The narrower of two permission modes. */
+export function narrowerMode(a: PermissionMode, b: PermissionMode): PermissionMode {
+  return MODE_ORDER.indexOf(a) <= MODE_ORDER.indexOf(b) ? a : b;
 }
 
 function formatK(n: number): string {

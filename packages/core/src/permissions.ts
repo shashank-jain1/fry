@@ -3,6 +3,9 @@ import { hardFloorReason, isReadOnlyCommand } from "./commands.js";
 import { isInside } from "./tools/files.js";
 import type { ToolKind } from "./tools/types.js";
 
+/** The tool that runs MCP server tools; `mcp(...)` rules match it. */
+const MCP_TOOL = "mcp_call";
+
 export type PermissionMode = "plan" | "ask" | "auto-edit" | "full";
 export const PERMISSION_MODES: PermissionMode[] = ["ask", "auto-edit", "full", "plan"];
 
@@ -47,7 +50,9 @@ export function checkPermission(input: PermissionInput, mode: PermissionMode, ru
   if (deny) return { decision: "deny", by: "rule", rule: deny, reason: `Blocked by the rule "${deny}".` };
 
   const outside = input.paths.some((p) => !isInside(input.root, p));
-  const readOnlyShell = input.kind === "exec" && isReadOnlyCommand(input.subject);
+  // An MCP call's subject is "server/tool", not a shell command, and the sandbox does not contain it.
+  const mcp = input.tool === MCP_TOOL;
+  const readOnlyShell = input.kind === "exec" && !mcp && isReadOnlyCommand(input.subject);
 
   if (mode === "plan") {
     if (input.kind === "write") return { decision: "deny", by: "mode", reason: "Plan mode: no file changes. Describe the change instead, or ask the user to switch modes." };
@@ -60,7 +65,7 @@ export function checkPermission(input: PermissionInput, mode: PermissionMode, ru
   const allow = matchRule(rules.allow, input);
   if (allow) return { decision: "allow", by: "rule", rule: allow };
 
-  return { decision: modeDefault(input.kind, mode, outside, readOnlyShell, input.sandboxed === true), by: "mode" };
+  return { decision: modeDefault(input.kind, mode, outside, readOnlyShell, input.sandboxed === true && !mcp), by: "mode" };
 }
 
 function modeDefault(kind: ToolKind, mode: PermissionMode, outside: boolean, readOnlyShell: boolean, sandboxed: boolean): Verdict["decision"] {
@@ -74,7 +79,7 @@ function modeDefault(kind: ToolKind, mode: PermissionMode, outside: boolean, rea
 }
 
 function floorReason(input: PermissionInput, home: string): string | undefined {
-  if (input.kind === "exec") return hardFloorReason(input.subject, { root: input.root, home });
+  if (input.kind === "exec" && input.tool !== MCP_TOOL) return hardFloorReason(input.subject, { root: input.root, home });
   if (input.kind === "write") {
     for (const p of input.paths) {
       if (/(^|\/)\.git\/(?!info\/exclude$)/.test(p) || p.endsWith("/.git")) return "writing inside .git directly (use git commands)";
@@ -86,7 +91,8 @@ function floorReason(input: PermissionInput, home: string): string | undefined {
 /**
  * Rules look like `bash(pnpm test*)`, `edit(src/**)`, `read(.env*)` or a bare tool name.
  * For bash, `*` matches anything. For paths, `*` matches within one folder and `**` across folders.
- * An `edit` rule also covers `write`.
+ * An `edit` rule also covers `write`. An `mcp` rule covers `mcp_call`, whose subject is
+ * `server/tool`; there `*` matches anything, so `mcp(github/get_*)` or `mcp(github/*)`.
  */
 export function matchRule(rules: string[] | undefined, input: PermissionInput): string | undefined {
   for (const rule of rules ?? []) {
@@ -94,10 +100,10 @@ export function matchRule(rules: string[] | undefined, input: PermissionInput): 
     if (!m) continue;
     const tool = m[1]!.toLowerCase();
     const pattern = m[2];
-    const toolMatches = tool === input.tool || (tool === "edit" && input.tool === "write");
+    const toolMatches = tool === input.tool || (tool === "edit" && input.tool === "write") || (tool === "mcp" && input.tool === MCP_TOOL);
     if (!toolMatches) continue;
     if (pattern === undefined || pattern === "*" || pattern === "**") return rule;
-    const re = input.kind === "exec" ? commandPattern(pattern) : pathPattern(pattern);
+    const re = input.kind === "exec" || input.tool === MCP_TOOL ? commandPattern(pattern) : pathPattern(pattern);
     if (re.test(input.subject.trim())) return rule;
   }
   return undefined;
@@ -129,6 +135,7 @@ function pathPattern(pattern: string): RegExp {
 
 /** The rule that "allow for this session" adds for a call. */
 export function suggestRule(tool: string, kind: ToolKind, subject: string): string {
+  if (tool === MCP_TOOL) return `mcp(${subject})`;
   if (kind === "exec") {
     const words = subject.trim().split(/\s+/);
     // Keep the command and a subcommand-looking second word: "pnpm test --watch" becomes

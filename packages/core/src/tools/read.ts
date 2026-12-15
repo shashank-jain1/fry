@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { displayPath, looksBinary, resolvePath } from "./files.js";
+import { readNotebook, readPdf } from "./formats.js";
 import { type Tool, ToolError } from "./types.js";
 
 const MAX_LINES = 2000;
@@ -16,7 +17,7 @@ export const readTool: Tool<Args> = {
   name: "read",
   kind: "read",
   description:
-    "Read a text file. Returns numbered lines (number, tab, text). Reads up to 2000 lines; use offset (1-based line) and limit for more. Read a file before editing it.",
+    "Read a text file. Returns numbered lines (number, tab, text). Reads up to 2000 lines; use offset (1-based line) and limit for more. Read a file before editing it. PDFs come back as text by page and notebooks (.ipynb) as cells with outputs; for those, offset and limit count pages or cells.",
   parameters: {
     type: "object",
     properties: {
@@ -38,6 +39,9 @@ export const readTool: Tool<Args> = {
     const info = await stat(path).catch(() => undefined);
     if (!info) throw new ToolError(`${shown} does not exist.`);
     if (info.isDirectory()) throw new ToolError(`${shown} is a folder. Use glob or bash (ls) to list it.`);
+    const lower = path.toLowerCase();
+    if (lower.endsWith(".pdf")) return readPdf(path, shown, args.offset, args.limit, ctx.signal);
+    if (lower.endsWith(".ipynb")) return readNotebook(await readFile(path, "utf8"), shown, args.offset, args.limit);
     const buffer = await readFile(path);
     if (looksBinary(buffer)) throw new ToolError(`${shown} is a binary file (${info.size} bytes) and cannot be shown as text.`);
 

@@ -70,7 +70,8 @@ export interface SessionSearchResult {
 }
 
 export interface SubagentRequest {
-  agent: "explore" | "general";
+  /** "explore", "general" or the name of a custom agent. */
+  agent: string;
   description: string;
   prompt: string;
   fork: boolean;

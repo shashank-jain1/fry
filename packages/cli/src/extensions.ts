@@ -1,0 +1,174 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  type AgentDefinition,
+  type AnyTool,
+  type CommandInfo,
+  createHookRunner,
+  createMcpTools,
+  createSkillTool,
+  type HookRunner,
+  type HooksConfig,
+  loadAgents,
+  loadCommands,
+  loadSkills,
+  McpManager,
+  type McpServerConfig,
+  mergeHooksConfigs,
+  parseHooksConfig,
+  parseMcpServers,
+  repoMapTool,
+  type ShadowedDefinition,
+  type SkillInfo,
+} from "@fry/core";
+
+/**
+ * Everything Phase 3 adds to a session, loaded once at startup: skills, commands, custom
+ * agents, hooks and MCP servers. Text extensions load anywhere; executable ones (project
+ * hooks and project MCP servers) only in trusted folders.
+ */
+export interface LoadedExtensions {
+  skills: SkillInfo[];
+  commands: CommandInfo[];
+  agents: AgentDefinition[];
+  /** Extra tools for the session: repo_map, skill, and the MCP tools when servers exist. */
+  tools: AnyTool[];
+  hooks?: HookRunner;
+  /** Configured hook commands, per event, for /extensions. */
+  hookCounts: Record<string, number>;
+  mcp?: McpManager;
+  shadowed: ShadowedDefinition[];
+  warnings: string[];
+  /** Executable project configuration skipped because the folder is not trusted. */
+  untrusted: string[];
+}
+
+export interface ExtensionOptions {
+  cwd: string;
+  configDir: string;
+  trusted: boolean;
+  version: string;
+  home?: string;
+  /** Where MCP servers report trouble once started. */
+  onNotice?: (text: string) => void;
+}
+
+export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
+  const where = { cwd: opts.cwd, home: opts.home ?? homedir(), configDir: opts.configDir };
+  const skills = loadSkills(where);
+  const commands = loadCommands(where);
+  const agents = loadAgents(where);
+  const warnings = [...skills.warnings, ...commands.warnings, ...agents.warnings];
+  const untrusted: string[] = [];
+  const root = projectRoot(opts.cwd);
+
+  // Hooks: the user's config, then (trusted only) the project's Fry and Claude Code settings.
+  const hookConfigs: HooksConfig[] = [];
+  const userConfig = readJsonFile(join(opts.configDir, "config.json"), warnings);
+  if (userConfig?.hooks !== undefined) hookConfigs.push(parsed(parseHooksConfig(userConfig.hooks, "config.json"), warnings));
+  const projectFiles = [join(root, ".fry", "settings.json"), join(root, ".claude", "settings.json"), join(root, ".claude", "settings.local.json")];
+  for (const file of projectFiles) {
+    const json = readJsonFile(file, warnings);
+    if (json?.hooks === undefined) continue;
+    if (!opts.trusted) untrusted.push(`hooks in ${relativeTo(root, file)}`);
+    else hookConfigs.push(parsed(parseHooksConfig(json.hooks, file), warnings));
+  }
+  const hookConfig = mergeHooksConfigs(hookConfigs);
+  const hookCounts = Object.fromEntries(
+    Object.entries(hookConfig)
+      .map(([event, matchers]) => [event, (matchers ?? []).reduce((n, m) => n + m.hooks.length, 0)] as const)
+      .filter(([, n]) => n > 0),
+  );
+  const hooks = Object.keys(hookCounts).length > 0 ? createHookRunner({ config: hookConfig, projectDir: root }) : undefined;
+
+  // MCP servers: the user's config, then (trusted only) .mcp.json and .fry/settings.json.
+  const servers: Record<string, McpServerConfig> = {};
+  if (userConfig?.mcpServers !== undefined) Object.assign(servers, parsed(parseMcpServers(userConfig.mcpServers, "config.json"), warnings, "servers"));
+  for (const file of [join(root, ".mcp.json"), join(root, ".fry", "settings.json")]) {
+    const json = readJsonFile(file, warnings);
+    const value = file.endsWith(".mcp.json") ? json : json?.mcpServers;
+    if (value === undefined) continue;
+    if (!opts.trusted) untrusted.push(`MCP servers in ${relativeTo(root, file)}`);
+    else Object.assign(servers, parsed(parseMcpServers(value, file), warnings, "servers"));
+  }
+
+  const tools: AnyTool[] = [repoMapTool];
+  if (skills.skills.length > 0) tools.push(createSkillTool(skills.skills));
+  let mcp: McpManager | undefined;
+  if (Object.keys(servers).length > 0) {
+    mcp = new McpManager(servers, { clientName: "fry", version: opts.version, cwd: opts.cwd, ...(opts.onNotice ? { onNotice: opts.onNotice } : {}) });
+    tools.push(...createMcpTools(mcp));
+  }
+  return {
+    skills: skills.skills,
+    commands: commands.commands,
+    agents: agents.agents,
+    tools,
+    ...(hooks ? { hooks } : {}),
+    hookCounts,
+    ...(mcp ? { mcp } : {}),
+    shadowed: [...skills.shadowed, ...commands.shadowed, ...agents.shadowed],
+    warnings,
+    untrusted,
+  };
+}
+
+/** Plain-text report for /extensions and `fry extensions`. */
+export function extensionsReport(ext: LoadedExtensions): string {
+  const lines: string[] = [];
+  const section = (title: string, rows: string[], empty: string) => {
+    lines.push(title);
+    lines.push(...(rows.length > 0 ? rows.map((r) => `  ${r}`) : [`  ${empty}`]));
+    lines.push("");
+  };
+  section("Skills", ext.skills.map((s) => `${s.name} (${s.source.scope}, ${s.source.origin}) ${s.description.slice(0, 70)}`), "none — add folders with a SKILL.md under .fry/skills or ~/.config/fry/skills");
+  section(
+    "Commands",
+    ext.commands.map((c) => `/${c.name}${c.source.scope === "builtin" ? " (built-in)" : ` (${c.source.scope}, ${c.source.origin})`}${c.description ? ` ${c.description.slice(0, 70)}` : ""}`),
+    "none",
+  );
+  section(
+    "Agents",
+    ext.agents.map((a) => `${a.name} (${a.source.scope})${a.model ? ` model ${a.model}` : ""}${a.tools ? ` tools ${a.tools.join(",")}` : ""}`),
+    "explore and general only — add .fry/agents/<name>.md",
+  );
+  section("Hooks", Object.entries(ext.hookCounts).map(([event, n]) => `${event}: ${n}`), "none");
+  section(
+    "MCP servers",
+    (ext.mcp?.status() ?? []).map((s) => `${s.name}: ${s.state}${s.tools !== undefined ? `, ${s.tools} tools` : ""}${s.error ? ` (${s.error})` : ""}`),
+    "none — add mcpServers to ~/.config/fry/config.json or a .mcp.json",
+  );
+  if (ext.untrusted.length > 0) section("Skipped (folder not trusted; run `fry trust`)", ext.untrusted, "");
+  if (ext.shadowed.length > 0) section("Shadowed by a definition with the same name", ext.shadowed.map((s) => `${s.kind} ${s.name}: ${s.file} (using ${s.shadowedBy})`), "");
+  if (ext.warnings.length > 0) section("Warnings", ext.warnings, "");
+  return lines.join("\n").trimEnd();
+}
+
+/** The nearest folder up from cwd that holds .git, else cwd. */
+function projectRoot(cwd: string): string {
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return dir;
+    if (dirname(dir) === dir) return cwd;
+  }
+}
+
+function readJsonFile(path: string, warnings: string[]): Record<string, unknown> | undefined {
+  if (!existsSync(path)) return undefined;
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  } catch (error) {
+    warnings.push(`Could not read ${path}: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
+function parsed<T extends { warnings: string[] }, K extends keyof T = "config" & keyof T>(result: T, warnings: string[], key: K = "config" as K): T[K] {
+  warnings.push(...result.warnings);
+  return result[key];
+}
+
+function relativeTo(root: string, file: string): string {
+  return file.startsWith(`${root}/`) ? file.slice(root.length + 1) : file;
+}
