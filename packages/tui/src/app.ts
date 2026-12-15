@@ -14,6 +14,7 @@ import {
   type SessionEvent,
   shortId,
 } from "@fry/core";
+import { CONTEXT_COMMANDS, runContextCommand } from "./context-commands.js";
 import {
   CombinedAutocompleteProvider,
   type Component,
@@ -71,6 +72,7 @@ const COMMANDS = [
   { name: "init", description: "Write an AGENTS.md describing this project" },
   { name: "thinking", description: "Show or hide the model's thinking" },
   { name: "exit", description: "Quit Fry" },
+  ...CONTEXT_COMMANDS,
 ];
 
 /** The interactive chat screen. All state comes from session events; the UI only draws them. */
@@ -268,6 +270,21 @@ export class ChatApp {
         break;
       case "mode.changed":
         this.refreshStatus();
+        break;
+      case "notice":
+        this.transcript.addChild(new NoticeView(this.theme, event.level, event.text));
+        break;
+      case "context.working":
+        this.working.start();
+        this.startTicker();
+        break;
+      case "session.switched":
+        this.banner.update({ session: shortId(event.to) });
+        this.refreshStatus();
+        this.setTitle();
+        break;
+      case "budget.warning":
+        this.transcript.addChild(new NoticeView(this.theme, "warning", `${Math.round(event.share * 100)}% of the session budget is used (${event.detail}).`));
         break;
       default:
         break;
@@ -483,8 +500,12 @@ export class ChatApp {
       case "init":
         void this.session.prompt(INIT_PROMPT);
         return;
-      default:
-        return this.notice("warning", `Unknown command /${name}. Type /help for the list.`);
+      default: {
+        if (!CONTEXT_COMMANDS.some((c) => c.name === name)) return this.notice("warning", `Unknown command /${name}. Type /help for the list.`);
+        const out = await runContextCommand(this.session, name, arg, this.theme);
+        if (out) this.notice(out.level, out.text);
+        return;
+      }
     }
   }
 

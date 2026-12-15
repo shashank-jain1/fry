@@ -51,11 +51,14 @@ function repoRoot(cwd: string): string | undefined {
 }
 
 /** How instruction files are shown to the model, ahead of the first user message. */
-export function renderInstructions(files: InstructionFile[], cwd: string): string {
+export function renderInstructions(files: InstructionFile[], cwd: string, update = false): string {
   const blocks = files.map((f) => {
     const rel = relative(cwd, f.path);
     const shown = rel.startsWith("..") ? f.path : rel;
     return `<file path="${shown}">\n${f.text}\n</file>`;
   });
-  return `<project-instructions>\nInstructions from the user and the project. Follow them; they override your defaults.\n${blocks.join("\n")}\n</project-instructions>`;
+  const lead = update
+    ? "These instruction files changed during the session. This version replaces the earlier one."
+    : "Instructions from the user and the project. Follow them; they override your defaults.";
+  return `<project-instructions${update ? ' updated="true"' : ""}>\n${lead}\n${blocks.join("\n")}\n</project-instructions>`;
 }

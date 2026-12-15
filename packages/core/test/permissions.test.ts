@@ -141,3 +141,25 @@ describe("rules", () => {
     expect(suggestRule("write", "write", "src/a.ts")).toBe("edit(src/a.ts)");
   });
 });
+
+describe("sandboxed commands", () => {
+  const sandboxed = (command: string): PermissionInput => ({ ...bash(command), sandboxed: true });
+  const escaping = (command: string): PermissionInput => ({ ...bash(command), escapesSandbox: true });
+
+  it("run without asking in auto-edit, but still ask in ask mode", () => {
+    expect(decide(sandboxed("npm test"), "auto-edit")).toBe("allow");
+    expect(decide(sandboxed("npm test"), "ask")).toBe("ask");
+    expect(decide(bash("npm test"), "auto-edit")).toBe("ask");
+  });
+
+  it("leaving the sandbox always asks, whatever the mode or rules", () => {
+    expect(decide(escaping("npm test"), "auto-edit")).toBe("ask");
+    expect(decide(escaping("npm test"), "full")).toBe("ask");
+    expect(decide(escaping("npm test"), "ask", { allow: ["bash(npm *)"] })).toBe("ask");
+  });
+
+  it("keeps hard floors and deny rules first", () => {
+    expect(decide(sandboxed("rm -rf /"), "auto-edit")).toBe("deny");
+    expect(decide(escaping("npm publish"), "auto-edit", { deny: ["bash(npm publish*)"] })).toBe("deny");
+  });
+});

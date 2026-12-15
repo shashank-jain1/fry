@@ -94,7 +94,7 @@ describe("agent loop", () => {
     const tool = second.messages.find((m) => m.role === "tool");
     expect(tool).toMatchObject({ role: "tool", name: "read", isError: false });
     expect(tool?.role === "tool" && tool.content).toContain("1\talpha");
-    expect(second.tools?.map((t) => t.name)).toEqual(["bash", "edit", "glob", "grep", "read", "todo", "write"]);
+    expect(second.tools?.map((t) => t.name)).toEqual(["bash", "edit", "glob", "grep", "read", "session_search", "task", "todo", "write"]);
   });
 
   it("starts a tool before the reply ends and commits results in call order", async () => {

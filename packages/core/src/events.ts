@@ -1,3 +1,4 @@
+import type { ContextEventData } from "./context/events.js";
 import type { PermissionMode } from "./permissions.js";
 import type { NativeMessage, Part, StopReason, ToolCallPart, Usage } from "./provider.js";
 
@@ -6,7 +7,8 @@ import type { NativeMessage, Part, StopReason, ToolCallPart, Usage } from "./pro
  * alone is enough to resume, replay, fork or audit a session.
  */
 export type LoggedEventData =
-  | { type: "session.started"; cwd: string; model: string; version: string }
+  | { type: "session.started"; cwd: string; model: string; version: string; parentId?: string; kind?: "handoff" | "subagent" }
+  | ContextEventData
   /** Volatile environment facts, sent to the model as a user-role note only when they change. */
   | { type: "context.snapshot"; values: Record<string, string> }
   | { type: "user.message"; text: string }
@@ -23,10 +25,12 @@ export type LoggedEventData =
       firstTokenMs?: number;
       /** Time spent streaming thinking before the answer began, when the model thought. */
       thinkingMs?: number;
+      /** Short hashes of the system prompt and tool list that were sent, to explain cache misses. */
+      request?: { system: string; tools: string };
     }
   | { type: "model.changed"; model: string }
   /** Project instruction files (AGENTS.md), sent ahead of the first user message. */
-  | { type: "context.instructions"; files: { path: string; text: string }[] }
+  | { type: "context.instructions"; files: { path: string; text: string }[]; update?: boolean }
   /** The result of one tool call. Every call gets exactly one, in the order the model made them. */
   | {
       type: "tool.result";
@@ -82,7 +86,12 @@ export type TransientEvent =
   /** Live output from a running tool, such as shell output. */
   | { type: "tool.progress"; sessionId: string; callId: string; text: string }
   | { type: "permission.requested"; sessionId: string; request: PermissionRequest }
-  | { type: "permission.resolved"; sessionId: string; callId: string };
+  | { type: "permission.resolved"; sessionId: string; callId: string }
+  /** The session continues under a new id after a handoff, or went back. */
+  | { type: "session.switched"; sessionId: string; from: string; to: string }
+  /** Fry is summarising or handing off; shown in the working indicator. */
+  | { type: "context.working"; sessionId: string; what: "compacting" | "handing off" }
+  | { type: "budget.warning"; sessionId: string; share: number; detail: string };
 
 /** A tool call waiting for the user's approval. */
 export interface PermissionRequest {

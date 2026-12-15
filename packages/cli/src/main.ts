@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type Effort,
@@ -14,11 +16,16 @@ import {
   Session,
   type SessionOptions,
   shortId,
+  Checkpoints,
+  type SandboxConfig,
+  sandboxAvailable,
+  TrustStore,
 } from "@fry/core";
 import { DEFAULT_MODEL_ORDER, MODEL_ALIASES, PiProvider } from "@fry/providers";
 import { ChatApp, modelLabel, ProcessTerminal, relativeTime, renderTranscript, Theme } from "@fry/tui";
 import { AuthStore, KEY_PROVIDERS, maskKey, readSecret } from "./auth.js";
 import { loadConfig, withProjectSettings } from "./config.js";
+import { watchForNotifications } from "./notify.js";
 
 const USAGE = `fry ${FRY_VERSION} — coding agent and personal assistant
 
@@ -33,6 +40,9 @@ Usage
   fry auth set <provider>   Save an API key (anthropic, google, openai, openrouter)
   fry auth list             Show saved keys
   fry auth remove <provider>
+  fry trust [path]          Trust a folder: its .fry/settings.json may then allow tools and set the mode
+  fry untrust [path]        Stop trusting a folder
+  fry trust list            List trusted folders
 
 Options
   -m, --model <name>        Model, e.g. sonnet, opus, gemini, anthropic/claude-sonnet-5-5, demo
@@ -74,7 +84,10 @@ async function main(): Promise<number> {
   const auth = new AuthStore(paths.config);
   if (command === "auth") return await authCommand(auth, rest);
 
-  const { config, ignored } = withProjectSettings(loadConfig(paths.config), cwd);
+  const trust = new TrustStore(paths.config);
+  if (command === "trust" || command === "untrust") return trustCommand(trust, command, rest, cwd);
+
+  const { config, ignored } = withProjectSettings(loadConfig(paths.config), cwd, trust.isTrusted(cwd));
   const provider = new PiProvider({ version: FRY_VERSION, apiKey: (p) => auth.get(p) });
   const log = new EventLog(paths.db);
 
@@ -94,7 +107,25 @@ async function main(): Promise<number> {
     const chosen = await chooseModel(provider, values.model ?? config.model);
     const { model } = chosen;
     if (!model) return fail(chosen.notice ?? "No model available.");
-    const notices = [chosen.notice, ignored.length > 0 ? `Ignored from .fry/settings.json until workspace trust exists: ${ignored.join(", ")}.` : undefined].filter(Boolean);
+
+    const smallModel = config.smallModel ? provider.resolveModel(MODEL_ALIASES[config.smallModel] ?? config.smallModel) : undefined;
+    let checkpoints: Checkpoints | undefined;
+    if (config.checkpoints !== false) {
+      const store = new Checkpoints({ workspace: cwd, storeDir: join(paths.data, "checkpoints", createHash("sha256").update(cwd).digest("hex").slice(0, 16)) });
+      if ((await store.available()).ok) checkpoints = store;
+    }
+
+    // The sandbox fails closed when the user asked for it; by default it is used where it works.
+    let sandbox: SandboxConfig | undefined;
+    let sandboxNotice: string | undefined;
+    if (config.sandbox?.enabled === true) sandbox = config.sandbox;
+    else if (config.sandbox?.enabled !== false) {
+      const check = await sandboxAvailable({ network: config.sandbox?.network ?? "allowlist" });
+      if (check.ok) sandbox = config.sandbox ?? {};
+      else sandboxNotice = `Shell commands are not sandboxed: ${check.reason}`;
+    }
+
+    const notices = [chosen.notice, sandboxNotice, ignored.length > 0 ? `Ignored from .fry/settings.json because this folder is not trusted: ${ignored.join(", ")}. Run \`fry trust\` to allow them.` : undefined].filter(Boolean);
     const notice = notices.length > 0 ? notices.join(" ") : undefined;
 
     const base: Omit<SessionOptions, "model"> = {
@@ -110,9 +141,20 @@ async function main(): Promise<number> {
       ...(config.permissions ? { rules: config.permissions } : {}),
       ...(config.maxSteps ? { maxSteps: config.maxSteps } : {}),
       ...(config.cacheRetention ? { cacheRetention: config.cacheRetention } : {}),
+      ...(config.context ? { context: config.context } : {}),
+      ...(config.budget ? { budget: config.budget } : {}),
+      ...(smallModel ? { smallModel } : {}),
+      ...(checkpoints ? { checkpoints } : {}),
+      ...(sandbox ? { sandbox, secretFiles: [auth.path] } : {}),
     };
-    const newSession = (m: ModelInfo) => Session.create({ ...base, model: m });
-    const openSession = (id: string, m: ModelInfo) => Session.resume(id, { ...base, model: m });
+    // Interactive sessions only: a piped run has nobody looking away.
+    const interactive = !values.print && process.stdout.isTTY && process.stdin.isTTY;
+    const watched = (session: Session): Session => {
+      if (interactive && config.notify !== false) watchForNotifications(session, config.notify || {});
+      return session;
+    };
+    const newSession = (m: ModelInfo) => watched(Session.create({ ...base, model: m }));
+    const openSession = (id: string, m: ModelInfo) => watched(Session.resume(id, { ...base, model: m }));
 
     let session: Session;
     if (values.resume) {
@@ -351,3 +393,18 @@ main().then(
     process.exit(1);
   },
 );
+
+function trustCommand(trust: TrustStore, command: "trust" | "untrust", args: string[], cwd: string): number {
+  if (command === "trust" && args[0] === "list") {
+    const paths = trust.list();
+    return print(paths.length > 0 ? paths.join("\n") : "No trusted folders.");
+  }
+  const target = resolve(cwd, args[0] ?? ".");
+  if (command === "trust") {
+    if (target === resolve(homedir()) || target === "/") return fail("Trusting your home folder or / would trust every project. Pick the project folder.");
+    trust.trust(target);
+    return print(`Trusted ${target}. Its .fry/settings.json can now allow tools and set the permission mode.`);
+  }
+  if (trust.untrust(target)) return print(`No longer trusting ${target}.`);
+  return print(trust.isTrusted(target) ? `${target} is not listed itself, but a trusted folder above it still covers it.` : `${target} was not trusted.`);
+}

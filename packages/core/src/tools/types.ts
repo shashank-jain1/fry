@@ -22,6 +22,66 @@ export interface ToolSessionState {
   readonly jobs: Map<string, BackgroundJob>;
   /** The latest todo list. */
   todos: TodoItem[];
+  /** Capabilities the session provides to tools that need more than files and a shell. */
+  services?: ToolServices;
+  /** Runs shell commands in the OS sandbox. Absent, or `active()` false, means unsandboxed. */
+  sandbox?: ShellSandbox;
+}
+
+/** What bash needs from the session's sandbox. */
+export interface ShellSandbox {
+  /** True when commands should run sandboxed now (enabled, and the mode is not full). */
+  active(): boolean;
+  /** The sandbox's private temp folder, mounted at /tmp and at this same path inside. */
+  readonly tmpDir: string;
+  /** Wrap a script for spawning; throws when the sandbox cannot start. */
+  prepare(script: string, cwd: string, env: NodeJS.ProcessEnv): Promise<{ file: string; args: string[]; env: Record<string, string> }>;
+  /** Hosts the proxy refused since the last call, as a note ("" when none). */
+  blockedNote(): string;
+}
+
+/** Session-level capabilities for tools such as session_search and task. */
+export interface ToolServices {
+  searchSessions?(query: SessionSearchQuery): SessionSearchResult;
+  runSubagent?(request: SubagentRequest, ctx: ToolContext): Promise<SubagentResult>;
+}
+
+export interface SessionSearchQuery {
+  query?: string;
+  callId?: string;
+  limit?: number;
+}
+
+export interface SessionSearchHit {
+  sessionId: string;
+  seq: number;
+  kind: string;
+  /** For tool results: the tool and call id. */
+  tool?: string;
+  callId?: string;
+  text: string;
+}
+
+export interface SessionSearchResult {
+  hits: SessionSearchHit[];
+  /** Sessions searched, newest first. */
+  sessions: string[];
+  truncated: boolean;
+}
+
+export interface SubagentRequest {
+  agent: "explore" | "general";
+  description: string;
+  prompt: string;
+  fork: boolean;
+}
+
+export interface SubagentResult {
+  childId: string;
+  text: string;
+  incomplete: boolean;
+  steps: number;
+  usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
 }
 
 export interface BackgroundJob {
@@ -62,6 +122,10 @@ export interface ToolAction {
   paths: string[];
   /** One line for the approval prompt, e.g. "$ pnpm test" or "Edit src/a.ts". */
   title: string;
+  /** Scheduling class for this call when it differs from the tool's kind (e.g. a subagent that only reads). */
+  schedule?: ToolKind;
+  /** The call asks to run outside the sandbox: it always needs the user's approval. */
+  escapesSandbox?: boolean;
 }
 
 export interface Tool<A = Record<string, unknown>> {
