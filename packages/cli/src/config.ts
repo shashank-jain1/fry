@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { NotifyConfig } from "./notify.js";
+import type { GatewayConfig } from "./gateway/core.js";
 import type { BudgetLimits, ContextSettings, Effort, FallbackChains, PermissionMode, PermissionRules, RoleTable, SandboxConfig } from "@fry/core";
 import type { CustomProviderConfig } from "@fry/providers";
 
@@ -44,6 +45,8 @@ export interface FryConfig {
   roles?: RoleTable;
   /** Your own short names for models, e.g. `"fast": "groq/openai/gpt-oss-120b"`. */
   aliases?: Record<string, string>;
+  /** Chat, scheduled jobs and webhooks (Phase 5 §5–8). */
+  gateway?: GatewayConfig;
 }
 
 /** Read ~/.config/fry/config.json. A missing file is an empty config; a broken one is an error. */

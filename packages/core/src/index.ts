@@ -73,3 +73,9 @@ export { type AcpHostOptions, type AgentTransport, createAcpHost, loginMessage, 
 export { chooseOption, fryKindOf, splitFileBlocks } from "./agents/session-bridge.js";
 export { claudeCodeArgs, claudeToolKind, openClaudeCode } from "./agents/claude-code.js";
 export * from "./agents/setup.js";
+export * from "./memory/store.js";
+export { memoryTool } from "./memory/tool.js";
+export * from "./schedule/cron.js";
+export * from "./schedule/parse.js";
+export * from "./schedule/jobs.js";
+export { scheduleTool } from "./schedule/tool.js";

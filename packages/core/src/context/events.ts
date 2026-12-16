@@ -3,7 +3,7 @@ import type { TodoItem } from "../tools/types.js";
 
 /** What is put back after the conversation is summarised: the working set a summary alone would lose. */
 export interface RestoreSet {
-  instructions: { path: string; text: string }[];
+  instructions: { path: string; text: string; kind?: "memory" }[];
   snapshot: Record<string, string>;
   todos: TodoItem[];
   /** The most recently read or edited files, as they are on disk now. */

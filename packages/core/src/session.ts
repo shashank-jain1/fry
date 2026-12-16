@@ -5,6 +5,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { environmentSnapshot, snapshotsEqual } from "./environment.js";
 import type { LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent, TurnEndReason } from "./events.js";
 import { type InstructionFile, loadInstructions } from "./instructions.js";
+import type { MemoryStore } from "./memory/store.js";
 import type { EventLog } from "./log.js";
 import { checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "./permissions.js";
 import { lastSnapshot, projectConversation, type SessionStats, sessionStats } from "./projection.js";
@@ -47,6 +48,7 @@ import {
   type ToolContext,
   ToolError,
   type ToolOutput,
+  type ToolServices,
   type ToolSessionState,
 } from "./tools/types.js";
 import { coerceArgs, validateArgs } from "./tools/validate.js";
@@ -103,6 +105,10 @@ export interface SessionOptions {
   secretFiles?: string[];
   /** ACP agent backends: a turn goes to one when the model's provider is "agent" (Phase 4 §5.3). */
   agentBackends?: AgentBackendHost;
+  /** What Fry remembers between sessions (Phase 5 §2): snapshot at the first turn, SOUL.md, the memory tool. */
+  memory?: MemoryStore;
+  /** Extra tool services, such as scheduling jobs from a conversation (Phase 5 §7.4). */
+  services?: Partial<ToolServices>;
 }
 
 /** The parts of the checkpoint store the session uses. */
@@ -200,6 +206,8 @@ export class Session {
   private jobTimer: NodeJS.Timeout | undefined;
   private budgetWarned = false;
   private reportedScans = new Set<string>();
+  /** SOUL.md, read once: the system prompt stays the same for the whole session. */
+  private readonly soul: string | undefined;
   private sandbox: SandboxRuntime | undefined;
   /** The agent backend behind this session, once a turn has used one. */
   private agentBridge: AgentBridge | undefined;
@@ -215,8 +223,13 @@ export class Session {
     this.schemas = toolSchemas(this.tools);
     this.state = createToolState(opts.cwd, join(opts.spillRoot ?? join(tmpdir(), "fry-spill"), id));
     this.redactor = opts.redactor ?? new Redactor();
+    this.soul = opts.subagent || opts.systemPrompt ? undefined : opts.memory?.soul();
     this.state.services = {
+      ...opts.services,
+      ...(opts.memory ? { memory: opts.memory } : {}),
       searchSessions: (q) => this.searchSessions(q),
+      searchAll: (query, limit) => opts.log.search(query, { limit, exclude: this.lineage(), topLevelOnly: true }),
+      transcript: (sessionId) => this.transcriptOf(sessionId),
       ...(opts.subagent ? {} : { runSubagent: (req: SubagentRequest, ctx: ToolContext) => this.runSubagent(req, ctx) }),
     };
     if (opts.sandbox && opts.sandbox.enabled !== false) {
@@ -306,7 +319,8 @@ export class Session {
   /** The system prompt: fixed for the life of the session. */
   private get systemText(): string {
     const base = this.opts.systemPrompt ?? SYSTEM_PROMPT;
-    return this.opts.systemPromptAppend ? `${base}\n\n# Agent instructions\n\n${this.opts.systemPromptAppend.trim()}` : base;
+    const soul = this.soul ? `${base}\n\n# Personality\n\n${this.soul}` : base;
+    return this.opts.systemPromptAppend ? `${soul}\n\n# Agent instructions\n\n${this.opts.systemPromptAppend.trim()}` : soul;
   }
 
   private get hooks(): HookRunner {
@@ -811,11 +825,11 @@ export class Session {
     const isMcp = tool.name === "mcp_call";
     const input: PermissionInput = {
       tool: tool.name,
-      kind: isMcp ? (action.schedule ?? tool.kind) : tool.kind,
+      kind: action.permission ?? (isMcp ? (action.schedule ?? tool.kind) : tool.kind),
       subject: action.subject,
       paths: action.paths,
       root: this.opts.cwd,
-      ...(tool.kind === "exec" && !isMcp && this.sandboxActive() ? (action.escapesSandbox ? { escapesSandbox: true } : { sandboxed: true }) : {}),
+      ...(tool.kind === "exec" && !isMcp && !action.permission && this.sandboxActive() ? (action.escapesSandbox ? { escapesSandbox: true } : { sandboxed: true }) : {}),
     };
     const checked = checkPermission(input, this.permissionMode, this.effectiveRules());
     const fromVerdict = (verdict: typeof checked): Promise<Decision> =>
@@ -1184,10 +1198,11 @@ export class Session {
    * else suspicious (hidden comments, "ignore previous instructions", curl | sh) is kept,
    * since the user wrote most of these files, but reported once per change.
    */
-  private currentInstructions() {
+  private currentInstructions(): InstructionFile[] {
     if (this.opts.instructions === false) return [];
     if (this.opts.instructions) return this.opts.instructions;
-    return loadInstructions(this.opts.cwd, this.opts.configDir ?? "").map((f) => {
+    const memory = this.opts.memory && !this.opts.subagent ? this.opts.memory.snapshot() : [];
+    return [...loadInstructions(this.opts.cwd, this.opts.configDir ?? ""), ...memory].map((f) => {
       const { cleaned, findings } = scanInstructions(f.text);
       const key = `${f.path}:${shortHash(f.text)}`;
       if (findings.length > 0 && !this.reportedScans.has(key)) {
@@ -1205,7 +1220,7 @@ export class Session {
 
   /** The instruction files the model last saw, from the log. */
   private latestInstructions(events: readonly LoggedEvent[]) {
-    let files: { path: string; text: string }[] = [];
+    let files: InstructionFile[] = [];
     for (const e of visibleEvents(events)) {
       if (e.type === "context.instructions") files = e.files;
       else if (e.type === "context.compacted" || e.type === "context.handoff") files = e.restored.instructions;
@@ -1216,8 +1231,9 @@ export class Session {
   /** When AGENTS.md changed on disk, append the new text; the original stays, so the cached prefix holds. */
   private recordInstructionChanges(events: readonly LoggedEvent[]): void {
     if (this.opts.instructions !== undefined) return;
-    const current = this.currentInstructions();
     const seen = this.latestInstructions(events);
+    // Memory stays as it was at the start (Phase 5 §2.3); only instruction files are refreshed.
+    const current = [...this.currentInstructions().filter((f) => f.kind !== "memory"), ...seen.filter((f) => f.kind === "memory")];
     if (JSON.stringify(current) === JSON.stringify(seen)) return;
     this.record({ type: "context.instructions", files: current, update: true });
   }
@@ -1385,6 +1401,23 @@ export class Session {
       id = this.opts.log.getSession(id)?.parentId ?? undefined;
     }
     return ids;
+  }
+
+  /** User and assistant messages of another session, for session_search (Phase 5 §3.2). */
+  private transcriptOf(idOrSuffix: string): { title: string | null; cwd: string; createdAt: number; text: string } | undefined {
+    const row = this.opts.log.findSession(idOrSuffix);
+    if (!row) return undefined;
+    const lines: string[] = [];
+    for (const e of this.opts.log.events(row.id)) {
+      if (e.type === "user.message") lines.push(`User: ${e.text.split('\n\n<file path="')[0]!.trim()}`);
+      else if (e.type === "assistant.message") {
+        const text = e.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim();
+        if (text) lines.push(`Assistant: ${text}`);
+      } else if (e.type === "context.compacted" || e.type === "context.handoff") lines.push(`(summary of what came before: ${e.summary.slice(0, 1_500)})`);
+    }
+    let text = lines.join("\n\n");
+    if (text.length > 8_000) text = `${text.slice(0, 2_000)}\n\n[…]\n\n${text.slice(-6_000)}`;
+    return { title: row.title, cwd: row.cwd, createdAt: row.createdAt, text };
   }
 
   private searchSessions(q: SessionSearchQuery): SessionSearchResult {

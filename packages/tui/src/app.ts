@@ -21,7 +21,7 @@ import {
   type WorkflowEvent,
   type WorkflowRun,
 } from "@fry/core";
-import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, providerRecipe, shellText } from "@fry/core";
+import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, type MemoryStore, providerRecipe, shellText } from "@fry/core";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { CONTEXT_COMMANDS, runContextCommand } from "./context-commands.js";
@@ -51,6 +51,18 @@ import { Theme } from "./theme.js";
 import { TodoPanel, todoLine } from "./todos.js";
 import { TranscriptBuilder } from "./transcript.js";
 import { WorkflowPanel } from "./workflow.js";
+
+/** What /gateway needs from the CLI (Phase 5 §6). */
+export interface GatewayControl {
+  status(): { running: boolean; detail: string };
+  pending(): { code: string; name: string; platform: string; minutesLeft: number }[];
+  allowed(): { name: string; platform: string; owner: boolean }[];
+  /** Approve a pairing code; returns what to tell the user. Throws for an unknown or expired code. */
+  approve(code: string): string;
+  hasToken(): boolean;
+  /** Check a Telegram bot token with Telegram and save it; resolves with the bot's username. */
+  connect(token: string): Promise<string>;
+}
 
 export interface ChatAppOptions {
   terminal: Terminal;
@@ -88,6 +100,10 @@ export interface ChatAppOptions {
   agents?: () => AgentSpec[];
   /** Look at PATH again after an install, so a new agent shows up at once. */
   refreshAgents?: () => void;
+  /** What Fry remembers (Phase 5 §2), for /memory. */
+  memory?: MemoryStore;
+  /** The gateway's setup and pairing, for /gateway (Phase 5 §6). */
+  gateway?: GatewayControl;
   /**
    * Runs a setup command (an install, an agent's own login) with the terminal handed over to
    * it. Tests pass their own; by default the command is spawned with inherited stdio.
@@ -144,6 +160,9 @@ const COMMANDS = [
   { name: "delegate", description: "Hand a goal to agents in git worktrees; verify, then merge what passes", argumentHint: "<goal> [--agents a,b] [--check cmd]" },
   { name: "goal", description: "Keep working until a goal is met: /goal <condition> [--check cmd] [--max n]", argumentHint: "<condition>" },
   { name: "agents", description: "Set up coding agents: install, sign in, choose one as the model" },
+  { name: "memory", description: "What Fry remembers; /memory edit [user|memory|project|soul] opens a file" },
+  { name: "remember", description: "Save something for future sessions: /remember <text>" },
+  { name: "gateway", description: "Chat with Fry from Telegram: connect a bot, approve people" },
   { name: "exit", description: "Quit Fry" },
   ...CONTEXT_COMMANDS,
 ];
@@ -817,6 +836,19 @@ export class ChatApp {
         return this.delegateCommand(name, arg);
       case "agents":
         return this.agentsHub();
+      case "memory":
+        return void this.memoryCommand(arg);
+      case "remember": {
+        if (!this.opts.memory) return this.notice("info", "Memory is not available in this session.");
+        if (!arg.trim()) return this.notice("info", "Usage: /remember <something to keep>. New sessions see it; this one already has its snapshot.");
+        try {
+          return this.notice("success", `${this.opts.memory.add("memory", arg)}. New sessions will see it.`);
+        } catch (error) {
+          return this.notice("warning", error instanceof Error ? error.message : String(error));
+        }
+      }
+      case "gateway":
+        return this.gatewayHub();
       default: {
         if (CONTEXT_COMMANDS.some((c) => c.name === name)) {
           const out = await runContextCommand(this.session, name, arg, this.theme);
@@ -1079,6 +1111,88 @@ export class ChatApp {
     }, { hint: "↑↓ move · enter run · esc back", onBack: () => void this.pickModel() });
   }
 
+  // ── memory and gateway (Phase 5) ────────────────────────────────
+
+  private async memoryCommand(arg: string): Promise<void> {
+    const memory = this.opts.memory;
+    if (!memory) return this.notice("info", "Memory is not available in this session.");
+    const [sub, which = "memory"] = arg.split(/\s+/).filter(Boolean);
+    if (sub === "edit") {
+      if (!["user", "memory", "project", "soul"].includes(which)) return this.notice("warning", "Use /memory edit user, memory, project or soul.");
+      const path = memory.pathOf(which as "user" | "memory" | "project" | "soul");
+      const { mkdirSync } = await import("node:fs");
+      const { dirname } = await import("node:path");
+      mkdirSync(dirname(path), { recursive: true });
+      const editor = (process.env.VISUAL || process.env.EDITOR || "vi").split(/\s+/);
+      const code = await this.handOver([...editor, path], [`Editing ${path}.`, "Fry sees the change from the next session on."], false);
+      if (code === undefined) return;
+      return this.notice(code === 0 ? "success" : "warning", code === 0 ? `Saved ${path}. New sessions will see it.` : `The editor ended with exit code ${code}.`);
+    }
+    const lines: string[] = [];
+    for (const f of memory.list()) {
+      if (!f.exists) continue;
+      const name = f.target === "user" ? "About you (USER.md)" : f.target === "memory" ? "Notes (MEMORY.md)" : f.target === "project" ? "This project" : f.target === "soul" ? "Personality (SOUL.md)" : `Fact: ${f.path.split("/").pop()}`;
+      lines.push(`${name} · ${f.chars}${f.cap ? `/${f.cap}` : ""} chars`);
+      if (f.target !== "soul" && f.target !== "fact") for (const e of f.entries.slice(0, 20)) lines.push(`  • ${e}`);
+    }
+    if (lines.length === 0) lines.push("Nothing saved yet. Tell Fry to remember something, or write USER.md yourself with /memory edit user.");
+    lines.push("", "/memory edit user|memory|project|soul opens a file. Changes apply from the next session.");
+    this.notice("info", lines.join("\n"));
+  }
+
+  private gatewayHub(): void {
+    const gw = this.opts.gateway;
+    if (!gw) return this.notice("info", "The gateway is not available here.");
+    const status = gw.status();
+    const items: SelectItem[] = [];
+    for (const p of gw.pending()) items.push({ value: `pair:${p.code}`, label: `Approve ${p.name}`, description: `${p.platform} · code ${p.code} · ${p.minutesLeft} min left · enter approves` });
+    items.push({ value: "connect", label: gw.hasToken() ? "Change the Telegram bot" : "Connect Telegram", description: gw.hasToken() ? "replace the saved bot token" : "paste the token @BotFather gives you" });
+    const allowed = gw.allowed();
+    if (allowed.length > 0) items.push({ value: "people", label: "People who can use Fry", description: allowed.map((u) => `${u.name}${u.owner ? " (owner)" : ""}`).join(", ") });
+    items.push({ value: "how", label: "How it works", description: status.running ? "the gateway is running" : "start it with fry gateway in a terminal" });
+    this.showPicker(items, `Gateway · ${status.detail}`, (value) => {
+      if (value.startsWith("pair:")) {
+        try {
+          this.notice("success", gw.approve(value.slice(5)));
+        } catch (error) {
+          this.notice("error", error instanceof Error ? error.message : String(error));
+        }
+        return;
+      }
+      if (value === "connect") return this.connectTelegram(gw);
+      if (value === "people") return this.notice("info", allowed.map((u) => `${u.name} · ${u.platform}${u.owner ? " · owner" : ""}`).join("\n") + "\nRemove someone with fry gateway revoke <name>.");
+      this.notice(
+        "info",
+        [
+          "Chat with Fry from your phone:",
+          "1. Connect Telegram here (a bot token from @BotFather).",
+          "2. Run fry gateway in a terminal (or as a service: fry gateway --print-service).",
+          "3. Message your bot. It replies with a pairing code; approve it here or with fry gateway pair <code>.",
+          "Approvals come to the chat as buttons. Scheduled jobs (fry cron, or ask Fry to schedule something) deliver there too.",
+        ].join("\n"),
+      );
+    });
+  }
+
+  private connectTelegram(gw: GatewayControl): void {
+    const prompt = new SecretPrompt(
+      this.theme,
+      "Telegram bot token",
+      "In Telegram, message @BotFather, send /newbot and copy the token it gives you (123456789:AA…). It stays hidden, is checked with Telegram, and saved in Fry's key file. enter saves · esc goes back.",
+    );
+    prompt.onCancel = () => this.gatewayHub();
+    prompt.onSubmit = (token) => {
+      this.closePanel();
+      if (!token.trim()) return this.gatewayHub();
+      this.notice("info", "Checking the token with Telegram…");
+      gw.connect(token.trim()).then(
+        (bot) => this.notice("success", `Connected to @${bot}. Next: run fry gateway in a terminal, message @${bot}, and approve the code it sends you with /gateway.`),
+        (error) => this.notice("error", `Telegram did not accept that token: ${error instanceof Error ? error.message : String(error)}. Nothing was saved.`),
+      );
+    };
+    this.showPanel(prompt);
+  }
+
   private findAgent(id: string): AgentSpec | undefined {
     return this.opts.agents?.().find((a) => a.id === id);
   }
@@ -1092,7 +1206,7 @@ export class ChatApp {
    * user directly, and Fry comes back when it ends (after Enter, so its output can be read).
    * Resolves with the exit code, or undefined when the command could not start.
    */
-  private async handOver(command: string[], intro: string[]): Promise<number | undefined> {
+  private async handOver(command: string[], intro: string[], pause = true): Promise<number | undefined> {
     if (this.session.busy) {
       this.notice("warning", "Wait for the current reply, or press esc first.");
       return undefined;
@@ -1112,14 +1226,16 @@ export class ChatApp {
       });
       child.once("exit", (status) => resolve(status ?? 1));
     });
-    out.write(`\n\x1b[2m${code === 0 ? "Done." : `Ended with exit code ${code ?? "unknown"}.`} Press Enter to return to Fry.\x1b[0m`);
-    await new Promise<void>((resolve) => {
-      const rl = createInterface({ input: process.stdin });
-      rl.once("line", () => {
-        rl.close();
-        resolve();
+    if (pause || code !== 0) {
+      out.write(`\n\x1b[2m${code === 0 ? "Done." : `Ended with exit code ${code ?? "unknown"}.`} Press Enter to return to Fry.\x1b[0m`);
+      await new Promise<void>((resolve) => {
+        const rl = createInterface({ input: process.stdin });
+        rl.once("line", () => {
+          rl.close();
+          resolve();
+        });
       });
-    });
+    }
     this.tui.start();
     this.tui.requestRender(true);
     return code;

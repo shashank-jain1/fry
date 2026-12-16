@@ -15,7 +15,47 @@ export interface SessionRow {
   eventCount: number;
 }
 
-const SCHEMA_VERSION = 1;
+/** A match from searching every session (Phase 5 §3). */
+export interface SearchHit {
+  sessionId: string;
+  seq: number;
+  ts: number;
+  role: "user" | "assistant" | "tool" | "shell";
+  /** The matching text around the hit, with matches in [brackets]. */
+  snippet: string;
+  title: string | null;
+  cwd: string;
+  parentId: string | null;
+  model: string;
+}
+
+const SCHEMA_VERSION = 2;
+const INDEXED_TOOL_CHARS = 2_000;
+
+/** The text of an event that the search index keeps, or undefined for events it skips. */
+function searchEntry(data: LoggedEventData): { role: SearchHit["role"]; text: string } | undefined {
+  switch (data.type) {
+    case "user.message":
+      return { role: "user", text: data.text };
+    case "assistant.message": {
+      const text = data.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim();
+      return text ? { role: "assistant", text } : undefined;
+    }
+    case "tool.result":
+      return data.content ? { role: "tool", text: `${data.name}: ${data.content.slice(0, INDEXED_TOOL_CHARS)}` } : undefined;
+    case "user.shell":
+      return { role: "shell", text: `$ ${data.command}\n${data.output.slice(0, INDEXED_TOOL_CHARS)}` };
+    default:
+      return undefined;
+  }
+}
+
+/** Words of a query as an FTS5 expression: each word quoted, so FTS syntax in the text cannot break it. */
+export function ftsQuery(query: string, join: "AND" | "OR" = "AND"): string | undefined {
+  const words = query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 12) ?? [];
+  if (words.length === 0) return undefined;
+  return words.map((w) => `"${w.replace(/"/g, "")}"`).join(` ${join} `);
+}
 
 /**
  * Append-only session store on SQLite. One row per event, ordered by a per-session
@@ -26,6 +66,7 @@ export class EventLog {
   private db: DatabaseSync;
   private insertEvent: StatementSync;
   private touchSession: StatementSync;
+  private insertSearch: StatementSync;
 
   constructor(path: string) {
     this.path = path;
@@ -37,11 +78,18 @@ export class EventLog {
       "INSERT INTO events (session_id, seq, ts, type, data) VALUES (?, ?, ?, ?, ?)",
     );
     this.touchSession = this.db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?");
+    this.insertSearch = this.db.prepare("INSERT INTO search (session_id, seq, role, text) VALUES (?, ?, ?, ?)");
   }
 
   private migrate(): void {
     const row = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
     if (row.user_version >= SCHEMA_VERSION) return;
+    if (row.user_version < 1) this.createTables();
+    if (row.user_version < 2) this.createSearch();
+    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  }
+
+  private createTables(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
         id         TEXT PRIMARY KEY,
@@ -61,8 +109,29 @@ export class EventLog {
         PRIMARY KEY (session_id, seq)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
-      PRAGMA user_version = ${SCHEMA_VERSION};
     `);
+  }
+
+  /** The full-text index, filled from any events already logged (once, on upgrade). */
+  private createSearch(): void {
+    this.db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(session_id UNINDEXED, seq UNINDEXED, role UNINDEXED, text, tokenize = 'porter unicode61');`);
+    const insert = this.db.prepare("INSERT INTO search (session_id, seq, role, text) VALUES (?, ?, ?, ?)");
+    const rows = this.db.prepare("SELECT session_id, seq, data FROM events WHERE type IN ('user.message', 'assistant.message', 'tool.result', 'user.shell')").iterate() as Iterable<{
+      session_id: string;
+      seq: number;
+      data: string;
+    }>;
+    this.db.exec("BEGIN");
+    try {
+      for (const r of rows) {
+        const entry = searchEntry(JSON.parse(r.data) as LoggedEventData);
+        if (entry) insert.run(r.session_id, r.seq, entry.role, entry.text);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   createSession(opts: { cwd: string; model: string; parentId?: string; now?: number }): string {
@@ -78,6 +147,8 @@ export class EventLog {
   append(sessionId: string, data: LoggedEventData, now: number = Date.now()): LoggedEvent {
     const seq = this.nextSeq(sessionId);
     this.insertEvent.run(sessionId, seq, now, data.type, JSON.stringify(data));
+    const entry = searchEntry(data);
+    if (entry) this.insertSearch.run(sessionId, seq, entry.role, entry.text);
     this.touchSession.run(now, sessionId);
     if (data.type === "model.changed") {
       this.db.prepare("UPDATE sessions SET model = ? WHERE id = ?").run(data.model, sessionId);
@@ -127,6 +198,32 @@ export class EventLog {
         : this.db.prepare(`${SESSION_SELECT} ORDER BY s.updated_at DESC LIMIT ?`).all(limit)
     ) as unknown as RawSessionRow[];
     return rows.map(toSessionRow);
+  }
+
+  /**
+   * Search every session, best match first (bm25, then newest). All words must match; when
+   * nothing does, any word may.
+   */
+  search(query: string, opts: { limit?: number; exclude?: readonly string[]; topLevelOnly?: boolean } = {}): SearchHit[] {
+    const limit = Math.min(Math.max(opts.limit ?? 10, 1), 100);
+    const exclude = new Set(opts.exclude ?? []);
+    const run = (expr: string) =>
+      this.db
+        .prepare(
+          `SELECT f.session_id, f.seq, f.role, snippet(search, 3, '[', ']', '…', 24) AS snippet, s.title, s.cwd, s.parent_id, s.model, e.ts
+           FROM search f JOIN sessions s ON s.id = f.session_id JOIN events e ON e.session_id = f.session_id AND e.seq = f.seq
+           WHERE search MATCH ? ORDER BY bm25(search), e.ts DESC LIMIT ?`,
+        )
+        .all(expr, limit * 3 + exclude.size) as Array<{ session_id: string; seq: number; role: SearchHit["role"]; snippet: string; title: string | null; cwd: string; parent_id: string | null; model: string; ts: number }>;
+    const all = ftsQuery(query, "AND");
+    if (!all) return [];
+    let rows = run(all);
+    const any = ftsQuery(query, "OR");
+    if (rows.length === 0 && any && any !== all) rows = run(any);
+    return rows
+      .filter((r) => !exclude.has(r.session_id) && (!opts.topLevelOnly || (!r.parent_id && !r.model.startsWith("workflow:"))))
+      .slice(0, limit)
+      .map((r) => ({ sessionId: r.session_id, seq: r.seq, ts: r.ts, role: r.role, snippet: r.snippet, title: r.title, cwd: r.cwd, parentId: r.parent_id, model: r.model }));
   }
 
   close(): void {

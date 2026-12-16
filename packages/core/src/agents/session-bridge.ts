@@ -10,6 +10,7 @@ import type { AgentToolState, LoggedEvent, LoggedEventData, PermissionRequest, T
 import { checkPermission, AGENT_TOOL, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "../permissions.js";
 import { type ModelInfo, modelRef, type Part, type StopReason, type Usage, ZERO_USAGE } from "../provider.js";
 import { visibleEvents } from "../context/view.js";
+import { renderMemory } from "../instructions.js";
 import { agentParts } from "../models/resolve.js";
 import { displayPath, isInside, resolvePath } from "../tools/files.js";
 import type { AgentBackendHost, AgentBackendSession, AgentPermissionOption, AgentPermissionRequest, AgentPromptBlock, AgentStopReason, AgentUpdate } from "./types.js";
@@ -105,6 +106,7 @@ export class AgentBridge {
   reportedModel: string | undefined;
   /** Set when the agent session is new and Fry's conversation so far must be passed on. */
   private needsBriefing = false;
+  private memoryBriefed = false;
 
   constructor(
     private readonly host: AgentBridgeHost,
@@ -161,6 +163,12 @@ export class AgentBridge {
       }
     }
     let prompt = this.promptBlocks(text);
+    // A fresh agent session gets the memory snapshot once (Phase 5 §2.3).
+    if (!this.memoryBriefed) {
+      this.memoryBriefed = true;
+      const memory = this.memorySnapshot();
+      if (memory) prompt = [{ type: "text", text: memory }, ...prompt];
+    }
     if (this.needsBriefing) {
       this.needsBriefing = false;
       const brief = this.briefing();
@@ -241,6 +249,8 @@ export class AgentBridge {
       this.opening = undefined;
     }
     this.backend = backend;
+    // A resumed agent session already had the memory snapshot; a fresh one gets it.
+    this.memoryBriefed = backend.agentSessionId === resume;
     if (backend.agentSessionId !== resume) {
       this.host.record({ type: "agent.session", agent: agentId, agentSessionId: backend.agentSessionId });
       // A fresh agent session knows nothing of the conversation so far.
@@ -475,6 +485,12 @@ export class AgentBridge {
   }
 
   /** A short account of the conversation so far, for an agent session that starts fresh. */
+  private memorySnapshot(): string | undefined {
+    const event = this.host.events().find((e) => e.type === "context.instructions" && !e.update);
+    const files = event?.type === "context.instructions" ? event.files.filter((f) => f.kind === "memory") : [];
+    return files.length > 0 ? renderMemory(files) : undefined;
+  }
+
   private briefing(): string | undefined {
     const events = visibleEvents(this.host.events());
     const lines: string[] = [];

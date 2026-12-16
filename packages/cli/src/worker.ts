@@ -11,12 +11,15 @@ import {
   type McpServerConfig,
   type ModelInfo,
   type PermissionMode,
+  MemoryStore,
   Redactor,
   type SandboxConfig,
   sandboxAvailable,
   Session,
   type SessionOptions,
   type SessionRow,
+  type BudgetLimits,
+  type ToolServices,
   TrustStore,
 } from "@fry/core";
 import type { AuthStore } from "./auth.js";
@@ -52,6 +55,11 @@ export interface OpenRequest {
   /** Permission mode; the folder's configured mode (or ask) when absent. */
   mode?: PermissionMode;
   resumeId?: string;
+  /** Appended to the system prompt: a chat platform's note, or a scheduled run's (Phase 5 §4). */
+  systemPromptAppend?: string;
+  /** Tool services for this session; `jobs` also adds the schedule tool (Phase 5 §7.4). */
+  services?: Partial<ToolServices>;
+  budget?: BudgetLimits;
 }
 
 export interface WorkerSession {
@@ -130,7 +138,8 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       ...(opts.agentBackends ? { agentBackends: opts.agentBackends } : {}),
       ...(checkpoints ? { checkpoints } : {}),
       ...(sandbox ? { sandbox, secretFiles: [opts.auth.path] } : {}),
-      tools: builtinTools({ agents: ext.agents, extra: ext.tools }),
+      tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: true }),
+      memory: new MemoryStore({ configDir: opts.paths.config, dataDir: opts.paths.data, cwd }),
       ...(ext.agents.length > 0 ? { agents: ext.agents } : {}),
       ...(ext.hooks ? { hooks: ext.hooks } : {}),
     };
@@ -152,7 +161,15 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       const model = resolveModel(request.model);
       if (!(await opts.provider.isConfigured(model))) throw new Error(`${model.provider}/${model.id} needs an API key for ${model.provider}.`);
       const { base, ext } = await prepare(request.cwd, request.mcpServers);
-      const options: SessionOptions = { ...base, model, ...(request.mode ? { mode: request.mode } : {}) };
+      const options: SessionOptions = {
+        ...base,
+        model,
+        ...(request.mode ? { mode: request.mode } : {}),
+        ...(request.systemPromptAppend ? { systemPromptAppend: request.systemPromptAppend } : {}),
+        ...(request.services ? { services: request.services } : {}),
+        ...(request.budget ? { budget: request.budget } : {}),
+        ...(request.services?.jobs ? { tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: true, schedule: true }) } : {}),
+      };
       let session: Session;
       try {
         session = request.resumeId ? Session.resume(request.resumeId, options) : Session.create(options);

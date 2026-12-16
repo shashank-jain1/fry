@@ -13,13 +13,29 @@ import { todoTool } from "./todo.js";
 import { webFetchTool } from "./web-fetch.js";
 import type { AnyTool, ToolSessionState } from "./types.js";
 import { writeTool } from "./write.js";
+import { memoryTool } from "../memory/tool.js";
+import { scheduleTool } from "../schedule/tool.js";
 
 /**
  * The built-in tools, sorted by name. The list never changes during a session, so the
  * tool block of the prompt stays byte-identical and cacheable.
  */
-export function builtinTools(opts: { agents?: readonly AgentDefinition[]; extra?: readonly AnyTool[] } = {}): AnyTool[] {
-  const tools: AnyTool[] = [bashTool, editTool, globTool, grepTool, readTool, sessionSearchTool, createTaskTool(opts.agents), todoTool, webFetchTool, writeTool, ...(opts.extra ?? [])];
+export function builtinTools(opts: { agents?: readonly AgentDefinition[]; extra?: readonly AnyTool[]; memory?: boolean; schedule?: boolean } = {}): AnyTool[] {
+  const tools: AnyTool[] = [
+    bashTool,
+    editTool,
+    globTool,
+    grepTool,
+    readTool,
+    sessionSearchTool,
+    createTaskTool(opts.agents),
+    todoTool,
+    webFetchTool,
+    writeTool,
+    ...(opts.memory ? [memoryTool] : []),
+    ...(opts.schedule ? [scheduleTool] : []),
+    ...(opts.extra ?? []),
+  ];
   return tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 

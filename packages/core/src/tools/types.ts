@@ -1,3 +1,6 @@
+import type { Delivery, Job, JobStore } from "../schedule/jobs.js";
+import type { SearchHit } from "../log.js";
+import type { MemoryStore } from "../memory/store.js";
 import type { FileTracker } from "./files.js";
 import type { Spill } from "./spill.js";
 
@@ -43,6 +46,14 @@ export interface ShellSandbox {
 /** Session-level capabilities for tools such as session_search and task. */
 export interface ToolServices {
   searchSessions?(query: SessionSearchQuery): SessionSearchResult;
+  /** Memory files (Phase 5 §2). */
+  memory?: MemoryStore;
+  /** Search every earlier session (Phase 5 §3). */
+  searchAll?(query: string, limit: number): SearchHit[];
+  /** Scheduled jobs (Phase 5 §7.4): the store and where new jobs deliver. `running`: a gateway is running them. */
+  jobs?: { store: JobStore; defaults: { deliver: Delivery; cwd: string; model?: string; createdBy: Job["createdBy"] }; running?: boolean };
+  /** A short transcript of one session: user and assistant messages. */
+  transcript?(sessionId: string): { title: string | null; cwd: string; createdAt: number; text: string } | undefined;
   runSubagent?(request: SubagentRequest, ctx: ToolContext): Promise<SubagentResult>;
 }
 
@@ -127,6 +138,11 @@ export interface ToolAction {
   schedule?: ToolKind;
   /** The call asks to run outside the sandbox: it always needs the user's approval. */
   escapesSandbox?: boolean;
+  /**
+   * The kind permission checks use for this call, when it differs from the tool's: the
+   * schedule tool lists jobs freely ("meta") but asks before creating one ("exec").
+   */
+  permission?: ToolKind;
 }
 
 export interface Tool<A = Record<string, unknown>> {

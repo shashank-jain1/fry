@@ -60,7 +60,7 @@ export type LoggedEventData =
     }
   | { type: "task.merged"; task: string; branch: string; commit: string }
   /** Project instruction files (AGENTS.md), sent ahead of the first user message. */
-  | { type: "context.instructions"; files: { path: string; text: string }[]; update?: boolean }
+  | { type: "context.instructions"; files: { path: string; text: string; kind?: "memory" }[]; update?: boolean }
   /** The result of one tool call. Every call gets exactly one, in the order the model made them. */
   | {
       type: "tool.result";

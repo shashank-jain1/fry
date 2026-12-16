@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import {
   type Effort,
@@ -12,6 +13,9 @@ import {
   exportMarkdown,
   FRY_VERSION,
   fryPaths,
+  listProfiles,
+  MemoryStore,
+  JobStore,
   type ModelInfo,
   type ModelProvider,
   isAgentModel,
@@ -29,19 +33,26 @@ import {
   withBuiltinAgents,
 } from "@fry/core";
 import { DEFAULT_MODEL_ORDER } from "@fry/providers";
-import { ChatApp, modelLabel, ProcessTerminal, relativeTime, renderTranscript, Theme } from "@fry/tui";
+import { ChatApp, type GatewayControl, modelLabel, ProcessTerminal, relativeTime, renderTranscript, Theme } from "@fry/tui";
 import { runAcpServer } from "./acp-server.js";
 import { AGENTS_SAFETY_NOTE, agentsCommand, createAgentHost } from "./agents.js";
 import { authCommand } from "./auth-command.js";
-import { AuthStore } from "./auth.js";
+import { memoryCommand, searchCommand } from "./memory-command.js";
+import { cronCommand } from "./cron-command.js";
+import { AccessStore } from "./gateway/access.js";
+import { gatewayCommand, gatewayStatus, telegramToken } from "./gateway/command.js";
+import { Gateway } from "./gateway/core.js";
+import { TelegramAdapter, telegramGetMe } from "./gateway/telegram.js";
+import type { GatewayConfig } from "./gateway/core.js";
+import { AuthStore, readSecret } from "./auth.js";
 import { DELEGATE_OPTIONS, DELEGATE_USAGE, delegateCommand, delegateLauncher } from "./delegate.js";
 import { buildProvider, modelsCommand } from "./models.js";
 import { runMcpServer } from "./mcp-server.js";
-import { createWorkerHost } from "./worker.js";
+import { createWorkerHost, type WorkerHost } from "./worker.js";
 import { loadConfig, withProjectSettings } from "./config.js";
 import { extensionsReport, loadExtensions } from "./extensions.js";
 import { type WorkflowContext, workflowCommand, workflowLauncher } from "./workflows.js";
-import { watchForNotifications } from "./notify.js";
+import { desktopNotifier, watchForNotifications } from "./notify.js";
 
 const USAGE = `fry ${FRY_VERSION} — coding agent and personal assistant
 
@@ -51,6 +62,11 @@ Usage
   fry -c                    Continue the most recent session in this directory
   fry -r <id>               Resume a session by id
   fry sessions              List recent sessions in this directory (--all for every directory)
+  fry search <words>        Search every past session (--json)
+  fry memory                What Fry remembers (path: where the files are; forget <words>: remove an entry)
+  fry profiles              List profiles (use one with --profile)
+  fry gateway               Run Fry for chat (Telegram), scheduled jobs and webhooks; \`fry gateway help\` for setup and pairing
+  fry cron add "<when>" "<prompt>"   Schedule a prompt ("every weekday at 9am"); \`fry cron help\` for more
   fry replay [id]           Print a session transcript from the log (default: most recent)
   fry export [id]           Write a session as Markdown (--format json for raw events, -o file)
   fry models                Models from providers with a key (--all for every provider, --refresh for models.dev)
@@ -78,6 +94,7 @@ Options
       --mode <mode>         Permissions: ask (default), auto-edit, full, plan
       --json                With -p, print events as JSON lines
       --inline              Draw below the prompt in the normal screen instead of using the whole terminal
+  -P, --profile <name>      Use a separate profile: its own config, keys, memory, sessions, chats and jobs
   -h, --help                Show this help
   -v, --version             Show the version
 
@@ -106,6 +123,14 @@ async function main(): Promise<number> {
       format: { type: "string" },
       output: { type: "string", short: "o" },
       input: { type: "string", short: "i", multiple: true },
+      profile: { type: "string", short: "P" },
+      to: { type: "string" },
+      name: { type: "string" },
+      cwd: { type: "string" },
+      budget: { type: "string" },
+      workflow: { type: "string" },
+      loud: { type: "boolean" },
+      "print-service": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -114,9 +139,21 @@ async function main(): Promise<number> {
   if (values.help) return print(USAGE);
   if (values.version) return print(FRY_VERSION);
 
-  const paths = fryPaths();
+  let paths: ReturnType<typeof fryPaths>;
+  try {
+    paths = fryPaths(process.env, values.profile ?? process.env.FRY_PROFILE);
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+  // Child processes (agents, workers, the gateway's runs) stay in the same profile.
+  if (paths.profile) process.env.FRY_PROFILE = paths.profile;
   const cwd = process.cwd();
   const [command, ...rest] = positionals;
+  if (command === "profiles") {
+    const names = [...new Set([...listProfiles(), ...(paths.profile ? [paths.profile] : [])])].sort();
+    print(["default", ...names].map((n) => `${n === (paths.profile ?? "default") ? "*" : " "} ${n}`).join("\n"));
+    return print("Use one with `fry --profile <name>` (or FRY_PROFILE). A new name creates the profile on first use.");
+  }
   const auth = new AuthStore(paths.config);
   if (command === "auth") {
     const { pi } = await buildProvider(loadConfig(paths.config), { version: FRY_VERSION, auth, dataDir: paths.data, ollama: false });
@@ -147,6 +184,14 @@ async function main(): Promise<number> {
 
   try {
     if (command === "sessions") return listSessions(log, values.all ? undefined : cwd);
+    if (command === "search") return searchCommand(rest, { log, print: (l) => void print(l), json: values.json ?? false });
+    if (command === "memory") {
+      return await memoryCommand(rest, {
+        memory: new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd }),
+        print: (l) => void print(l),
+        ...(process.stdin.isTTY ? { confirm: askYesNo } : {}),
+      });
+    }
     if (command === "replay") return replay(log, cwd, rest[0]);
     if (command === "export") return exportSession(log, cwd, rest[0], values.format, values.output);
     if (command === "models") {
@@ -167,6 +212,75 @@ async function main(): Promise<number> {
     const { model } = chosen;
     if (!model) return fail(chosen.notice ?? "No model available.");
 
+    if (command === "gateway" || command === "cron") {
+      for (const n of built.notices) process.stderr.write(`fry: ${n}\n`);
+      const jobs = new JobStore(paths.data);
+      let host: WorkerHost | undefined;
+      const makeHost = () =>
+        (host ??= createWorkerHost({
+          paths,
+          auth,
+          provider,
+          log,
+          model,
+          defaultCwd: cwd,
+          version: FRY_VERSION,
+          agentBackends: agentHost,
+          notice: (text) => void process.stderr.write(`fry: ${text}\n`),
+          ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
+        }));
+      const gatewayConfig = config.gateway ?? {};
+      const notifier = desktopNotifier((s) => void process.stderr.write(s));
+      const access = new AccessStore(paths.data);
+      if (command === "gateway") {
+        return await gatewayCommand(values["print-service"] ? ["--print-service"] : rest, {
+          dataDir: paths.data,
+          configDir: paths.config,
+          auth,
+          jobs,
+          config: gatewayConfig,
+          print: (l) => void print(l),
+          ...(process.stdin.isTTY ? { readSecret } : {}),
+          host: makeHost,
+          ...(values.model || config.gateway?.model || remembered ? { defaultModel: values.model ?? config.gateway?.model ?? remembered } : {}),
+          isTrusted: (p) => trust.isTrusted(p),
+          memory: (dir) => new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd: dir }),
+          notify: notifier,
+        });
+      }
+      const running = gatewayStatus(paths.data) !== undefined;
+      const owner = access.ownerChat();
+      return await cronCommand(
+        rest,
+        {
+          ...(values.to ? { to: values.to } : {}),
+          ...(values.name ? { name: values.name } : {}),
+          ...(values.cwd ? { cwd: values.cwd } : {}),
+          ...(values.model ? { model: values.model } : {}),
+          ...(values.mode ? { mode: values.mode } : {}),
+          ...(values.budget ? { budget: values.budget } : {}),
+          ...(values.workflow ? { workflow: values.workflow } : {}),
+          ...(values.loud ? { loud: true } : {}),
+          ...(values.input ? { input: values.input } : {}),
+        },
+        {
+          jobs,
+          cwd,
+          print: (l) => void print(l),
+          ...(owner ? { ownerChat: owner } : {}),
+          gatewayRunning: running,
+          runNow: async (job) => {
+            // Chat delivery needs the bot; without a token the result is shown here.
+            const token = telegramToken(auth);
+            const adapters = token && job.deliver !== "local" ? [new TelegramAdapter({ token, ...(gatewayConfig.telegramApiBase ? { apiBase: gatewayConfig.telegramApiBase } : {}) })] : [];
+            const gateway = new Gateway({ adapters, access, host: makeHost(), jobs, dataDir: paths.data, config: gatewayConfig, notify: notifier, log: (l) => void process.stderr.write(`${l}\n`) });
+            const outcome = await gateway.run(Gateway.jobTask(job, Date.now()));
+            jobs.finish(job.id, { at: Date.now(), status: outcome.status, ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}), cost: outcome.cost }, Date.now());
+            return outcome;
+          },
+        },
+      );
+    }
     if (command === "acp" || command === "mcp") {
       if (chosen.notice) process.stderr.write(`fry: ${chosen.notice}\n`);
       for (const n of built.notices) process.stderr.write(`fry: ${n}\n`);
@@ -231,7 +345,15 @@ async function main(): Promise<number> {
       agentBackends: agentHost,
       ...(checkpoints ? { checkpoints } : {}),
       ...(sandbox ? { sandbox, secretFiles: [auth.path] } : {}),
-      tools: builtinTools({ agents, extra: ext.tools }),
+      tools: builtinTools({ agents, extra: ext.tools, memory: true, schedule: true }),
+      memory: new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd }),
+      services: {
+        jobs: {
+          store: new JobStore(paths.data),
+          defaults: { deliver: new AccessStore(paths.data).ownerChat() ?? "local", cwd, createdBy: "tui" },
+          running: gatewayStatus(paths.data) !== undefined,
+        },
+      },
       agents,
       ...(ext.hooks ? { hooks: ext.hooks } : {}),
     };
@@ -306,6 +428,8 @@ async function main(): Promise<number> {
       agents: () => agentHost.list(),
       agentModels: async (agentId) => (await agentHost.models?.(agentId, cwd)) ?? [],
       refreshAgents: () => agentHost.refresh?.(),
+      memory: new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd }),
+      gateway: gatewayControl(paths.data, auth, config.gateway ?? {}),
       ...(hint ? { hint } : {}),
       onModelChange: (ref) => {
         // A model picked in the app is the default next time, unless --model or config says otherwise.
@@ -499,6 +623,39 @@ function exportSession(log: EventLog, cwd: string, id: string | undefined, forma
   }
   writeFileSync(resolve(output), text, { mode: 0o600 });
   return print(`Wrote ${shortId(row.id)} to ${output} (${events.length} events).`);
+}
+
+/** /gateway in the TUI: status, pairing and the Telegram token (Phase 5 §6). */
+function gatewayControl(dataDir: string, auth: AuthStore, gateway: GatewayConfig): GatewayControl {
+  const access = new AccessStore(dataDir);
+  return {
+    status: () => {
+      const s = gatewayStatus(dataDir);
+      return s ? { running: true, detail: `running${s.bot ? ` as @${s.bot}` : ""}` } : { running: false, detail: telegramToken(auth) ? "not running (start: fry gateway)" : "not set up" };
+    },
+    pending: () => access.pending().map((p) => ({ code: p.code, name: p.name, platform: p.platform, minutesLeft: Math.max(1, Math.round((p.expires - Date.now()) / 60_000)) })),
+    allowed: () => access.allowed().map((u) => ({ name: u.name, platform: u.platform, owner: u.owner === true })),
+    approve: (code) => {
+      const user = access.approve(code);
+      return `Approved ${user.name} on ${user.platform}${user.owner ? " as the owner" : ""}. They can talk to Fry now.`;
+    },
+    hasToken: () => telegramToken(auth) !== undefined,
+    connect: async (token) => {
+      const bot = await telegramGetMe(token, gateway.telegramApiBase ? { apiBase: gateway.telegramApiBase } : {});
+      auth.set("telegram", token);
+      return bot.username;
+    },
+  };
+}
+
+async function askYesNo(question: string): Promise<boolean> {
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = await new Promise<string>((resolve) => rl.question(`${question} [y/N] `, resolve));
+    return /^y(es)?$/i.test(answer.trim());
+  } finally {
+    rl.close();
+  }
 }
 
 async function readStdin(): Promise<string> {

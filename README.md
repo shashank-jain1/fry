@@ -1,6 +1,6 @@
 # Fry
 
-A coding agent and personal assistant for the terminal. Fry is at **Phase 4** of [PLAN.md](PLAN.md). It reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky, and logs every step so a session can be resumed and replayed. It also keeps long sessions cheap through compaction and caching, and can undo its changes. It can be extended with skills, commands, agents, hooks and MCP servers (Claude Code's formats work unchanged), and it runs multi-step workflows that can be stopped and resumed. It works with about 40 model providers, custom endpoints and local Ollama models, can hand a turn or a whole task to other coding agents on your machine (opencode, Claude Agent, Codex, Gemini CLI and anything else that speaks ACP), and checks their work before keeping it.
+A coding agent and personal assistant for the terminal. Fry is at **Phase 5** of [PLAN.md](PLAN.md). It reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky, and logs every step so a session can be resumed and replayed. It also keeps long sessions cheap through compaction and caching, and can undo its changes. It can be extended with skills, commands, agents, hooks and MCP servers (Claude Code's formats work unchanged), and it runs multi-step workflows that can be stopped and resumed. It works with about 40 model providers, custom endpoints and local Ollama models, can hand a turn or a whole task to other coding agents on your machine (opencode, Claude Agent, Codex, Gemini CLI and anything else that speaks ACP), and checks their work before keeping it. As a personal assistant it remembers what you tell it across sessions, can be reached from Telegram (with approvals as buttons on your phone), and runs jobs on a schedule or when a webhook arrives.
 
 The design is in [PLAN.md](PLAN.md); the checklist for each phase is in [docs/phases](docs/phases/).
 
@@ -47,12 +47,17 @@ ln -s "$PWD/packages/cli/dist/main.js" ~/.local/bin/fry
 | `fry extensions` | Skills, commands, agents, hooks and MCP servers found for this folder |
 | `fry workflow list\|run\|resume\|runs\|show` | Run workflows; `run <name> key=value …`, `resume <run-id>` |
 | `fry trust [path]` | Let a folder's settings allow tools, run hooks and start MCP servers |
+| `fry search <words>` | Search every past session (stemmed, best match first) |
+| `fry memory` | What Fry remembers (`path` shows the files, `forget <words>` removes an entry) |
+| `fry gateway` | Run Fry for Telegram, scheduled jobs and webhooks; `setup`, `pending`, `pair <code>`, `revoke`, `status`, `--print-service` |
+| `fry cron add "<when>" "<prompt>"` | Schedule a prompt (`"every weekday at 9am"`, `"in 20 minutes"`, cron syntax); `brief`, `list`, `rm`, `pause`, `resume`, `run`, `log` |
+| `fry profiles` | List profiles; `--profile <name>` keeps separate config, keys, memory, chats and jobs |
 
 Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, any `provider/model-id`, `ollama/<name>`, `role:<role>` or `agent/<id>`), `-e, --effort` (`off`, `low`, `medium`, `high`, `max`), `--mode` (`ask`, `auto-edit`, `full`, `plan`) and `--inline`.
 
 Fry uses the whole terminal window: the conversation scrolls in its own area and the input box stays at the bottom. When you quit, the conversation is printed to your normal terminal. `--inline`, or `"fullscreen": false` in the config, draws below your prompt instead, in the terminal's own scrollback.
 
-Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/delegate`, `/goal`, `/review`, `/security-review`, `/exit`, plus your own commands and skills as `/name`.
+Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/memory`, `/remember`, `/gateway`, `/delegate`, `/goal`, `/review`, `/security-review`, `/exit`, plus your own commands and skills as `/name`.
 
 - **Esc** interrupts the model and any running tools; work so far is kept.
 - **Mouse wheel, PageUp/PageDown, Home/End** scroll the conversation; **Ctrl+Shift+F** searches it. Dragging selects text and copies it to the clipboard.
@@ -149,6 +154,16 @@ Any provider pi-ai supports works with its usual API key: Anthropic, Google, Ope
 
 **Manager mode.** `fry delegate "add retries; add a --verbose flag" --agents opencode,claude --check "pnpm test" --review` asks the planner to split the goal, gives each task to an agent in its own git worktree, then verifies each one itself: the diff, your checks, and optionally a second model's review. Tasks that pass are merged one at a time with the checks re-run after each; failed ones stay on their `fry/…` branch. In ask mode every merge waits for your approval. `/delegate` does the same in the TUI with a live task board.
 
+## Personal assistant
+
+**Memory.** Fry keeps what it should remember in plain Markdown files you can read and edit: `USER.md` (about you), `MEMORY.md` (notes and facts; long facts get their own file under `memory/`), and a memory per project folder kept in Fry's data folder. Each new session gets them as a snapshot; the model saves to them with its `memory` tool, and you can with `/remember <text>` (which also works with agent backends and in chat). Entries that look like instructions or secrets are refused. `/memory` shows them and `/memory edit user` opens one in your editor. `SOUL.md` sets Fry's personality. Anything never saved can still be found: `fry search` and the `session_search` tool look through every past session.
+
+**Telegram.** Create a bot with @BotFather, then run `fry gateway setup` (or `/gateway` in Fry) to paste its token, and `fry gateway` to start. Nobody can use the bot until you approve them: a stranger gets a pairing code, which you approve with `fry gateway pair <code>` or from `/gateway`. Each chat has its own session. Progress is edited into one message as Fry works, approval requests arrive as Allow / Deny buttons (denied after 10 minutes without an answer), and `/new`, `/stop`, `/status`, `/model`, `/mode`, `/cd`, `/memory`, `/remember`, `/jobs`, `/approve`, `/deny` and `/resume` work in the chat. `fry gateway --print-service` prints a systemd or launchd unit if you want it always running.
+
+**Scheduled jobs.** `fry cron add "every weekday at 9am" "summarise my open PRs"` (or just ask Fry in chat: "remind me every evening to…"). Each run is a fresh session in plan mode with a $0.50 budget unless the job says otherwise, and its reply goes to your Telegram chat, or to a desktop notification. A run with nothing to report answers `[SILENT]` and sends nothing. Jobs run while `fry gateway` is running; a run missed by less than two hours runs once when it starts. `fry cron brief "every day at 8am"` sets up a daily brief.
+
+**Webhooks.** With `gateway.webhooks` in the config, `POST /hooks/<name>` (signed with HMAC-SHA256; GitHub's `X-Hub-Signature-256` works) starts a run or a workflow and delivers the result. It listens on 127.0.0.1 unless you change `host`; the event body reaches the model as untrusted data.
+
 ## Configuration
 
 `~/.config/fry/config.json` (all fields optional):
@@ -160,6 +175,8 @@ Any provider pi-ai supports works with its usual API key: Anthropic, Google, Ope
 A project's `.fry/settings.json` can add `deny` and `ask` rules and set `roles`. Its `allow` rules, `mode`, `checks`, an agent backend as its `model`, and any project hooks and MCP servers are ignored until you run `fry trust` in that folder, so a cloned repository cannot grant itself access or start programs.
 
 Sessions are stored in `~/.local/share/fry/fry.db`. Set `FRY_HOME` to keep everything in one directory instead.
+
+The gateway's settings go under `"gateway"`: `cwd` (where chat sessions start, default your home folder), `mode` (default `ask`), `model`, `approvalTimeout` (seconds, default 600), `folders` (extra folders `/cd` may switch to) and `webhooks` (`port`, `host`, and `hooks` with a `secret` such as `"env:GITHUB_HOOK_SECRET"`, a `prompt` or `workflow`, `cwd`, `mode`, `deliver` and `budget`).
 
 ## Layout
 

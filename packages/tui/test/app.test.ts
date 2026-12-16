@@ -22,6 +22,7 @@ import {
   type TodoItem,
 } from "@fry/core";
 import { PiProvider } from "@fry/providers";
+import { MemoryStore } from "@fry/core";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { Container } from "@earendil-works/pi-tui";
@@ -711,6 +712,52 @@ describe("ChatApp with tools", () => {
     expect(text).toContain("GitHub Copilot is installed.");
     expect(text).toContain('GitHub Copilot is set up. Choose "Use it" to make it the model.');
     expect(text).toMatch(/Use it\s+make agent\/copilot the model/);
+    app.stop();
+  });
+
+  it("/memory lists what Fry remembers", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fry-tui-mem-"));
+    const memory = new MemoryStore({ configDir: join(dir, "c"), dataDir: join(dir, "d"), cwd: dir });
+    memory.add("user", "Prefers short answers");
+    const { app, terminal } = setupScripted({ app: { memory } });
+    void app.run();
+    app.submit("/memory");
+    await settle(terminal);
+    const text = screenText(terminal);
+    expect(text).toContain("About you (USER.md)");
+    expect(text).toContain("• Prefers short answers");
+    expect(text).toContain("/memory edit user|memory|project|soul");
+    app.stop();
+  });
+
+  it("/gateway approves a pairing code with enter", async () => {
+    const approved: string[] = [];
+    const { app, terminal } = setupScripted({
+      app: {
+        gateway: {
+          status: () => ({ running: true, detail: "running as @fry_bot" }),
+          pending: () => (approved.length ? [] : [{ code: "K7QM-2XPA", name: "Asha", platform: "telegram", minutesLeft: 42 }]),
+          allowed: () => [],
+          approve: (code) => {
+            approved.push(code);
+            return "Approved Asha on telegram as the owner. They can talk to Fry now.";
+          },
+          hasToken: () => true,
+          connect: async () => "fry_bot",
+        },
+      },
+    });
+    void app.run();
+    app.submit("/gateway");
+    await settle(terminal);
+    let text = screenText(terminal);
+    expect(text).toContain("Gateway · running as @fry_bot");
+    expect(text).toMatch(/Approve Asha\s+telegram · code K7QM-2XPA · 42 min left/);
+    terminal.input("\r");
+    await settle(terminal);
+    text = screenText(terminal);
+    expect(approved).toEqual(["K7QM-2XPA"]);
+    expect(text).toContain("Approved Asha on telegram as the owner.");
     app.stop();
   });
 

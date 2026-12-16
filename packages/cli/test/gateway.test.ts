@@ -1,0 +1,355 @@
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EventLog, JobStore, type ModelInfo, type ModelProvider, type Part, Session, type SessionOptions, type StreamEvent, type StreamRequest, builtinTools } from "@fry/core";
+import { afterEach, describe, expect, it } from "vitest";
+import { AccessStore, normaliseCode } from "../src/gateway/access.js";
+import { Gateway } from "../src/gateway/core.js";
+import { Scheduler } from "../src/gateway/scheduler.js";
+import { TelegramAdapter } from "../src/gateway/telegram.js";
+import { MAX_BODY, sign, WebhookServer } from "../src/gateway/webhooks.js";
+import { topLevel, type WorkerHost } from "../src/worker.js";
+import { type FakeTelegram, startFakeTelegram } from "./fixtures/fake-telegram.js";
+
+const MODEL: ModelInfo = { provider: "test", id: "scripted", name: "Scripted", contextWindow: 100_000, maxOutput: 8_000, reasoning: false };
+
+interface Script {
+  text?: string;
+  calls?: { name: string; args: Record<string, unknown> }[];
+  delayMs?: number;
+}
+
+class Scripted implements ModelProvider {
+  readonly requests: StreamRequest[] = [];
+  private scripts: Script[] = [];
+  private seq = 0;
+  /** Answers by request content, when no script is queued. */
+  responder?: (request: StreamRequest) => Script;
+  queue(...s: Script[]): this {
+    this.scripts.push(...s);
+    return this;
+  }
+  listModels(): ModelInfo[] {
+    return [MODEL];
+  }
+  resolveModel(ref: string): ModelInfo | undefined {
+    return ref === "test/scripted" || ref === "scripted" ? MODEL : undefined;
+  }
+  async isConfigured(): Promise<boolean> {
+    return true;
+  }
+  async *stream(request: StreamRequest): AsyncIterable<StreamEvent> {
+    this.requests.push(structuredClone({ ...request, signal: undefined }));
+    const script = this.scripts.shift() ?? this.responder?.(request) ?? { text: "(no script)" };
+    const parts: Part[] = [];
+    const usage = { input: 10, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.001 };
+    if (script.delayMs) await new Promise((r) => setTimeout(r, script.delayMs));
+    if (script.text) {
+      parts.push({ type: "text", text: script.text });
+      yield { type: "text", delta: script.text };
+    }
+    for (const call of script.calls ?? []) {
+      const part = { type: "toolCall" as const, id: `call_${++this.seq}`, name: call.name, args: call.args };
+      parts.push(part);
+      yield { type: "toolcall.start", id: part.id, name: part.name };
+      yield { type: "toolcall", call: part };
+    }
+    yield { type: "done", result: { parts, usage, stopReason: (script.calls?.length ?? 0) > 0 ? "toolUse" : "stop" } };
+  }
+}
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+});
+
+async function setup(opts: { approvalTimeoutMs?: number } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "fry-gw-"));
+  const cwd = join(dir, "work");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(cwd);
+  const provider = new Scripted();
+  const log = new EventLog(":memory:");
+  const opened: { req: Parameters<WorkerHost["open"]>[0]; session: Session }[] = [];
+  const host: WorkerHost = {
+    version: "test",
+    defaultCwd: cwd,
+    async open(req) {
+      const options: SessionOptions = {
+        log,
+        provider,
+        model: MODEL,
+        cwd: req.cwd,
+        version: "test",
+        snapshot: () => ({ cwd: req.cwd }),
+        instructions: false,
+        jobPollMs: 0,
+        spillRoot: join(dir, "spill"),
+        ...(req.mode ? { mode: req.mode } : {}),
+        ...(req.systemPromptAppend ? { systemPromptAppend: req.systemPromptAppend } : {}),
+        ...(req.services ? { services: req.services } : {}),
+        ...(req.budget ? { budget: req.budget } : {}),
+        tools: builtinTools({ schedule: req.services?.jobs !== undefined }),
+      };
+      const session = req.resumeId ? Session.resume(req.resumeId, options) : Session.create(options);
+      opened.push({ req, session });
+      return { session, dispose: async () => session.close() };
+    },
+    findSession: (id) => log.findSession(id),
+    listSessions: (d, limit = 20) => topLevel(log, d, limit),
+  };
+  const tg = await startFakeTelegram();
+  cleanups.push(() => tg.close());
+  const access = new AccessStore(dir);
+  const jobs = new JobStore(dir);
+  const adapter = new TelegramAdapter({ token: tg.token, apiBase: tg.apiBase, pollTimeoutSec: 1 });
+  const lines: string[] = [];
+  const gateway = new Gateway({
+    adapters: [adapter],
+    access,
+    host,
+    jobs,
+    dataDir: dir,
+    config: { cwd },
+    log: (l) => void lines.push(l),
+    editGapMs: 5,
+    typingEveryMs: 1000,
+    ...(opts.approvalTimeoutMs ? { approvalTimeoutMs: opts.approvalTimeoutMs } : {}),
+  });
+  await gateway.start();
+  cleanups.push(() => gateway.stop());
+  return { dir, cwd, provider, log, host, opened, tg, access, jobs, gateway, lines };
+}
+
+/** Pair user 1001 as the owner. */
+async function pair(tg: FakeTelegram, access: AccessStore) {
+  tg.userSays("hello");
+  await tg.waitFor(() => tg.sent.some((m) => m.text.includes("pairing code")));
+  const code = /pairing code is ([A-Z0-9-]{9})/.exec(tg.sent.at(-1)!.text)![1]!;
+  access.approve(code);
+  return code;
+}
+
+const texts = (tg: FakeTelegram) => tg.sent.map((m) => m.text);
+
+describe("gateway access", () => {
+  it("gives a stranger a pairing code and nothing else, then talks once approved", async () => {
+    const { tg, access, provider, opened } = await setup();
+    tg.userSays("hi, who are you?", { id: 1001, firstName: "Asha" });
+    await tg.waitFor(() => tg.sent.length === 1);
+    expect(tg.sent[0]!.text).toMatch(/Fry doesn't know you yet\. Your pairing code is [A-Z2-9]{4}-[A-Z2-9]{4}/);
+    // Asking again within ten minutes: the same code, no new message.
+    tg.userSays("hello??", { id: 1001, firstName: "Asha" });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(tg.sent).toHaveLength(1);
+    expect(opened).toHaveLength(0);
+    expect(provider.requests).toHaveLength(0);
+    const pending = access.pending();
+    expect(pending).toHaveLength(1);
+    const user = access.approve(normaliseCode(pending[0]!.code).toLowerCase());
+    expect(user).toMatchObject({ name: "Asha", owner: true });
+    provider.queue({ text: "I'm Fry." });
+    tg.userSays("now?", { id: 1001, firstName: "Asha" });
+    await tg.waitFor(() => texts(tg).includes("I'm Fry."));
+    expect(opened[0]!.req.mode).toBe("ask");
+    expect(provider.requests[0]!.system).toContain("through Telegram, on their phone");
+  });
+
+  it("ignores group chats", async () => {
+    const { tg, access, provider } = await setup();
+    await pair(tg, access);
+    const before = tg.sent.length;
+    tg.userSays("hey bot", { id: 1001, chatId: -5000, chatType: "group" });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(tg.sent).toHaveLength(before);
+    expect(provider.requests).toHaveLength(0);
+  });
+});
+
+describe("gateway chat", () => {
+  it("edits progress in place, ends it as a summary, and sends the reply", async () => {
+    const { tg, access, provider, cwd } = await setup();
+    await pair(tg, access);
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(join(cwd, "notes.txt"), "buy milk\n");
+    provider.queue({ text: "Reading.", calls: [{ name: "read", args: { path: "notes.txt" } }], delayMs: 20 }, { text: "Your note says: buy milk.", delayMs: 30 });
+    tg.userSays("what's in my notes?");
+    await tg.waitFor(() => texts(tg).includes("Your note says: buy milk."));
+    const progress = tg.sent.find((m) => m.text.startsWith("✓ Done"));
+    expect(progress?.text).toMatch(/^✓ Done · 1 tool · \d+s · \$0\.00\d+$/);
+    expect(tg.edits.some((e) => e.text.includes("read notes.txt"))).toBe(true);
+    expect(tg.actions).toContain("typing");
+  });
+
+  it("asks for approval with buttons; Allow continues the turn", async () => {
+    const { tg, access, provider, cwd } = await setup();
+    await pair(tg, access);
+    provider.queue({ calls: [{ name: "write", args: { path: "todo.txt", content: "call mum\n" } }] }, { text: "Written." });
+    tg.userSays("write call mum to todo.txt");
+    await tg.waitFor(() => tg.sent.some((m) => m.buttons?.length === 3));
+    const card = tg.sent.find((m) => m.buttons?.length === 3)!;
+    expect(card.text).toContain("🔐 Fry asks to:");
+    expect(card.buttons!.map((b) => b.text)).toEqual(["Allow once", "Allow for this session", "Deny"]);
+    // Someone else pressing it changes nothing.
+    tg.press(card.messageId, card.buttons![0]!.data, { id: 2002, chatId: 1001 });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(existsSync(join(cwd, "todo.txt"))).toBe(false);
+    tg.press(card.messageId, card.buttons![0]!.data, { id: 1001, firstName: "Asha" });
+    await tg.waitFor(() => texts(tg).includes("Written."));
+    expect(existsSync(join(cwd, "todo.txt"))).toBe(true);
+    const settled = tg.sent.find((m) => m.messageId === card.messageId)!;
+    expect(settled.text).toMatch(/^✓ Allowed once by Asha/);
+    expect(settled.buttons ?? []).toHaveLength(0);
+  });
+
+  it("denies when nobody answers in time, and on Deny", async () => {
+    const { tg, access, provider, cwd } = await setup({ approvalTimeoutMs: 150 });
+    await pair(tg, access);
+    provider.queue({ calls: [{ name: "write", args: { path: "a.txt", content: "x" } }] }, { text: "Fine, I won't." });
+    tg.userSays("write a.txt");
+    await tg.waitFor(() => texts(tg).includes("Fine, I won't."), 3000);
+    expect(existsSync(join(cwd, "a.txt"))).toBe(false);
+    expect(texts(tg).some((t) => t.startsWith("⌛ No answer in 0 seconds") || t.startsWith("⌛ No answer in"))).toBe(true);
+
+    provider.queue({ calls: [{ name: "write", args: { path: "b.txt", content: "x" } }] }, { text: "Denied, ok." });
+    tg.userSays("write b.txt");
+    await tg.waitFor(() => tg.sent.filter((m) => m.buttons?.length === 3).length === 1);
+    tg.userSays("/deny");
+    await tg.waitFor(() => texts(tg).includes("Denied, ok."));
+    expect(existsSync(join(cwd, "b.txt"))).toBe(false);
+  });
+
+  it("answers chat commands", async () => {
+    const { tg, access, provider, opened } = await setup();
+    await pair(tg, access);
+    tg.userSays("/help");
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("Fry in chat:")));
+    tg.userSays("/mode plan");
+    await tg.waitFor(() => texts(tg).includes("Mode: plan."));
+    tg.userSays("/status");
+    await tg.waitFor(() => texts(tg).some((t) => t.includes("Mode: plan") && t.includes("Model: Scripted")));
+    tg.userSays("/mode banana");
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("Modes are:")));
+    tg.userSays("/cd /etc");
+    await tg.waitFor(() => texts(tg).some((t) => t.includes("/etc is not an allowed folder")));
+    const first = opened[0]!.session.id;
+    tg.userSays("/new");
+    await tg.waitFor(() => texts(tg).includes("Started fresh. What next?"));
+    provider.queue({ text: "fresh reply" });
+    tg.userSays("hello again");
+    await tg.waitFor(() => texts(tg).includes("fresh reply"));
+    expect(opened.at(-1)!.session.id).not.toBe(first);
+  });
+
+  it("schedules a job from chat that delivers back to the chat", async () => {
+    const { tg, access, provider, jobs } = await setup();
+    await pair(tg, access);
+    provider.queue({ calls: [{ name: "schedule", args: { action: "create", when: "every day at 7pm", prompt: "Remind me to water the plants.", report_always: true } }] }, { text: "Done, every evening at 7." });
+    tg.userSays("remind me every day at 7pm to water the plants");
+    await tg.waitFor(() => tg.sent.some((m) => m.buttons?.length === 3));
+    const card = tg.sent.find((m) => m.buttons?.length === 3)!;
+    expect(card.text).toContain("every day at 7pm");
+    tg.press(card.messageId, card.buttons![0]!.data);
+    await tg.waitFor(() => texts(tg).includes("Done, every evening at 7."));
+    const [job] = jobs.list();
+    expect(job).toMatchObject({ schedule: "0 19 * * *", deliver: { platform: "telegram", chatId: "1001" }, silent: false, createdBy: "chat", mode: "plan" });
+    tg.userSays("/jobs");
+    await tg.waitFor(() => texts(tg).some((t) => t.includes("Remind me to water")));
+  });
+});
+
+describe("scheduled runs", () => {
+  it("runs a due job once, delivers it, records it, and keeps [SILENT] quiet", async () => {
+    const { tg, access, provider, jobs, gateway, cwd } = await setup();
+    await pair(tg, access);
+    const start = Date.UTC(2026, 11, 16, 3, 0);
+    const loud = jobs.add({ when: "every day at 9am", prompt: "Say good morning.", name: "morning", deliver: { platform: "telegram", chatId: "1001" }, cwd, createdBy: "cli", timezone: "UTC" }, start);
+    const quiet = jobs.add({ when: "every day at 9am", prompt: "Anything new?", name: "check", deliver: { platform: "telegram", chatId: "1001" }, cwd, createdBy: "cli", timezone: "UTC" }, start);
+    const once = jobs.add({ when: "in 30 minutes", prompt: "One-off.", name: "once", deliver: { platform: "telegram", chatId: "1001" }, cwd, createdBy: "cli", timezone: "UTC" }, Date.UTC(2026, 11, 16, 8, 30));
+    let now = Date.UTC(2026, 11, 16, 9, 0, 30);
+    const scheduler = new Scheduler({ jobs, now: () => now, run: (job, at) => gateway.run(Gateway.jobTask(job, at)) });
+    provider.responder = (req) => {
+      const text = JSON.stringify(req.messages);
+      return { text: text.includes("Say good morning") ? "Good morning!" : text.includes("Anything new") ? "[SILENT]" : "Done once." };
+    };
+    await scheduler.tick();
+    await scheduler.idle();
+    expect(texts(tg).filter((t) => t.startsWith("⏰")).sort()).toEqual(["⏰ morning\n\nGood morning!", "⏰ once\n\nDone once."]);
+    expect(String(provider.requests[0]!.messages[0] && JSON.stringify(provider.requests[0]!.messages))).toContain("This is a scheduled run. Nobody is watching");
+    expect(jobs.get(loud.id)).toMatchObject({ lastStatus: "delivered", nextRun: Date.UTC(2026, 11, 17, 9, 0) });
+    expect(jobs.get(quiet.id)).toMatchObject({ lastStatus: "silent" });
+    expect(jobs.get(once.id)).toBeUndefined();
+    expect(jobs.runs().map((r) => r.status).sort()).toEqual(["delivered", "delivered", "silent"]);
+    // Ticking again at the same time runs nothing.
+    await scheduler.tick();
+    await scheduler.idle();
+    expect(provider.requests).toHaveLength(3);
+    // Missed by more than two hours: skipped, moved on, not run.
+    now = Date.UTC(2026, 11, 17, 12, 0);
+    await scheduler.tick();
+    await scheduler.idle();
+    expect(provider.requests).toHaveLength(3);
+    expect(jobs.get(loud.id)).toMatchObject({ lastStatus: "skipped", nextRun: Date.UTC(2026, 11, 18, 9, 0) });
+  });
+
+  it("refuses approvals in a run that delivers to this computer", async () => {
+    const { provider, jobs, gateway, cwd } = await setup();
+    const job = jobs.add({ when: "every day at 9am", prompt: "Write a file.", deliver: "local", cwd, mode: "ask", createdBy: "cli", timezone: "UTC" }, Date.UTC(2026, 0, 1));
+    provider.queue({ calls: [{ name: "write", args: { path: "x.txt", content: "x" } }] }, { text: "Could not write." });
+    const outcome = await gateway.run(Gateway.jobTask(job, Date.now()));
+    expect(outcome).toMatchObject({ status: "delivered", text: "Could not write." });
+    expect(existsSync(join(cwd, "x.txt"))).toBe(false);
+  });
+});
+
+describe("webhooks", () => {
+  it("accepts signed events, and refuses bad signatures, unknown hooks and big bodies", async () => {
+    const events: string[] = [];
+    const lines: string[] = [];
+    const server = new WebhookServer(
+      { port: 0, hooks: { deploy: { secret: "env:HOOK_SECRET", prompt: "Summarise." }, nosecret: { secret: "env:MISSING", prompt: "x" } } },
+      { resolveSecret: (ref) => (ref === "env:HOOK_SECRET" ? "s3cret-value" : undefined), run: async (e) => void events.push(e.body), log: (l) => void lines.push(l) },
+    );
+    expect(server.names()).toEqual(["deploy"]);
+    expect(lines.join("\n")).toContain('hook "nosecret" has no usable secret');
+    const { port } = await server.start();
+    cleanups.push(() => server.stop());
+    const url = `http://127.0.0.1:${port}/hooks/`;
+    const body = JSON.stringify({ status: "ok" });
+    const good = await fetch(`${url}deploy`, { method: "POST", body, headers: { "x-fry-signature": sign("s3cret-value", body) } });
+    expect(good.status).toBe(202);
+    expect(await good.json()).toMatchObject({ accepted: true });
+    expect((await fetch(`${url}deploy`, { method: "POST", body, headers: { "x-fry-signature": sign("wrong", body) } })).status).toBe(401);
+    expect((await fetch(`${url}nosecret`, { method: "POST", body })).status).toBe(404);
+    expect((await fetch(`${url}deploy`, { method: "GET" })).status).toBe(404);
+    const big = "x".repeat(MAX_BODY + 10);
+    const tooBig = await fetch(`${url}deploy`, { method: "POST", body: big, headers: { "x-fry-signature": sign("s3cret-value", big) } }).catch(() => undefined);
+    expect(tooBig === undefined || tooBig.status === 413).toBe(true);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(events).toEqual([body]);
+  });
+});
+
+describe("pairing codes", () => {
+  it("expire after an hour, and the first approved person is the owner", () => {
+    let now = 1_000_000;
+    const access = new AccessStore(mkdtempSync(join(tmpdir(), "fry-acc-")), () => now);
+    const a = access.requestCode("telegram", "1", "1", "A");
+    expect(a.code).toMatch(/^[2-9A-HJKMNP-Z]{4}-[2-9A-HJKMNP-Z]{4}$/);
+    expect(access.requestCode("telegram", "1", "1", "A")).toEqual({ code: a.code, reply: false });
+    now += 11 * 60_000;
+    expect(access.requestCode("telegram", "1", "1", "A")).toEqual({ code: a.code, reply: true });
+    const b = access.requestCode("telegram", "2", "2", "B");
+    now += 61 * 60_000;
+    expect(() => access.approve(a.code)).toThrow(/has expired/);
+    expect(access.pending()).toHaveLength(0);
+    const c = access.requestCode("telegram", "2", "2", "B");
+    expect(c.code).not.toBe(b.code);
+    expect(access.approve(c.code)).toMatchObject({ owner: true });
+    const d = access.requestCode("telegram", "3", "3", "C");
+    expect(access.approve(d.code).owner).toBeUndefined();
+    expect(access.ownerChat()).toEqual({ platform: "telegram", chatId: "2" });
+    access.revoke("B");
+    expect(access.isOwner("telegram", "3")).toBe(true);
+  });
+});

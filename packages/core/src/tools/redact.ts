@@ -9,6 +9,7 @@ const KEY_PATTERNS: RegExp[] = [
   /gh[pousr]_[A-Za-z0-9]{36,}/g, // GitHub
   /xox[abpr]-[A-Za-z0-9-]{10,}/g, // Slack
   /AKIA[0-9A-Z]{16}/g, // AWS access key id
+  /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/g, // Telegram bot token
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
 ];
 
