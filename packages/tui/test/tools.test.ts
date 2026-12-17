@@ -283,6 +283,24 @@ describe("ApprovalPanel", () => {
     expect(answers).toHaveLength(1);
   });
 
+  it("offers no allow for the session at a review gate", () => {
+    const answers: [string, ApprovalAnswer][] = [];
+    const p = new ApprovalPanel(theme, { armDelayMs: 0 });
+    p.onDecision = (id, a) => answers.push([id, a]);
+    p.focused = true;
+    p.show({ ...request, callId: "g1", tool: "live_act", title: 'Firefox: press "Send"', gate: "it sends a message" });
+    const lines = plain(p.render(64));
+    expect(lines.some((l) => l.includes("Fry always asks: it sends a message"))).toBe(true);
+    expect(lines.some((l) => l.includes("for this session"))).toBe(false);
+    expect(lines.some((l) => l.includes("2. No, and tell Fry what to do instead"))).toBe(true);
+    // "3" is not an answer here; arrows wrap over two choices.
+    p.handleInput("3");
+    p.handleInput("\x1b[A");
+    p.handleInput("\x1b[A");
+    p.handleInput("\r");
+    expect(answers).toEqual([["g1", { decision: "allow-once" }]]);
+  });
+
   it("chooses with arrows or numbers, then confirms with enter", () => {
     const { p, answers } = panel();
     p.handleInput("\x1b[B");

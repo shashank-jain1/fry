@@ -513,7 +513,8 @@ export class Gateway {
     try {
       approval.ref = await adapter.ask(chatId, text, [
         { text: "Allow once", data: `ap:${id}:o` },
-        { text: "Allow for this session", data: `ap:${id}:s` },
+        // A review gate is answered one action at a time.
+        ...(request.gate ? [] : [{ text: "Allow for this session", data: `ap:${id}:s` }]),
         { text: "Deny", data: `ap:${id}:d` },
       ]);
     } catch (error) {

@@ -33,6 +33,7 @@ export const COMMANDS = [
   { name: "doctor", description: "Check what works and what does not, with fixes" },
   { name: "gateway", description: "Chat with Fry from Telegram: connect a bot, approve people" },
   { name: "remote", description: "Drive this session from a browser or phone: /remote [--host addr], /remote off", argumentHint: "[--host addr | off]" },
+  { name: "live", description: "Let Fry see and use apps on the screen: /live <apps|all>, then pause, resume, stop, apps", argumentHint: "<apps|all> | pause | resume | stop | apps" },
   { name: "theme", description: "Pick a colour theme, previewed as you move; /theme <name> sets one", argumentHint: "<name>" },
   { name: "keys", description: "Every key binding, and where to change them" },
   { name: "exit", description: "Quit Fry" },

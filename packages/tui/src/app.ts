@@ -80,6 +80,19 @@ export interface RemoteControl {
   url(): string | undefined;
 }
 
+/** What /live needs from the CLI (Phase 8 §12): Fry Live on this terminal's session. */
+export interface LiveControl {
+  /** /live with what followed it: start with "<apps|all>", or pause, resume, stop, apps, status. */
+  command(arg: string, session: Session): Promise<{ level: "info" | "success" | "warning"; text: string }>;
+  /** The status bar's live part, while live control is on. */
+  status(): string | undefined;
+  /** Called with a listener for status changes (the bar is redrawn). */
+  onChange(listener: () => void): void;
+  /** The terminal moved to another session: the live tools follow it. */
+  switched(previous: Session, session: Session): void;
+  close(): Promise<void>;
+}
+
 export interface ChatAppOptions {
   terminal: Terminal;
   session: Session;
@@ -141,6 +154,8 @@ export interface ChatAppOptions {
   gateway?: GatewayControl;
   /** /remote: drive this session from a browser (Phase 7 §9). */
   remote?: RemoteControl;
+  /** /live: drive apps on the screen (Phase 8 §12). */
+  live?: LiveControl;
   /**
    * Runs a setup command (an install, an agent's own login) with the terminal handed over to
    * it. Tests pass their own; by default the command is spawned with inherited stdio.
@@ -220,6 +235,10 @@ export class ChatApp {
   constructor(opts: ChatAppOptions) {
     this.opts = opts;
     this.session = opts.session;
+    opts.live?.onChange(() => {
+      this.refreshStatus();
+      this.tui.requestRender();
+    });
     this.theme = this.initialTheme(opts);
     this.keymap = this.initialKeys(opts);
     this.tui = opts.fullscreen
@@ -360,6 +379,7 @@ export class ChatApp {
   stop(): void {
     if (this.remoteTimer) clearInterval(this.remoteTimer);
     if (this.opts.remote?.running()) void this.opts.remote.stop();
+    void this.opts.live?.close();
     this.workflow?.run.abort();
     this.statusRunner?.stop();
     this.stopTicker();
@@ -442,6 +462,7 @@ export class ChatApp {
     this.unsubscribe?.();
     // Browsers on /remote follow the terminal to its new session.
     if (this.session && this.session !== session && this.opts.remote?.running()) this.opts.remote.switched(this.session.id, session);
+    if (this.session && this.session !== session) this.opts.live?.switched(this.session, session);
     this.session = session;
     this.agentReported = undefined;
     this.transcript.clear();
@@ -633,6 +654,7 @@ export class ChatApp {
       cost: stats.total.cost,
       session: shortId(this.session.id),
       ...(this.opts.remote?.running() ? { remote: remoteText(this.opts.remote.viewers()) } : {}),
+      ...(this.opts.live?.status() ? { live: this.opts.live.status()! } : {}),
     });
     // Throttled: the command runs at most every 300 ms however often this is called.
     this.statusRunner?.request();
@@ -1101,6 +1123,16 @@ export class ChatApp {
         return this.gatewayHub();
       case "remote":
         return void this.remoteCommand(arg);
+      case "live": {
+        if (!this.opts.live) return this.notice("info", "Live control is not available here. Run `fry live --apps <apps>` in a terminal.");
+        return void this.opts.live.command(arg, this.session).then(
+          (out) => {
+            this.notice(out.level, out.text);
+            this.refreshStatus();
+          },
+          (error: unknown) => this.notice("warning", error instanceof Error ? error.message : String(error)),
+        );
+      }
       default: {
         if (CONTEXT_COMMANDS.some((c) => c.name === name)) {
           const out = await runContextCommand(this.session, name, arg, this.theme);

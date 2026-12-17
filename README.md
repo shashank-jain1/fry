@@ -2,7 +2,7 @@
 
 A coding agent and personal assistant for the terminal. Fry reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky (or lets a guardian model decide in auto mode), and logs every step so a session can be resumed, replayed and measured. It works with about 40 model providers, local Ollama models, and coding agents already on your machine (Claude Code, opencode, Copilot and anything that speaks ACP). As a personal assistant it remembers what you tell it, can be reached from Telegram, and runs jobs on a schedule or when a webhook arrives.
 
-**The user guide is in [docs/user](docs/user/README.md).** The design is in [PLAN.md](PLAN.md), and each phase's design doc is in [docs/phases](docs/phases/). Fry is at **Phase 7** (GUI).
+**The user guide is in [docs/user](docs/user/README.md).** The design is in [PLAN.md](PLAN.md), and each phase's design doc is in [docs/phases](docs/phases/). Fry is at **Phase 8** (live computer control, stages A and B).
 
 ## Install
 
@@ -36,6 +36,7 @@ ln -s "$PWD/packages/cli/dist/main.js" ~/.local/bin/fry
 | `fry agents` | Coding agents Fry can drive (`--refresh` downloads the ACP registry); `fry agents install <id>` and `fry agents login <id>` set one up |
 | `fry delegate <goal>` | Manager mode: split a goal into tasks for agents in git worktrees, verify each, merge what passes |
 | `fry gui [folder]` | Open Fry in its own window; starts `fry serve` in the background if needed. See [the GUI](docs/user/gui.md) |
+| `fry live [instruction] --apps a,b` | Let Fry see and use these apps on the screen (`--apps all`, `--test-session`, `--forget`). See [Fry Live](docs/user/live.md) |
 | `fry serve` | Serve the GUI on 127.0.0.1 and print its sign-in link (`--port`, `--host`; `fry serve stop`) |
 | `fry acp` / `fry mcp` | Run Fry as an ACP agent (for Zed, JetBrains or another manager) or as an MCP server |
 | `fry export [id]` | Write a session as Markdown (`--format json` for raw events, `-o file`) |
@@ -55,7 +56,7 @@ Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, an
 
 Fry uses the whole terminal window: the conversation scrolls in its own area and the input box stays at the bottom. When you quit, the conversation is printed to your normal terminal. `--inline`, or `"fullscreen": false` in the config, draws below your prompt instead, in the terminal's own scrollback.
 
-Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/memory`, `/remember`, `/gateway`, `/delegate`, `/goal`, `/review`, `/security-review`, `/theme`, `/keys`, `/doctor`, `/remote`, `/exit`, plus your own commands and skills as `/name`.
+Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/memory`, `/remember`, `/gateway`, `/delegate`, `/goal`, `/review`, `/security-review`, `/theme`, `/keys`, `/doctor`, `/remote`, `/live`, `/exit`, plus your own commands and skills as `/name`.
 
 - **Esc** interrupts the model and any running tools; work so far is kept.
 - **Mouse wheel, PageUp/PageDown, Home/End** scroll the conversation; **Ctrl+Shift+F** searches it. Dragging selects text and copies it to the clipboard.
@@ -156,6 +157,8 @@ Any provider pi-ai supports works with its usual API key: Anthropic, Google, Ope
 ## GUI
 
 `fry gui [folder]` opens Fry in a window of its own. It has the conversation with streaming Markdown, tool cards and diffs, approval cards, the todo panel, the status bar and every slash command, on the same sessions as the terminal. It also has a task board for manager runs and a workflow viewer and editor. `fry serve` serves the same client to any browser on 127.0.0.1 behind a sign-in link. `/remote` inside `fry` shares the terminal's session with a browser or, with a QR code, a phone. Only one Fry writes to a session at a time; the others watch it read-only and can take over when it is free. A VS Code extension in `packages/vscode` puts the chat in the side bar over `fry acp`. See [the GUI](docs/user/gui.md).
+
+`fry live --apps files,firefox` (or `/live files,firefox` inside `fry`) lets Fry use apps on a GNOME Wayland desktop. It reads each app's controls through the accessibility tree, as a screen reader does, and acts on them in checked batches of up to 20 steps, so filling in a form is one model call. Moving the mouse or typing pauses it at once. It always asks before anything that sends, deletes, pays or changes settings, even in `full` mode. It never reads password fields or password managers, and it keeps no pictures of the screen. `--test-session` runs it in a private, invisible GNOME session instead of your desktop. See [Fry Live](docs/user/live.md).
 
 ## Personal assistant
 

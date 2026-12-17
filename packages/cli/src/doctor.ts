@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { sandboxAvailable } from "@fry/core";
+import { liveMissing } from "@fry/live";
 import { type FryConfig, loadConfig, withProjectSettings } from "./config.js";
 
 /**
@@ -42,7 +43,7 @@ export interface DoctorContext {
 export const KNOWN_CONFIG_KEYS = [
   "model", "effort", "cacheRetention", "mode", "permissions", "maxSteps", "smallModel", "context", "budget", "checkpoints", "sandbox",
   "fullscreen", "notify", "providers", "ollama", "fallback", "checks", "roles", "aliases", "gateway", "theme", "statusLine", "keybindings",
-  "exec", "updates", "claude", "agents", "$schema",
+  "exec", "updates", "live", "claude", "agents", "$schema",
 ];
 
 const MIN_NODE = [24, 11] as const;
@@ -176,6 +177,21 @@ export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
       status: ssh.code === 0 && rsync.code === 0 ? "ok" : "fail",
       detail: ssh.code === 0 ? `${exec.ssh.host} reachable${rsync.code === 0 ? "" : "; rsync missing locally"}` : `${exec.ssh.host}: ${ssh.out.split("\n").at(-1) || "not reachable"}`,
       ...(ssh.code === 0 && rsync.code === 0 ? {} : { fix: "Check `ssh <host>` works without a password prompt (keys and known_hosts are yours to set up), and that rsync is installed on both ends." }),
+    });
+  }
+
+  // Fry Live (Phase 8): optional; only on Linux for now.
+  if (process.platform === "linux") {
+    const missing = liveMissing(ctx.env);
+    const desktop = ctx.env.XDG_CURRENT_DESKTOP ?? "";
+    add({
+      area: "Live control",
+      status: missing.length === 0 ? "ok" : "warn",
+      detail:
+        missing.length === 0
+          ? `ready on ${desktop || "this desktop"}${/gnome/i.test(desktop) ? "" : " (made for GNOME; elsewhere taking over and switching apps may not work)"} · \`fry live --apps …\``
+          : `not available (optional): needs ${missing.join("; ")}`,
+      ...(missing.length === 0 ? {} : { fix: "See docs/user/live.md." }),
     });
   }
 

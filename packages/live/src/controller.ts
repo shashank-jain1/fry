@@ -1,0 +1,499 @@
+import { appBlackedOut, type Blackout, blackout as defaultBlackout, gateForElement, gateForKeys, titleBlackedOut } from "./gates.js";
+import type { AppInfo, HelperApi } from "./helper.js";
+import { diffLines, type Element, formatTree, RefTable } from "./tree.js";
+
+/** One step of a batch (Phase 8 §7.2). */
+export type LiveAction = (
+  | { do: "click"; ref: string }
+  | { do: "set"; ref: string; text: string }
+  | { do: "type"; ref?: string; text: string }
+  | { do: "key"; keys: string }
+  | { do: "toggle"; ref: string; on?: boolean }
+  | { do: "select"; ref: string }
+  | { do: "scroll"; ref: string }
+  | { do: "read"; ref: string }
+  | { do: "focus"; ref: string }
+  | { do: "click_at"; x: number; y: number; button?: "left" | "right" | "middle"; double?: boolean }
+  | { do: "wait"; ms: number }
+) & { expect?: Expectation };
+
+/** What should be true after an action (§7.4), checked without the model. */
+export interface Expectation {
+  appears?: { role?: string; name: string };
+  gone?: string;
+  state?: { ref: string; has: string };
+  text?: { ref: string; equals?: string; contains?: string };
+}
+
+export type LiveState = "live" | "paused" | "stopped";
+
+export interface LiveStatus {
+  state: LiveState;
+  /** Why it is paused or stopped. */
+  reason?: string;
+  actions: number;
+  apps: string[] | "all";
+  /** The app Fry last acted on. */
+  current?: string;
+}
+
+export interface ControllerOptions {
+  /** App names the session may see and drive, or "all" (§10). */
+  apps: string[] | "all";
+  blackout?: Blackout;
+  /** Most actions in this live session. */
+  maxActions?: number;
+  /** Start input (the portal dialog on a desktop) and keep its restore token. */
+  restoreToken?: string;
+  onRestoreToken?(token: string): void;
+  /** Frames may be taken while a blacked-out app has a window open. */
+  pixelsDespiteBlackout?: boolean;
+  /** Called whenever the status changes, for the status line. */
+  onStatus?(status: LiveStatus): void;
+  /** The user took over: the caller interrupts the model call in flight. */
+  onPause?(reason: string): void;
+  /** Waits between overview steps; shortened in tests. */
+  focusDelayMs?: number;
+}
+
+export interface LookResult {
+  app: string;
+  text: string;
+  image?: { data: string; mimeType: string; width: number; height: number };
+}
+
+export interface BatchResult {
+  text: string;
+  ok: boolean;
+  done: number;
+}
+
+const DEFAULT_MAX_ACTIONS = 300;
+const MAX_WAIT_MS = 5000;
+/** How long an expectation may take to come true. */
+const EXPECT_WAIT_MS = 1500;
+
+/** A failure in words for the model. */
+export class LiveError extends Error {
+  override name = "LiveError";
+}
+
+interface AppView {
+  name: string;
+  refs: RefTable;
+  lines: string[];
+  elements: Map<string, Element>;
+}
+
+/**
+ * Fry Live's controller: what the model may see and do on the screen, on top of the helper. It
+ * owns references, diffs, gates, expectations, the action budget and the takeover state.
+ */
+export class LiveController {
+  private readonly views = new Map<string, AppView>();
+  private readonly rules: Blackout;
+  private status: LiveStatus;
+  private inputStarted = false;
+  private lastFrame: { width: number; height: number; screenWidth: number; screenHeight: number } | undefined;
+  private readonly off: () => void;
+
+  constructor(
+    private readonly helper: HelperApi,
+    private readonly opts: ControllerOptions,
+  ) {
+    this.rules = opts.blackout ?? defaultBlackout();
+    this.status = { state: "live", actions: 0, apps: opts.apps };
+    this.off = helper.onEvent((e) => {
+      if (e.event === "user-input") this.pause("you used the mouse or keyboard");
+      else if (e.event === "input-ended") this.stop("screen sharing was stopped from the desktop");
+      else if (e.event === "screen-locked") this.pause("the screen locked");
+      else if (e.event === "exit") this.stop("the helper stopped");
+    });
+  }
+
+  get state(): LiveStatus {
+    return { ...this.status };
+  }
+
+  private setStatus(patch: Partial<LiveStatus>): void {
+    this.status = { ...this.status, ...patch };
+    if (patch.state === "live") delete this.status.reason;
+    this.opts.onStatus?.(this.state);
+  }
+
+  pause(reason: string): void {
+    if (this.status.state !== "live") return;
+    this.setStatus({ state: "paused", reason });
+    this.opts.onPause?.(reason);
+  }
+
+  async resume(): Promise<void> {
+    if (this.status.state === "stopped") throw new LiveError(`The live session has ended (${this.status.reason ?? "stopped"}).`);
+    if (this.inputStarted) await this.helper.watch(true);
+    this.setStatus({ state: "live" });
+  }
+
+  stop(reason = "stopped"): void {
+    if (this.status.state === "stopped") return;
+    this.setStatus({ state: "stopped", reason });
+  }
+
+  async close(): Promise<void> {
+    this.stop();
+    this.off();
+    await this.helper.stop();
+  }
+
+  setApps(apps: string[] | "all"): void {
+    this.opts.apps = apps;
+    this.setStatus({ apps });
+  }
+
+  /** Start input once: on a desktop this is the portal's dialog. */
+  async ensureInput(): Promise<void> {
+    if (this.inputStarted) return;
+    const res = await this.helper.startInput(this.opts.restoreToken);
+    if (res.restoreToken) this.opts.onRestoreToken?.(res.restoreToken);
+    this.inputStarted = true;
+  }
+
+  private live(): void {
+    if (this.status.state === "paused") throw new LiveError(`Paused: ${this.status.reason}. Wait for the user to say go on.`);
+    if (this.status.state === "stopped") throw new LiveError(`The live session has ended (${this.status.reason ?? "stopped"}).`);
+  }
+
+  allowed(app: AppInfo | string): boolean {
+    const name = typeof app === "string" ? app : app.name;
+    if (appBlackedOut(this.rules, name)) return false;
+    if (this.opts.apps === "all") return true;
+    const titles = typeof app === "string" ? [] : app.windows.map((w) => w.title.toLowerCase());
+    const low = name.toLowerCase();
+    return this.opts.apps.some((a) => {
+      const want = a.toLowerCase();
+      return low === want || low.includes(want) || titles.some((t) => t.includes(want));
+    });
+  }
+
+  /** Running apps, with what this session may do with each. */
+  async apps(): Promise<string> {
+    const apps = (await this.helper.apps()).filter((a) => a.name !== "gnome-shell" && a.windows.length > 0);
+    if (apps.length === 0) return "No apps with windows are running.";
+    return apps
+      .map((a) => {
+        if (appBlackedOut(this.rules, a.name)) return `${a.name} (blacked out: never read)`;
+        const wins = a.windows.filter((w) => !titleBlackedOut(this.rules, w.title)).map((w) => `"${w.title}"${w.active ? " [active]" : ""}`);
+        return `${a.name}${this.allowed(a) ? "" : " (not allowed in this session)"}: ${wins.join(", ") || "no windows"}`;
+      })
+      .join("\n");
+  }
+
+  /** The app's real name, if this session may use it. */
+  private async resolveApp(app: string): Promise<string> {
+    const apps = await this.helper.apps();
+    const want = app.toLowerCase();
+    const found = apps.find((a) => a.name.toLowerCase() === want) ?? apps.find((a) => a.windows.some((w) => w.title.toLowerCase() === want)) ?? apps.find((a) => a.name.toLowerCase().includes(want) || a.windows.some((w) => w.title.toLowerCase().includes(want)));
+    if (!found) throw new LiveError(`No running app is called "${app}". live_apps lists them; open one with live_apps open.`);
+    if (appBlackedOut(this.rules, found.name)) throw new LiveError(`${found.name} is blacked out: Fry never reads it.`);
+    if (!this.allowed(found)) throw new LiveError(`${found.name} is not allowed in this live session. Ask the user to add it with /live apps.`);
+    return found.name;
+  }
+
+  private view(name: string): AppView {
+    let v = this.views.get(name);
+    if (!v) {
+      v = { name, refs: new RefTable(), lines: [], elements: new Map() };
+      this.views.set(name, v);
+    }
+    return v;
+  }
+
+  private async read(name: string): Promise<{ lines: string[]; elements: Map<string, Element> }> {
+    const tree = await this.helper.tree(name);
+    const v = this.view(name);
+    const f = formatTree(tree, v.refs, { hideWindow: (t) => titleBlackedOut(this.rules, t), gated: (el) => gateForElement(el, el.window) !== undefined });
+    return f;
+  }
+
+  /** Look at an app: its tree, or what changed since the last look, and optionally a frame. */
+  async look(app: string, opts: { since?: "last"; pixels?: boolean; imagesAllowed?: boolean } = {}): Promise<LookResult> {
+    this.live();
+    const name = await this.resolveApp(app);
+    const v = this.view(name);
+    const before = v.lines;
+    const now = await this.read(name);
+    v.lines = now.lines;
+    v.elements = now.elements;
+    this.setStatus({ current: name });
+    let text: string;
+    if (opts.since === "last" && before.length > 0) {
+      const diff = diffLines(before, now.lines);
+      text = diff.length === 0 ? `${name}: no change since the last look.` : `${name}, changes since the last look:\n${diff.join("\n")}`;
+    } else text = now.lines.join("\n");
+    if (!opts.pixels) return { app: name, text };
+    const image = await this.frame(opts.imagesAllowed !== false);
+    return { app: name, text: `${text}\n\nScreen image: ${image.width}×${image.height}; click_at takes coordinates in it.`, image };
+  }
+
+  private async frame(imagesAllowed: boolean): Promise<NonNullable<LookResult["image"]>> {
+    if (!imagesAllowed) throw new LiveError("This model cannot see images. Work from the tree, or switch to a model that reads images.");
+    if (!this.opts.pixelsDespiteBlackout) {
+      const apps = await this.helper.apps();
+      const hidden = apps.find((a) => appBlackedOut(this.rules, a.name) && a.windows.length > 0) ?? apps.find((a) => a.windows.some((w) => titleBlackedOut(this.rules, w.title)));
+      if (hidden) throw new LiveError(`A blacked-out window is open (${appBlackedOut(this.rules, hidden.name) ? hidden.name : "a window matching a blackout rule"}), so Fry takes no screen image. Work from the tree, or ask the user to close it.`);
+    }
+    await this.ensureInput();
+    const f = await this.helper.frame(1280);
+    this.lastFrame = { width: f.width, height: f.height, screenWidth: f.screenWidth, screenHeight: f.screenHeight };
+    return { data: f.png, mimeType: "image/png", width: f.width, height: f.height };
+  }
+
+  /** The element behind a reference, from the latest look at the app. */
+  element(app: string, ref: string): Element | undefined {
+    return this.viewFor(app)?.elements.get(ref);
+  }
+
+  private viewFor(app: string): AppView | undefined {
+    const want = app.toLowerCase();
+    return [...this.views.values()].find((v) => v.name.toLowerCase() === want) ?? [...this.views.values()].find((v) => v.name.toLowerCase().includes(want));
+  }
+
+  /** Why a batch needs the user's approval whatever the mode, or undefined (§10). */
+  gate(app: string, actions: LiveAction[]): string | undefined {
+    const v = this.viewFor(app);
+    const focus = v ? [...v.elements.values()].find((e) => e.states.includes("focused")) : undefined;
+    for (const a of actions) {
+      if (a.do === "key") {
+        const why = gateForKeys(a.keys, focus, app);
+        if (why) return `${app}: ${a.keys} — ${why}`;
+        continue;
+      }
+      if (a.do === "type" && /\n$/.test(a.text) && focus) {
+        const why = gateForKeys("return", focus, app);
+        if (why) return `${app}: Enter — ${why}`;
+      }
+      if (a.do === "click" || a.do === "toggle" || a.do === "select") {
+        const el = v?.elements.get(a.ref);
+        const why = el ? gateForElement(el, el.window) : undefined;
+        if (why) return `${app}: ${el!.role} "${el!.name}" — ${why}`;
+      }
+      if (a.do === "click_at") return `${app}: a click at ${a.x},${a.y} in the screen image — Fry cannot tell what is there`;
+    }
+    return undefined;
+  }
+
+  /** Run a batch: each action, a wait for the app to settle, and its expectation. */
+  async act(app: string, actions: LiveAction[], signal?: AbortSignal): Promise<BatchResult> {
+    this.live();
+    const name = await this.resolveApp(app);
+    const locked = await this.helper.locked();
+    if (locked.locked) throw new LiveError("The screen is locked, so Fry does nothing. Ask the user to unlock it.");
+    const max = this.opts.maxActions ?? DEFAULT_MAX_ACTIONS;
+    if (this.status.actions + actions.length > max) throw new LiveError(`This live session has used ${this.status.actions} of its ${max} actions. Ask the user before going on.`);
+    const v = this.view(name);
+    if (v.lines.length === 0) {
+      const now = await this.read(name);
+      v.lines = now.lines;
+      v.elements = now.elements;
+    }
+    const start = v.lines;
+    const log: string[] = [];
+    let ok = true;
+    let done = 0;
+    for (const [i, action] of actions.entries()) {
+      if (signal?.aborted) {
+        log.push(`${i + 1}. not run: interrupted`);
+        ok = false;
+        break;
+      }
+      if (this.status.state !== "live") {
+        log.push(`${i + 1}. not run: paused, ${this.status.reason}`);
+        ok = false;
+        break;
+      }
+      try {
+        const summary = await this.run(name, v, action);
+        this.setStatus({ actions: this.status.actions + 1, current: name });
+        done++;
+        if (action.do !== "wait") await this.helper.settle(name);
+        if (action.expect) {
+          // Some apps update a moment later: check again for a while before calling it unmet.
+          let miss: string | undefined;
+          const until = Date.now() + EXPECT_WAIT_MS;
+          for (;;) {
+            const now = await this.read(name);
+            v.lines = now.lines;
+            v.elements = now.elements;
+            miss = unmet(action.expect, now.elements);
+            if (!miss || Date.now() >= until) break;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          if (miss) {
+            log.push(`${i + 1}. ${summary}; expected ${miss}, which is not so`);
+            ok = false;
+            break;
+          }
+        }
+        log.push(`${i + 1}. ${summary}`);
+      } catch (error) {
+        log.push(`${i + 1}. failed: ${error instanceof Error ? error.message : String(error)}`);
+        ok = false;
+        break;
+      }
+    }
+    if (done < actions.length && ok) ok = false;
+    const after = await this.read(name).catch(() => undefined);
+    let changes = "";
+    if (after) {
+      v.lines = after.lines;
+      v.elements = after.elements;
+      const diff = diffLines(start, after.lines);
+      changes = diff.length === 0 ? "\nNo change in the app." : `\nChanges in ${name}:\n${diff.join("\n")}`;
+    }
+    const head = ok ? `Done ${done} of ${actions.length} in ${name}.` : `Stopped after ${done} of ${actions.length} in ${name}.`;
+    return { ok, done, text: `${head}\n${log.join("\n")}${changes}` };
+  }
+
+  private element$(v: AppView, ref: string): Element {
+    const el = v.elements.get(ref);
+    if (!el) throw new LiveError(`There is no ${ref} in ${v.name}. Look again: the screen may have changed.`);
+    return el;
+  }
+
+  private async run(app: string, v: AppView, a: LiveAction): Promise<string> {
+    const target = (el: Element) => ({ app, path: el.path, role: el.role, name: el.name });
+    const label = (el: Element) => `${el.ref} ${el.role}${el.name ? ` "${el.name}"` : ""}`;
+    switch (a.do) {
+      case "click": {
+        const el = this.element$(v, a.ref);
+        if (el.states.length > 0 && el.actions.length > 0 && !el.states.includes("sensitive")) throw new LiveError(`${label(el)} is disabled.`);
+        const r = await this.helper.act({ ...target(el), action: "click" });
+        return `pressed ${label(el)}${r.via && r.via !== "click" ? ` (${r.via})` : ""}`;
+      }
+      case "set": {
+        const el = this.element$(v, a.ref);
+        if (el.password) throw new LiveError("That is a password field: Fry does not type passwords. Ask the user to type it.");
+        await this.helper.act({ ...target(el), action: "set", text: a.text });
+        return `set ${label(el)} to ${JSON.stringify(a.text)}`;
+      }
+      case "type": {
+        if (a.ref) {
+          const el = this.element$(v, a.ref);
+          if (el.password) throw new LiveError("That is a password field: Fry does not type passwords. Ask the user to type it.");
+          await this.helper.act({ ...target(el), action: "focus" });
+        }
+        await this.ensureInput();
+        await this.helper.keys({ text: a.text });
+        return `typed ${JSON.stringify(a.text)}${a.ref ? ` into ${a.ref}` : ""}`;
+      }
+      case "key":
+        await this.ensureInput();
+        await this.helper.keys({ combo: a.keys });
+        return `pressed ${a.keys}`;
+      case "toggle": {
+        const el = this.element$(v, a.ref);
+        const r = await this.helper.act({ ...target(el), action: "toggle", ...(a.on !== undefined ? { on: a.on } : {}) });
+        return r.changed === false ? `${label(el)} was already ${a.on ? "on" : "off"}` : `toggled ${label(el)}`;
+      }
+      case "select": {
+        const el = this.element$(v, a.ref);
+        await this.helper.act({ ...target(el), action: "select" });
+        return `selected ${label(el)}`;
+      }
+      case "scroll": {
+        const el = this.element$(v, a.ref);
+        await this.helper.act({ ...target(el), action: "scroll" });
+        return `scrolled to ${label(el)}`;
+      }
+      case "focus": {
+        const el = this.element$(v, a.ref);
+        await this.helper.act({ ...target(el), action: "focus" });
+        return `focused ${label(el)}`;
+      }
+      case "read": {
+        const el = this.element$(v, a.ref);
+        if (el.password) throw new LiveError("That is a password field: Fry does not read it.");
+        const r = await this.helper.act({ ...target(el), action: "read" });
+        const text = r.text ?? "";
+        return `read ${label(el)}: ${JSON.stringify(text.length > 4000 ? `${text.slice(0, 4000)}…` : text)}${r.value !== undefined ? ` (value ${r.value})` : ""}`;
+      }
+      case "click_at": {
+        const f = this.lastFrame;
+        if (!f) throw new LiveError("click_at needs a screen image first: live_look with pixels.");
+        await this.ensureInput();
+        const scale = f.screenWidth / f.width;
+        await this.helper.pointer({ x: a.x * scale, y: a.y * scale, button: a.button ?? "left", ...(a.double ? { double: true } : {}) });
+        return `clicked at ${a.x},${a.y}`;
+      }
+      case "wait": {
+        const ms = Math.min(Math.max(0, a.ms), MAX_WAIT_MS);
+        await new Promise((r) => setTimeout(r, ms));
+        return `waited ${ms} ms`;
+      }
+    }
+  }
+
+  /** Open an installed app by name, then wait for its window. */
+  async openApp(name: string): Promise<string> {
+    this.live();
+    if (appBlackedOut(this.rules, name)) throw new LiveError(`${name} is blacked out: Fry never opens or reads it.`);
+    if (!this.allowed(name)) throw new LiveError(`${name} is not allowed in this live session. Ask the user to add it with /live apps.`);
+    const r = await this.helper.openApp(name);
+    const end = Date.now() + 10_000;
+    while (Date.now() < end) {
+      const apps = await this.helper.apps();
+      const found = apps.find((a) => a.windows.length > 0 && (a.name.toLowerCase().includes(name.toLowerCase()) || a.windows.some((w) => w.title.toLowerCase().includes(name.toLowerCase()) || w.title.toLowerCase().includes(r.name.toLowerCase()))));
+      if (found) {
+        if (!this.allowed(found) && this.opts.apps !== "all") this.opts.apps = [...this.opts.apps, found.name];
+        return `Opened ${r.name}: its app is "${found.name}", window "${found.windows[0]!.title}".`;
+      }
+      await new Promise((res) => setTimeout(res, 200));
+    }
+    return `Started ${r.name}, but no window appeared within 10 s.`;
+  }
+
+  /**
+   * Bring a running app forward. Wayland lets no program raise another's window, and focusing an
+   * element does not raise its window, so this does what a person does: Alt+Tab (§7.2). Holding
+   * Alt and tapping Tab n times picks the n-th most recent app; a switch moves only the apps
+   * already passed, so trying n = 1, 2, 3… reaches every app once.
+   */
+  async focusApp(app: string): Promise<string> {
+    this.live();
+    const name = await this.resolveApp(app);
+    const isActive = async () => (await this.helper.apps()).find((a) => a.name === name)?.windows.some((w) => w.active) === true;
+    if (await isActive()) return `${name} is already in front.`;
+    await this.ensureInput();
+    const running = (await this.helper.apps()).filter((a) => a.name !== "gnome-shell" && a.windows.length > 0).length;
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    for (let n = 1; n <= Math.max(1, running); n++) {
+      await this.helper.keys({ combo: "alt+Tab", repeat: n });
+      await wait(this.opts.focusDelayMs ?? 400);
+      if (await isActive()) return `${name} is in front now.`;
+    }
+    return `Could not bring ${name} forward with Alt+Tab. Ask the user to click its window.`;
+  }
+}
+
+/** Which part of an expectation does not hold, in words, or undefined when it holds. */
+export function unmet(expect: Expectation, elements: Map<string, Element>): string | undefined {
+  const all = [...elements.values()];
+  if (expect.appears) {
+    const { role, name } = expect.appears;
+    const hit = all.some((e) => (!role || e.role === role) && (e.name === name || e.text === name || e.name.includes(name)));
+    if (!hit) return `${role ?? "an element"} "${name}" to appear`;
+  }
+  if (expect.gone && elements.has(expect.gone)) return `${expect.gone} to be gone`;
+  if (expect.state) {
+    const el = elements.get(expect.state.ref);
+    if (!el) return `${expect.state.ref} to be ${expect.state.has} (it is gone)`;
+    if (!el.states.includes(expect.state.has)) return `${expect.state.ref} to be ${expect.state.has}`;
+  }
+  if (expect.text) {
+    const el = elements.get(expect.text.ref);
+    const text = el?.text ?? el?.name ?? "";
+    if (expect.text.equals !== undefined && text !== expect.text.equals) return `${expect.text.ref} to read ${JSON.stringify(expect.text.equals)}, not ${JSON.stringify(text)}`;
+    if (expect.text.contains !== undefined && !text.includes(expect.text.contains)) return `${expect.text.ref} to contain ${JSON.stringify(expect.text.contains)}`;
+  }
+  return undefined;
+}
+

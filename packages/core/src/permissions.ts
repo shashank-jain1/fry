@@ -35,6 +35,8 @@ export interface PermissionInput {
   escapesSandbox?: boolean;
   /** For agent backends: the command the agent says it will run, checked against the hard floors. */
   command?: string;
+  /** A review gate: asked in every mode and never by the guardian (Phase 8 §10). */
+  gate?: string;
 }
 
 export interface Verdict {
@@ -74,6 +76,7 @@ export function checkPermission(input: PermissionInput, mode: PermissionMode, ru
   }
 
   if (input.escapesSandbox) return { decision: "ask", by: "mode" };
+  if (input.gate) return { decision: "ask", by: "mode", reason: input.gate };
   // Project files that start programs (hooks, MCP servers, Fry's own settings) are always asked
   // about, whatever the rules say, and never left to the guardian.
   if (input.kind === "write" && mode !== "full") {

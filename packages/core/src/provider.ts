@@ -16,6 +16,8 @@ export interface ModelInfo {
   contextWindow: number;
   maxOutput: number;
   reasoning: boolean;
+  /** The model reads images (in tool results, for live mode). Unknown counts as no. */
+  images?: boolean;
   /** USD per million tokens, when known. */
   cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 }
@@ -52,7 +54,19 @@ export interface NativeMessage {
 export type ConversationMessage =
   | { role: "user"; text: string }
   | { role: "assistant"; parts: Part[]; native?: NativeMessage }
-  | { role: "tool"; callId: string; name: string; content: string; isError: boolean };
+  | { role: "tool"; callId: string; name: string; content: string; isError: boolean; images?: ToolImage[] };
+
+/**
+ * A picture in a tool result, such as a frame of the screen in live mode (Phase 8 §11). Images
+ * are never logged: the session keeps the latest few in memory and adds them to the request.
+ */
+export interface ToolImage {
+  /** Base64. */
+  data: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+}
 
 /** What the model is told about a tool: its name, what it does, and a JSON Schema of its arguments. */
 export interface ToolSchema {

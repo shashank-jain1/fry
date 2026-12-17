@@ -1,3 +1,4 @@
+import type { ToolImage } from "../provider.js";
 import type { Delivery, Job, JobStore } from "../schedule/jobs.js";
 import type { ExecBackend } from "../exec/types.js";
 import type { SearchHit } from "../log.js";
@@ -149,6 +150,8 @@ export interface ToolOutput {
   /** Structured data for the UI. Never sent to the model. */
   details?: Record<string, unknown>;
   isError?: boolean;
+  /** Pictures for the model, such as a frame of the screen. Sent with the next requests, never logged. */
+  images?: ToolImage[];
 }
 
 /** What a call does, for permission checks and the approval prompt. */
@@ -163,6 +166,11 @@ export interface ToolAction {
   schedule?: ToolKind;
   /** The call asks to run outside the sandbox: it always needs the user's approval. */
   escapesSandbox?: boolean;
+  /**
+   * A review gate: the call cannot be taken back (send, delete, pay…), so it is asked about in
+   * every mode, never left to the guardian or a session rule. The text says why.
+   */
+  gate?: string;
   /**
    * The kind permission checks use for this call, when it differs from the tool's: the
    * schedule tool lists jobs freely ("meta") but asks before creating one ("exec").

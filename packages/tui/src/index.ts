@@ -1,4 +1,4 @@
-export { ChatApp, type ChatAppOptions, type GatewayControl, type RemoteControl, type WorkflowLauncher } from "./app.js";
+export { ChatApp, type ChatAppOptions, type GatewayControl, type LiveControl, type RemoteControl, type WorkflowLauncher } from "./app.js";
 export { qrLines, qrMatrix } from "./qr.js";
 export { WorkflowPanel } from "./workflow.js";
 export { type ApprovalAnswer, ApprovalPanel, type ApprovalPanelOptions } from "./approval.js";

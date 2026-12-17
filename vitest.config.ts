@@ -9,6 +9,7 @@ export default defineConfig({
       "@fry/core": src("core"),
       "@fry/providers": src("providers"),
       "@fry/tui": src("tui"),
+      "@fry/live": src("live"),
     },
   },
   test: {

@@ -2,7 +2,7 @@ import type { AgentSpec } from "../agents/types.js";
 import type { ModelInfo, ModelProvider } from "../provider.js";
 
 /** Role names the routing table may map to models (Phase 4 §4). */
-export const ROLES = ["planner", "editor", "reviewer", "summariser", "guardian", "oracle"] as const;
+export const ROLES = ["planner", "editor", "reviewer", "summariser", "guardian", "oracle", "driver"] as const;
 export type Role = (typeof ROLES)[number];
 export type RoleTable = Partial<Record<Role, string>>;
 

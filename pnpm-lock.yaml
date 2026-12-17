@@ -206,6 +206,9 @@ importers:
       '@fry/core':
         specifier: workspace:*
         version: link:../core
+      '@fry/live':
+        specifier: workspace:*
+        version: link:../live
       '@fry/providers':
         specifier: workspace:*
         version: link:../providers
@@ -233,6 +236,12 @@ importers:
       yaml:
         specifier: 2.9.1
         version: 2.9.1
+
+  packages/live:
+    dependencies:
+      '@fry/core':
+        specifier: workspace:*
+        version: link:../core
 
   packages/providers:
     dependencies:

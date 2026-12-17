@@ -187,6 +187,8 @@ export interface PermissionRequest {
   suggestedRule: string;
   /** Auto mode: why the guardian passed this to the user. */
   review?: string;
+  /** A review gate (Phase 8 §10): why Fry asks whatever the mode. Answered one action at a time. */
+  gate?: string;
   /** Set when an agent backend asked: its id, and the answers it offered. */
   agent?: { id: string; options: { optionId: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" }[] };
 }

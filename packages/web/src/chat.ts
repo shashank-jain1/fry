@@ -318,7 +318,7 @@ export class ChatView {
       }
     } else {
       buttons.append(button("Allow", "y", "primary", () => void this.respond(req, "allow-once")));
-      if (!req.runId || req.tool !== "workflow-gate") buttons.append(button(`Allow for this session`, "a", "", () => void this.respond(req, "allow-session")));
+      if ((!req.runId || req.tool !== "workflow-gate") && !req.gate) buttons.append(button(`Allow for this session`, "a", "", () => void this.respond(req, "allow-session")));
       buttons.append(button("Deny", "n", "danger", () => void this.respond(req, "deny")));
       buttons.append(
         button("Deny and say why", "f", "", () => {
@@ -327,7 +327,8 @@ export class ChatView {
         }),
       );
     }
-    if (!req.agent && req.suggestedRule && !(req.runId && req.tool === "workflow-gate")) buttons.append(h("span", { class: "rule", text: `“Allow for this session” adds ${req.suggestedRule}` }));
+    if (req.gate) buttons.append(h("span", { class: "rule", text: `Fry always asks: ${req.gate}` }));
+    else if (!req.agent && req.suggestedRule && !(req.runId && req.tool === "workflow-gate")) buttons.append(h("span", { class: "rule", text: `“Allow for this session” adds ${req.suggestedRule}` }));
     card.append(buttons);
     this.approvalsEl.append(card);
   }
@@ -529,7 +530,7 @@ export class ChatView {
       const k = e.key.toLowerCase();
       const option = (kind: string) => req.agent?.options.find((o) => o.kind === kind);
       if (k === "y") void this.respond(req, "allow-once");
-      else if (k === "a" && (!req.agent || option("allow_always"))) void this.respond(req, "allow-session");
+      else if (k === "a" && !req.gate && (!req.agent || option("allow_always"))) void this.respond(req, "allow-session");
       else if (k === "n") void this.respond(req, "deny");
       else if (k === "f" && !req.agent) {
         this.feedbackFor = req.callId;

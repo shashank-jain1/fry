@@ -104,24 +104,35 @@ export class ApprovalPanel implements Component, Focusable {
       this.decide({ decision: "deny" });
       return;
     }
+    const choices = this.choices();
     if (matchesKey(data, Key.up)) {
-      this.selected = (this.selected + 2) % 3;
+      this.selected = (this.selected + choices.length - 1) % choices.length;
       return;
     }
     if (matchesKey(data, Key.down) || matchesKey(data, Key.tab)) {
-      this.selected = (this.selected + 1) % 3;
+      this.selected = (this.selected + 1) % choices.length;
       return;
     }
-    if (data === "1" || data === "2" || data === "3") {
+    if (/^[1-9]$/.test(data) && Number(data) <= choices.length) {
       if (this.armed()) this.selected = Number(data) - 1;
       return;
     }
     if (matchesKey(data, Key.enter) || data === "\n") {
       if (!this.armed()) return;
-      if (this.selected === 0) this.decide({ decision: "allow-once" });
-      else if (this.selected === 1) this.decide({ decision: "allow-session" });
-      else this.setMode("feedback");
+      const choice = choices[this.selected]!.value;
+      if (choice === "feedback") this.setMode("feedback");
+      else this.decide({ decision: choice });
     }
+  }
+
+  /** The answers offered. A review gate (Phase 8) is allowed one action at a time, never for the session. */
+  private choices(): { label: string; value: "allow-once" | "allow-session" | "feedback" }[] {
+    const r = this.request!;
+    return [
+      { label: "Yes", value: "allow-once" },
+      ...(r.gate ? [] : [{ label: `Yes, and allow "${r.suggestedRule}" for this session`, value: "allow-session" as const }]),
+      { label: "No, and tell Fry what to do instead", value: "feedback" },
+    ];
   }
 
   render(width: number): string[] {
@@ -154,7 +165,8 @@ export class ApprovalPanel implements Component, Focusable {
     }
 
     lines.push(row(""));
-    const options = ["Yes", `Yes, and allow "${r.suggestedRule}" for this session`, "No, and tell Fry what to do instead"];
+    if (r.gate) lines.push(row(t.fg("warning", `Fry always asks: ${cleanLine(r.gate)}`)));
+    const options = this.choices().map((c) => c.label);
     options.forEach((label, i) => {
       const chosen = i === this.selected;
       const text = `${i + 1}. ${label}`;

@@ -5,5 +5,5 @@
     "outDir": "dist"
   },
   "include": ["src"],
-  "references": [{ "path": "../core" }, { "path": "../providers" }, { "path": "../tui" }]
+  "references": [{ "path": "../core" }, { "path": "../providers" }, { "path": "../tui" }, { "path": "../live" }]
 }

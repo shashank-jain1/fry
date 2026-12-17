@@ -558,6 +558,8 @@ export interface StatusInfo {
   session: string;
   /** /remote is on: "remote: 1 viewer". */
   remote?: string;
+  /** Fry Live is on: "live · Firefox · 42 actions" (Phase 8 §12). */
+  live?: string;
 }
 
 /** The bottom line: model, effort and permission mode on the left; context, cache and cost on the right. */
@@ -597,9 +599,12 @@ export class StatusBar extends Cached {
     const sep = t.fg("faint", "  ");
 
     const remote = i.remote ? t.fg("link", i.remote) : "";
-    const full = [...(remote ? [remote] : []), ctx, cache, cost, t.fg("faint", i.session)].join(sep);
-    const compact = [...(remote ? [remote] : []), ctx, cost].join(sep);
-    for (const right of [full, compact, ...(remote ? [[remote, cost].join(sep)] : []), cost]) {
+    // Live control is always shown while on, so the user knows Fry can act on the screen.
+    const live = i.live ? t.fg(i.live.includes("paused") ? "warning" : "error", i.live, { bold: true }) : "";
+    const lead = [...(live ? [live] : []), ...(remote ? [remote] : [])];
+    const full = [...lead, ctx, cache, cost, t.fg("faint", i.session)].join(sep);
+    const compact = [...lead, ctx, cost].join(sep);
+    for (const right of [full, compact, ...(lead.length > 0 ? [[...lead, cost].join(sep)] : []), ...(live ? [live] : []), cost]) {
       const gap = width - visibleWidth(left) - visibleWidth(right) - 1;
       if (gap >= 2) return [`${left}${" ".repeat(gap)}${right}`];
     }

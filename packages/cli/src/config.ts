@@ -4,6 +4,7 @@ import type { NotifyConfig } from "./notify.js";
 import type { GatewayConfig } from "./gateway/core.js";
 import type { BudgetLimits, ContextSettings, Effort, ExecConfig, FallbackChains, PermissionMode, PermissionRules, RoleTable, SandboxConfig } from "@fry/core";
 import type { CustomProviderConfig } from "@fry/providers";
+import type { LiveConfig } from "@fry/live";
 
 export interface FryConfig {
   /** Default model, as "provider/model" or an alias such as "sonnet". */
@@ -57,6 +58,8 @@ export interface FryConfig {
   exec?: ExecConfig;
   /** Look for a newer Fry at most once a day and say so; off unless true (Phase 6 §6.3). */
   updates?: { check?: boolean };
+  /** Fry Live: default apps, more blackout rules, the action limit (Phase 8). User config only. */
+  live?: LiveConfig;
 }
 
 /** Read ~/.config/fry/config.json. A missing file is an empty config; a broken one is an error. */

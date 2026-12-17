@@ -57,6 +57,7 @@ Some jobs inside Fry use a role rather than the session's model, so the same set
 |---|---|
 | `planner` | Splitting goals in manager mode; planning steps in workflows |
 | `editor`, `reviewer`, `oracle` | Workflow steps and the `oracle` subagent |
+| `driver` | The model a live session (`fry live`) runs on; the session's model when unset |
 | `summariser` | Compacting long conversations |
 | `guardian` | Reviewing actions in auto mode (must be an API model) |
 

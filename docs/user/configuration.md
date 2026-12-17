@@ -33,7 +33,7 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `providers` | object | none | Your own OpenAI- or Anthropic-compatible endpoints |
 | `ollama` | boolean | `true` | Look for a local Ollama |
 | `fallback` | object | none | Model → models to try when it fails before answering; `"*"` for any model |
-| `roles` | object | none | `planner`, `editor`, `reviewer`, `summariser`, `guardian`, `oracle` → model |
+| `roles` | object | none | `planner`, `editor`, `reviewer`, `summariser`, `guardian`, `oracle`, `driver` → model |
 | `aliases` | object | none | Your own short names for models |
 | `claude` | `{ "tools": "core" \| "full" }` | `core` | Which tools Claude Code gets as an agent backend |
 | `agents` | object | none | Extra or overridden ACP agents |
@@ -43,6 +43,7 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `keybindings` | path | `~/.config/fry/keybindings.json` | The key bindings file |
 | `statusLine` | `{ command, position }` | none | Your own status line; `position` is `below` or `replace` |
 | `updates` | `{ "check": true }` | off | Look for a newer release at most once a day and say so |
+| `live` | `{ apps, blackout, maxActions }` | none | Fry Live: default apps, apps and window titles never read, the action limit. User config only; see [live.md](live.md#settings) |
 | `mcpServers`, `hooks` | objects | none | See [extending.md](extending.md) |
 
 ### `context`

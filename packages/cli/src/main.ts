@@ -63,6 +63,8 @@ import { type WorkflowContext, workflowCommand, workflowLauncher } from "./workf
 import { desktopNotifier, watchForNotifications } from "./notify.js";
 import { createServeHost, guiCommand, runServe, stopServe } from "./serve/command.js";
 import { remoteControl } from "./serve/remote.js";
+import { liveControl } from "./live-command.js";
+import { forgetLive } from "@fry/live";
 
 const USAGE = `fry ${FRY_VERSION} — coding agent and personal assistant
 
@@ -92,6 +94,8 @@ Usage
   fry agents                Coding agents Fry can drive (--all, --refresh for the ACP registry)
   fry gui [folder]          Open Fry in its own window (starts \`fry serve\` in the background if needed)
   fry serve                 Serve the GUI on 127.0.0.1 and print its link (--port, --host; \`fry serve stop\`)
+  fry live [instruction] --apps a,b   Let Fry see and use these apps on the screen (--apps all;
+                            --test-session for a private screen; --forget to ask the desktop again)
   fry acp                   Run Fry as an ACP agent on stdio, for Zed, JetBrains or another manager
   fry mcp [--mode plan]     Run Fry as an MCP server on stdio (fry_run, fry_sessions, fry_workflow)
   fry trust [path]          Trust a folder: its .fry/settings.json may then allow tools and set the mode
@@ -155,6 +159,9 @@ async function main(): Promise<number> {
       port: { type: "string" },
       host: { type: "string" },
       compare: { type: "string", multiple: true },
+      apps: { type: "string" },
+      "test-session": { type: "boolean" },
+      forget: { type: "boolean" },
       in: { type: "string" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
@@ -216,6 +223,9 @@ async function main(): Promise<number> {
     return 0;
   }
   if (command === "agents") return await agentsCommand(rest, { config, dataDir: paths.data, print: (l) => void print(l), style: new Theme() });
+  if (command === "live" && values.forget) {
+    return print(forgetLive(paths.data) ? "Forgot the desktop's permission: the next live session asks again." : "There was no saved permission to forget.");
+  }
   const agentHost = createAgentHost(config, paths.data, { version: FRY_VERSION });
   const built = await buildProvider(config, { version: FRY_VERSION, auth, dataDir: paths.data, agents: () => agentHost.list() });
   const provider = built.provider;
@@ -264,7 +274,9 @@ async function main(): Promise<number> {
 
     const statePath = join(paths.data, "state.json");
     const remembered = readState(statePath).lastModel;
-    const chosen = await chooseModel(provider, values.model ?? config.model, remembered);
+    // fry live runs on the driver role when the routing file sets one (Phase 8 §12).
+    const liveDriver = command === "live" && !values.model && config.roles?.driver ? "role:driver" : undefined;
+    const chosen = await chooseModel(provider, values.model ?? liveDriver ?? config.model, remembered);
     const { model } = chosen;
     const doctorContext = (): DoctorContext => ({
       configDir: paths.config,
@@ -552,11 +564,33 @@ async function main(): Promise<number> {
       session = newSession(model);
     }
 
-    const promptText = positionals.join(" ").trim();
+    const isLive = command === "live";
+    const promptText = (isLive ? rest : positionals).join(" ").trim();
+    let liveNotice: (text: string) => void = (text) => void process.stderr.write(`fry: ${text}\n`);
+    const live = liveControl({ dataDir: paths.data, ...(config.live ? { config: config.live } : {}), ...(values["test-session"] ? { testSession: true } : {}), notice: (t) => liveNotice(t) });
+    let liveStarted: string | undefined;
+    if (isLive) {
+      if (!values.apps && !config.live?.apps) return fail("Name the apps Fry may use: fry live --apps firefox,files (or --apps all).");
+      try {
+        const out = await live.command(values.apps ?? "", session);
+        if (!live.running()) return fail(out.text);
+        liveStarted = out.text;
+      } catch (error) {
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    }
     if (values.print || !process.stdout.isTTY || !process.stdin.isTTY) {
       const text = promptText || (process.stdin.isTTY ? "" : await readStdin());
-      if (!text) return fail("Nothing to send. Pass a prompt, or pipe one on stdin.");
-      return await headless(session, text, values.json ?? false);
+      if (!text) {
+        await live.close();
+        return fail("Nothing to send. Pass a prompt, or pipe one on stdin.");
+      }
+      if (liveStarted) process.stderr.write(`fry: ${liveStarted}\n`);
+      try {
+        return await headless(session, text, values.json ?? false);
+      } finally {
+        await live.close();
+      }
     }
 
     const memoryStore = new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd });
@@ -603,6 +637,7 @@ async function main(): Promise<number> {
       workflows,
       delegate,
       remote,
+      live,
       agentsReport: () => agentsReportText(agentHost.list()),
       agents: () => agentHost.list(),
       agentModels: async (agentId) => (await agentHost.models?.(agentId, cwd)) ?? [],
@@ -644,6 +679,8 @@ async function main(): Promise<number> {
       ...(config.statusLine ? { statusLine: config.statusLine } : {}),
     });
     noticeSink = (text) => app.showNotice("warning", text);
+    liveNotice = (text) => app.showNotice("warning", text);
+    if (liveStarted) app.showNotice("success", liveStarted);
     const done = app.run();
     if (config.updates?.check) {
       void updateNotice(FRY_VERSION, { ...(readState(statePath).lastUpdateCheck ? { lastCheck: readState(statePath).lastUpdateCheck! } : {}) }).then(({ checked, notice }) => {

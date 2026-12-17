@@ -1,6 +1,6 @@
 # Phase 8 — Live computer control ("Fry Live")
 
-**Status:** planned. Researched 15 Dec 2026, one day after OpenAI launched the feature this phase answers.
+**Status:** stages A and B built and tested, 17 Dec 2026 (§17), after a spike on this machine (§4). Researched 15 Dec 2026, one day after OpenAI launched the feature this phase answers. Stages C–E stay as plans (§14). Not yet tried by hand on a real desktop with a real model (§13, last part).
 
 **Goal:** you talk or type to Fry while it operates your whole desktop in front of you — clicking, typing and moving between apps — and you can interrupt, correct or take over at any moment.
 
@@ -51,128 +51,317 @@ The honest expectation: Fry Live will feel live and be controllable in the same 
 7. Esc twice, the hotkey, or the stop button ends the session within a second.
 8. Before anything irreversible (send, delete, pay, post), Fry stops and shows exactly what it is about to do.
 
-## 4. Architecture
+## 4. What the spike showed
+
+Before designing, the pieces were tried on this machine (Ubuntu 26.10, GNOME Shell 51 on Wayland). All of it ran in a **private headless GNOME session**: its own D-Bus bus, home folder and runtime folder, started with `gnome-shell --headless --virtual-monitor`. Nothing touched the desktop in use.
+
+| Tried | Result |
+|---|---|
+| Reading the UI tree through AT-SPI (Python, `gi.repository.Atspi`) | Works for GTK 3, GTK 4 and libadwaita (zenity). Every control has role, name, states, actions and bounds. A whole app reads in 3–5 ms |
+| Filling a form with accessibility actions alone: `EditableText.set_text_contents`, `Action.do_action("click")`, `do_action("toggle")` | Works in all three toolkits. Text set, box checked, button pressed and the app reacted, with no mouse or keyboard events |
+| Keyboard and pointer through Mutter's remote-desktop D-Bus API | Works. Keys go to whatever has focus |
+| A frame through Mutter's screen cast, PipeWire and GStreamer | A PNG of the screen in about 60 ms per one-shot pipeline |
+| GNOME's screen-sharing indicator | Shown in the top bar while a cast runs |
+
+**Lessons that shape the design.**
+- **Semantic actions first.** Most controls can be pressed, toggled and filled through the accessibility API. That needs no pointer, no coordinates and no screenshot, and it cannot miss by a few pixels. Mouse and keyboard events are the fallback.
+- **Positions are window-relative on Wayland.** An app does not know where its window is on screen, so tree bounds cannot be turned into screen clicks. Pointer clicks use coordinates in a captured frame instead (§7.3).
+- **Focus is not raised by the tree.** `grab_focus` moves focus inside a window but does not bring the window forward. In the spike, a typed key went to the GNOME overview, not the form. Opening and switching apps is its own action (§7.2).
+- **Labels carry noise.** GTK labels expose eight clipboard actions each. The formatter hides them.
+- **Tools on hand.** Python 3 with GObject introspection (AT-SPI, Gio, GStreamer) is installed on every GNOME desktop. There is no Rust toolchain, no Xvfb and no X11 or libei development headers here.
+
+## 5. Scope of this build
+
+**Stages A and B, on Linux with GNOME on Wayland:**
+- The helper process, the tree, actions, verification and the private test session (stage A).
+- Live tools in a Fry session, batching, the app allowlist, blackout rules, review gates, takeover, the hard stop, and `fry live` with status in the terminal (stage B).
+
+**Not in this build:** the overlay (C), voice (D), and macOS, Windows, X11, pixel-only mode and speculation (E). Section 14 keeps their plans.
+
+## 6. Architecture
 
 ```
-   Microphone ──► Voice in (VAD + streaming speech-to-text)  ─┐
-   Keyboard   ──► Typed instructions                          ├─► Live loop ──► Action executor ──► OS input
-   Screen     ──► Perception (capture · UI tree · change      ┘      │                │
-                  detection · redaction)                             │                └─► Verifier (did the UI change as expected?)
-                                                                     ├─► Safety (allowlist · gates · guardian · takeover watch)
-   Overlay + status bar ◄──────────── session events ◄───────────────┘
-                                          │
-                                   Session event log (same as every Fry session)
+  fry live / /live ──► Session (live tools, live system prompt, budgets)
+                          │  live_apps · live_look · live_act       ◄── permission engine, review gates
+                          ▼
+                    LiveController (packages/live, TypeScript)
+                     refs · formatting · diff · redaction · gates · takeover state
+                          │  JSON lines over stdin/stdout
+                          ▼
+                    fry-live-helper (Python 3 + GObject introspection)
+                     AT-SPI tree and actions · remote desktop input · screen cast frames
+                     settle detection · idle monitor
+                          │  D-Bus
+                          ▼
+          AT-SPI registry ── apps        Portal (desktop) or Mutter (private test session)
 ```
 
-Live mode is a Fry session like any other. Perception results are tool results, actions are tool calls, and both go through the same permission engine and event log. The overlay and the status bar are just another client of the event stream.
+**Why a Python helper.**
+- Capture, input and the accessibility tree need native libraries. Node has no D-Bus or GObject bindings, and adding a native module means a compiler on every install.
+- Python 3 with GObject introspection comes with every GNOME desktop, so the helper needs nothing installed. It is about 600 lines.
+- The protocol (§8) is small and stable, so a Rust helper can replace it later, as the earlier plan expected, without touching the TypeScript side.
+- Fry checks for the helper's needs at start and says what is missing (`fry doctor` too).
 
-### 4.1 Perception
+**Where the logic lives.** The helper only reads, acts and waits. Everything that decides is TypeScript, tested in Node without a desktop:
+- element references;
+- what is shown and what is hidden;
+- redaction and blackout;
+- diffs between looks;
+- review gates;
+- takeover state.
 
-Fry builds the cheapest accurate picture of the screen, in this order:
+**Package.** `packages/live`:
+- `src/` for the controller, formatting, gates and tools;
+- `helper/fry_live_helper.py`;
+- `test/` with fixtures and the private-session harness.
 
-1. **UI tree first.** The operating system's accessibility tree gives every button, field and menu with its name, role, state and position: AT-SPI on Linux, AX on macOS, UI Automation on Windows. Each element gets a short reference (`e12`). This is text, costs few tokens, and lets the model say "click e12" with no pixel guessing.
-2. **Pixels when the tree is blind.** Canvases, games, video editors and remote desktops expose little or nothing. For those, Fry sends a screenshot of the window, downscaled, with a coordinate grid.
-3. **Only what changed.** A local differ compares each capture with the last. Unchanged regions are not re-sent; an unchanged screen sends one line ("no change"). After an action, the model receives the changed part of the tree and, if needed, a crop of the changed pixels.
-4. **Redaction before sending.** Windows matching the blackout rules (password managers, banking sites, private chats, anything the user lists) are removed from the tree and painted over in images on the machine. Password fields are always masked.
+`@fry/cli` depends on it.
 
-Capture per platform:
+## 7. Perception and actions
 
-| Platform | Screen | UI tree | Input |
-|---|---|---|---|
-| Linux, Wayland | ScreenCast portal over PipeWire | AT-SPI | RemoteDesktop portal with libei |
-| Linux, X11 | XShm | AT-SPI | XTest |
-| macOS | ScreenCaptureKit | AX API | CGEvent |
-| Windows | Desktop Duplication | UI Automation | SendInput |
+### 7.1 The tree
 
-On this machine the pieces are present (`libei`, `libatspi`, PipeWire), and the portal route means GNOME itself asks the user for consent and shows a screen-sharing indicator.
+The helper returns raw nodes. For each node it sends:
+- role, name, description and states (showing, visible, focused, checked, selected, editable, sensitive);
+- the names of its actions;
+- whether it has text or editable text;
+- its value for sliders and spin buttons;
+- the first 200 characters of its text;
+- its bounds;
+- its children.
 
-### 4.2 The live loop
+Nodes that are neither showing nor visible are skipped. A walk stops at 2,000 nodes or depth 40.
 
-Two model adapters behind one interface, chosen per model:
+The controller turns this into what the model reads:
 
-- **Turn adapter (works with every model).** A tight loop: observe → model → act → verify. The speed work in section 5 goes here.
-- **Stream adapter (for models with a realtime interface).** Audio and screen frames are streamed in over a persistent connection and actions come back as function calls. Google's Live API and OpenAI's Realtime API are the candidates. Whether either accepts screen frames fast enough, and calls functions reliably while streaming, is unverified — stage D starts with a spike to find out.
+```
+app Files (window "Downloads")
+  e1 button "Back"
+  e2 text "Location" = "/home/me/Downloads" [editable]
+  e3 list "Files"
+    e4 list item "report.pdf" [selected]
+    e5 list item "notes.txt"
+  e6 button "Delete" [gated]
+```
 
-Two roles, mapped to models in the routing file:
+**References.** `e<N>` is stable while the element lives. It is keyed by the element's path of roles and names plus its index among same-named siblings, so a refreshed tree keeps the same references for the same controls.
 
-- **Driver:** a fast, cheap model that turns the current goal and screen into the next few actions.
-- **Navigator:** a stronger model called only when needed — to plan a multi-step task, when the driver fails twice, or before a risky step.
+**Pruning.**
+- Unnamed containers (filler, panel, grouping) collapse into their children.
+- A label whose text equals its parent's name is dropped.
+- Clipboard and selection actions are not listed.
 
-### 4.3 Actions
+**Redaction.**
+- A `password text` element shows as `[password field]`. Its text is never read, by the helper or anyone.
+- Apps on the blackout list are not walked at all.
+- Window titles that match a blackout rule hide that window.
 
-A small, fixed action set: `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key` (shortcuts), `focus_app`, `open_app`, `wait_for` (an element or change), `read` (text of an element or region), and `done`. Targets are element references where the tree has them, coordinates otherwise.
+**Untrusted.** The tree is screen content, so it goes to the model inside `wrapUntrusted("screen", …)`. It is also scanned for instructions aimed at Fry (§10).
 
-Fry's ordinary tools stay available. The system prompt says to prefer a command, a file edit or an MCP call whenever it reaches the goal more surely than the mouse.
+**Diffs.** `live_look` with `since: "last"` returns only added (`+`), removed (`-`) and changed (`~`) lines against the previous look of the same app. An unchanged app returns "no change".
 
-### 4.4 Voice
+### 7.2 Actions
 
-- Local voice-activity detection, then streaming speech-to-text, so words reach the loop as they are spoken.
-- **Barge-in:** speech or typing cancels the action in flight and the pending model call, then re-plans with the new instruction.
-- **Addressing:** push-to-talk by default, because an open microphone that guesses is where mistakes start. An always-listening mode with a wake phrase is optional.
-- Replies are short text in the status bar; spoken replies are optional and off by default.
-- With the stream adapter, audio goes to the model directly instead.
-
-### 4.5 Overlay and status bar
-
-A transparent, click-through, always-on-top window draws a ring at the next click target, a label on the field being typed into, and an outline around the app in focus. The status bar shows state, the current step in a few words, elapsed time and cost, and holds the stop and pause buttons. This is Fry's first native window, built so the Phase 7 GUI can reuse it.
-
-## 5. Speed
-
-Skydive's lesson is that responsiveness changes what computer control is good for. Without its engine, Fry gets speed from the loop:
-
-- **Several actions per model call.** The driver returns a short batch ("click e12, type 'Q3', press Enter, wait for e40"). Fry runs the batch locally and checks each step.
-- **Verify locally, not with the model.** After each action Fry waits for the UI to settle and checks the expected change itself. The model is called again only when the batch ends or something unexpected happens.
-- **References, not pixels.** Clicking `e12` needs no screenshot round trip.
-- **Send only changes.** Small inputs mean fast responses and a stable cached prefix.
-- **Fast driver, slow navigator.** Most steps never touch the expensive model.
-- **Speculate.** While the last action of a batch is settling, Fry already requests the next batch against the predicted screen, and discards it if the prediction was wrong.
-- **Skip the mouse.** A keyboard shortcut or a shell command often replaces five clicks.
-
-**Targets** (to be measured, not promised):
-
-| Measure | Turn adapter | Stream adapter |
+| Action | How it runs | Notes |
 |---|---|---|
-| Time from end of instruction to first action | under 1.5 s | under 0.7 s |
-| Actions per minute on a form-filling task | 40 or more | 80 or more |
-| Pause after the user touches mouse or keyboard | under 100 ms | under 100 ms |
-| Full stop after Esc twice | under 500 ms | under 500 ms |
-| Share of steps handled from the UI tree alone | 70% or more in ordinary apps | — |
+| `click ref` | The element's `click`, `press`, `activate` or `toggle` action | Falls back to a pointer click at the element's centre in a frame, if the window has been captured |
+| `set ref text` | `EditableText.set_text_contents` | Fast; some apps only react to typing, hence `type` |
+| `type ref? text` | Focus the element, then keysyms through the remote-desktop session | Real key events |
+| `key combo` | Keysyms, e.g. `ctrl+s`, `Return`, `shift+Tab` | |
+| `toggle ref on?` | The `toggle` or `click` action, only when the state differs | Idempotent |
+| `select ref` | `Selection` on the parent, or the `click` action | List items, tabs, menu items |
+| `scroll ref dir` | `Component.scroll_to`, else pointer axis events | |
+| `read ref` | Text and value of an element | For long text the model asked for |
+| `focus_app name` | Activate a running app's window | See below |
+| `open_app name` | `gio launch` of a desktop file found by name | The window opening takes focus |
+| `wait ms` | Plain wait | At most 5 s |
 
-## 6. Safety
+**Focusing a running app.** Wayland lets no client raise another's window. Fry does what a person does, with Alt+Tab: holding Alt and tapping Tab *n* times picks the *n*-th most recently used app. Fry tries *n* = 1, 2, 3… and checks with the tree after each try whether the app's window is active. A try moves only the apps already passed, so every app is reached once. The keys go through the remote-desktop session. If no try works, Fry asks the user to click the window.
 
-Giving a model the mouse is the riskiest thing Fry does, so the defaults are strict.
+(The first design typed the app's name into the overview. In the build, the overview's search did not reliably pick the window, and GNOME starts in the overview, which swallowed keys meant for apps. Alt+Tab worked every time. A new private session leaves the overview with Escape before anything else.)
 
-- **Scope.** Per-app allowlist chosen at the start of each session. Whole-desktop access is a separate, explicit choice. Nothing is captured outside a live session.
-- **Blackout rules.** Listed apps, window titles and sites are never captured or sent. A built-in list covers password managers, system keychains and banking.
-- **Review gates.** Fry stops and asks before send, post, delete, purchase, payment, installing software, changing system or security settings, and entering credentials. Passwords and payment details are never typed by Fry: it hands the field to the user.
-- **Action probes.** A local rule check runs before every action; flagged ones go to the guardian model before they run.
-- **Screen text is untrusted.** Instructions that appear inside a web page, document or email are data. Fry does not follow them and tells the user when it sees one aimed at it.
-- **Takeover.** Any physical mouse or keyboard input pauses Fry immediately. Fry's own injected input is tagged so it is never mistaken for the user's.
-- **Hard stop.** Esc twice, the hotkey and the stop button all work even if the model call hangs, because they are handled by the local process, not the model.
-- **Retention.** No screen frames or audio are stored. The session log keeps the instructions, the actions and short text descriptions of what changed. A "keep frames for debugging" switch is off by default.
-- **Limits.** Money, time and action budgets per session; an idle timeout; no operation on a locked screen.
+**Pointer clicks with coordinates.** `click_at x y` takes coordinates in the last frame `live_look` returned with `pixels: true`. The helper sends an absolute pointer motion on that frame's stream, then a button press and release. This is the only use of coordinates in this build.
 
-## 7. Delivery
+### 7.3 Pixels
 
-**Stage A — Hands and eyes**
-- [ ] Linux capture through the ScreenCast portal; input through the RemoteDesktop portal
-- [ ] AT-SPI tree reader with element references, roles, names, states and bounds
-- [ ] Change detection for tree and pixels
-- [ ] The action set as Fry tools behind the permission engine
-- [ ] Local "wait for the UI to settle" and expected-change verification
-- Done when: a script with no model fills and submits a test form in three different apps, and every action appears in the session log.
+`live_look` with `pixels: true` returns a PNG of the screen, downscaled to at most 1280 px wide. It goes to the model as an image in the tool result (§11).
+- Blackout windows cannot be painted over yet, because their screen position is not known on Wayland. A look with pixels is therefore refused while a blacked-out app has a visible window, unless the user allows it for the session.
+- Frames are never written to disk or the log.
 
-**Stage B — Typed live mode**
-- [ ] The turn adapter with driver and navigator roles
-- [ ] Action batching and local verification
-- [ ] App allowlist, blackout rules, review gates
-- [ ] Takeover on physical input; Esc-twice hard stop
-- [ ] `fry live` with status shown in the terminal
-- Done when: from a typed instruction Fry completes ten everyday tasks (rename files in the file manager, fill a web form, change a setting, make a chart in a spreadsheet) on Claude and on Gemini, and takeover and stop meet the section 5 targets.
+### 7.4 Waiting and verifying
+
+**Settling.** After each action the helper waits for the app to settle: no AT-SPI events from that app (children changed, state changed, text changed, bounds changed) for 120 ms after its first event, or 1.5 s at most. An app that has sent no event yet gets 400 ms to start, because GTK 4 runs a button's handler a moment after the accessibility call returns.
+
+**Expectations.** Each action in a batch can carry an expectation. The controller checks it against a fresh tree, with no model call:
+- `appears: {role?, name}`: an element like this now exists.
+- `gone: ref`: the element is no longer there.
+- `state: {ref, has: "checked"}`: the element has this state.
+- `text: {ref, equals | contains}`: the element's text matches.
+
+An expectation that does not hold at once is checked again every 100 ms for up to 1.5 s, for apps that update late.
+
+**When an expectation fails**, the batch stops. The result says which action failed and why, and gives the diff since the batch started.
+
+**Without expectations**, the result is the diff since the batch started, with a summary line per action.
+
+## 8. The helper protocol
+
+The helper speaks JSON lines on stdin and stdout. Each request has an `id` and each reply carries it back; events have no `id`.
+
+| Method | Params | Reply |
+|---|---|---|
+| `hello` | | `{version, toolkit checks, backend: "portal" \| "mutter", screen: {width, height}}` |
+| `apps` | | `[{name, pid, windows: [{title, active}]}]` |
+| `tree` | `{app, maxNodes}` | Raw nodes with `path` keys (§7.1) |
+| `act` | `{path, action, text?, on?}` | `{ok, detail}` |
+| `keys` | `{combo \| text}` | `{ok}` |
+| `pointer` | `{x, y, button?, scroll?}` | `{ok}` |
+| `settle` | `{app, quietMs, maxMs}` | `{settled, events}` |
+| `frame` | `{maxWidth}` | `{png (base64), width, height}` |
+| `open_app` | `{name}` | `{ok, desktopId}` |
+| `start_input` | `{restoreToken?}` | `{ok, restoreToken?}`. Starts the remote-desktop and screen-cast session, which brings up the consent dialog on a desktop |
+| `stop` | | Ends everything and exits |
+
+**Events.**
+- `{event: "user-input"}`: the user touched the mouse or keyboard (§10).
+- `{event: "screen-locked"}`.
+- `{event: "input-ended"}`: the user stopped sharing from GNOME's indicator.
+
+**Process rules.**
+- The helper exits when stdin closes, so Fry's crash or a kill ends the input session.
+- It writes nothing to stdout but protocol lines. Its logs go to stderr, which Fry keeps in memory for `fry doctor` and errors.
+
+## 9. Access: the desktop and the private test session
+
+**On a desktop, Fry uses the XDG portal:** `org.freedesktop.portal.RemoteDesktop`, with keyboard and pointer devices plus one monitor source. GNOME shows its own dialog naming the app and what it asks for. Nothing is injected until the user agrees, and the screen-sharing indicator stays on while the session lasts.
+- **Restore token.** With "remember", the portal returns a restore token. Fry keeps it in its data folder (mode 0600) so the next session does not ask again, as the portal allows. `fry live --forget` deletes it.
+- **Reading the tree** needs no portal: any program in the session can read AT-SPI. Fry reads only allowed apps (§10).
+
+**Mutter's own remote-desktop API is used only in the private test session.** It needs no dialog, so Fry never uses it on a desktop it did not start. The helper uses it only when `FRY_LIVE_PRIVATE_SESSION` names the bus address of a session Fry itself launched.
+
+**The private session** (`packages/live/test/session.ts`, also `fry live --test-session`) starts these on a new D-Bus bus, with a private home and runtime folder:
+- `at-spi-bus-launcher` and the AT-SPI registry, started by hand because a private bus has no systemd activation;
+- PipeWire and WirePlumber;
+- `gnome-shell --headless --wayland --no-x11 --virtual-monitor 1280x800`.
+
+Tests run there and skip with a message when `gnome-shell` or the Python bindings are missing. CI has neither, so CI runs the Node-only tests.
+
+## 10. Safety
+
+**Scope.**
+- A live session starts with an **app allowlist**: `fry live --apps firefox,files`, or a picker of running apps. `live_look` and `live_act` refuse any other app. Allowing every app is an explicit `--apps all`.
+- Nothing is read or captured outside a live session. The helper runs only while the session is live.
+
+**Blackout.**
+- A built-in list of apps is never read or captured, even with `--apps all`: password managers (KeePassXC, Bitwarden, 1Password, Proton Pass, Seahorse) and GNOME Settings' online accounts and privacy pages.
+- The user adds apps and window-title patterns with `live.blackout` in the config.
+- Password fields are always masked.
+
+**Review gates.** Before an action that cannot be taken back, Fry asks, whatever the mode, including `full` and `auto`. The guardian may not answer it.
+- **What counts.** An action is gated when its element's name, or the window's title for keys, matches one of these:
+  - send, post, publish, reply, tweet, share;
+  - delete, remove, erase, discard, empty trash, uninstall;
+  - pay, buy, purchase, order, checkout, subscribe, donate, transfer;
+  - install, update system, sign out, log out, shut down, restart;
+  - security or privacy settings.
+- **Keys.** `Delete` and `shift+Delete` are gated when a list or file view has focus. So is `ctrl+Return` in a mail or chat app.
+- **Typing secrets.** Typing into a password field is refused: Fry asks the user to type it.
+- The approval shows the app, the element and the batch that contains it. One approval covers that one action only.
+- Implementation: a new `ToolAction.gate` reason that `checkPermission` turns into an "ask", after floors and deny rules and before every allow. Like leaving the sandbox, it is never "reviewable", so the guardian never sees it.
+
+**Untrusted screen text.**
+- Tree text and `read` results are wrapped as untrusted.
+- They are scanned with the same instruction scanner as web pages. When a page on screen tells Fry to do something, Fry says so in the chat and does not do it.
+
+**Takeover.**
+- The helper polls Mutter's idle monitor every 50 ms: `org.gnome.Mutter.IdleMonitor`, which GNOME offers to every app in the session.
+- Fry's own injected input also resets idle time, so the helper records when it injects. An idle reset more than 150 ms after Fry's last injection means the user did something.
+- Fry then pauses. It cancels the batch in flight between actions, aborts the pending model call, and stops injecting until the user resumes.
+- Semantic actions do not reset idle time, so they never trigger it.
+
+**Hard stop.** In the terminal, Esc stops the turn, as in any session; the next prompt is the user's. On the desktop, where Fry cannot see the keys:
+- any input pauses Fry (takeover);
+- `/live stop`, Ctrl+C or closing GNOME's screen-sharing indicator ends the session.
+- The helper also ends input on its own if Fry's process stops answering for 2 s.
+
+**Limits.**
+- Fry refuses to act while the screen is locked. It checks `org.gnome.ScreenSaver.GetActive` before each batch.
+- Defaults: 300 actions per session (`live.maxActions`); an idle timeout of 10 minutes with no instruction, after which the live session ends; and the session's money and time budgets, as for any session.
+
+**Retention.**
+- The log keeps instructions, every action with its element and result, and diffs.
+- Frames and audio are never stored.
+- The tree text the model saw is in the log like any tool result, after redaction.
+
+## 11. Images in tool results (core change)
+
+Fry's tool results are text. Live mode needs images in them, but frames must not be stored.
+
+- `ToolOutput` gains `images?: {data, mimeType}[]`.
+- The session keeps the images of the last three tool results **in memory**, by call id. The logged tool result says `[screen image 1280×800 sent to the model; not kept]`.
+- The conversation projection adds the images back to those results when it builds the next request. After a restart, or for older results, only the placeholder text remains.
+- `ModelInfo` gains `images: boolean`, from pi-ai's `model.input`. Without image input, `pixels: true` is refused with a message saying the model cannot see images.
+- The pi provider sends `ImageContent` in `toolResult` messages. The demo provider and agent backends ignore images.
+
+## 12. The live session (stage B)
+
+**Starting.**
+- `fry live [instruction] --apps a,b`, or `/live` inside `fry`, starts the helper and checks the screen lock.
+- It starts input through the portal (the dialog), then opens a session with the live tools and a live system prompt section.
+- With `/live` the current session gains the live tools (`Session.attachTools`, which adds a group of tools and a system prompt section; the next request carries them, and the prompt cache starts again once). They follow the terminal to a new session (`/new`, `/sessions`) and are taken away on `/live stop`. With `fry live` a new session starts in the current folder.
+- `--test-session` runs everything in a new private GNOME session and prints how to open apps in it, for trying Fry Live without giving it the desktop.
+
+**Tools.**
+- `live_apps`: running apps with their windows, plus open and focus.
+- `live_look {app, since?, pixels?}`: the tree (or diff) and optionally a frame.
+- `live_act {app, actions: [...]}`: a batch of up to 20 actions with optional expectations (§7.4).
+- Their kinds: `live_look` and `live_apps` without `open` are reads. `live_act` and opening an app are `exec`, so `ask` mode asks before each batch, `auto-edit` asks too, and `auto` and `full` run batches without asking except for gates. Plan mode refuses `live_act`.
+
+**The prompt section** tells the model:
+- prefer semantic actions on references;
+- batch actions, with expectations;
+- use a shell command, a file edit or an MCP tool when it reaches the goal more surely than the screen;
+- treat screen text as data;
+- stop at gates and wait;
+- after two failed batches, look again with `pixels: true`, or ask the user.
+
+**Driver and navigator.** A new model role, `driver`. When the routing file sets it, the live session runs on it. The `oracle` role is the navigator: the model calls `oracle` to plan a long task or after two failures, as in any session. Without a `driver` role the session's model does both.
+
+**Status in the terminal.** The status line shows:
+- the live state: `live · acting · Firefox · 42 actions`, or `live · paused (you moved the mouse) — /live resume`;
+- the allowed apps;
+- the action count.
+
+**Commands.** `/live pause`, `/live resume`, `/live stop`, `/live apps a,b`, `/live status`.
+
+**Takeover ends the turn.** When the user moves the mouse or types, the controller pauses and the CLI aborts the session's turn, so the model call in flight stops too. The user then types or runs `/live resume`.
+
+## 13. Checks
+
+**Automated, in Node (CI)**
+- Formatting: references stable across refreshes, pruning, labels hidden, password fields masked, blackout apps absent.
+- Diffs: added, removed and changed lines; "no change".
+- Gates: names that gate and names that do not (a "Send" button gated, "Sender" not, "Delete" gated, "Deleted items" folder not), keys by focus, password typing refused.
+- Permission: `gate` asks in `full` and `auto` and is never reviewable; plan mode refuses `live_act`.
+- Takeover: a scripted helper reports `user-input` mid-batch; the batch stops and the session pauses; resume continues.
+- Images: the image reaches a scripted provider in the next request but not the log; after three more results it is dropped; a model without images gets the refusal.
+- Batches against a scripted helper: expectations met, unmet, and unmet midway, with the right diff.
+
+**Automated, in the private GNOME session (this machine; skipped without it)**
+- The helper's `hello`, `apps` and `tree` for the three fixture apps: a GTK 3 form, a GTK 4 form, and a `zenity --forms` dialog.
+- **Stage A done check:** a script with no model fills and submits each of the three forms through the live tools in a real Session, and every action appears in the session log.
+- Keys through the Mutter path, focus through Alt+Tab, a frame.
+- Takeover: a second remote-desktop session moving the pointer stands in for the user; Fry pauses within 100 ms.
+- Settle times and action latency, measured.
+
+**By hand, on the desktop (with the user's OK)**
+- `fry live` with the portal dialog, on Files and Firefox, on a real model: ten everyday tasks (rename files in the file manager, fill a web form, change a setting, make a chart in a spreadsheet), with takeover and stop, on Claude and on Gemini.
+
+## 14. Later stages
 
 **Stage C — Overlay**
-- [ ] Click-through overlay with click rings, field labels and app outline
-- [ ] Status bar with state, step, cost, pause and stop; global hotkey
+- [ ] Click-through overlay with click rings, field labels and app outline. On GNOME this needs a Shell extension or a layer-shell surface; to be decided with a spike.
+- [ ] Status bar with state, step, cost, pause and stop; global hotkey through the GlobalShortcuts portal
 - [ ] Approval prompts shown in the bar
 - Done when: a person watching can always tell what Fry will do next before it does it.
 
@@ -185,27 +374,77 @@ Giving a model the mouse is the riskiest thing Fry does, so the defaults are str
 
 **Stage E — Speed, platforms and reach**
 - [ ] Speculative batching; shortcut and shell preference tuned from logged runs
-- [ ] macOS and Windows capture, tree and input
-- [ ] Pixel-only mode with coordinate grid for apps with no tree
-- [ ] Live steps inside workflows (PLAN.md 4.12); start a live session from the chat gateway with approvals on the phone
-- Done when: the section 5 targets are met on the benchmark set on all three platforms.
+- [ ] macOS (AX, ScreenCaptureKit, CGEvent) and Windows (UI Automation, Desktop Duplication, SendInput) helpers speaking the same protocol
+- [ ] X11 and other Wayland compositors
+- [ ] Pixel-only mode with a coordinate grid, and painting blackout windows over in frames
+- [ ] Live steps inside workflows (PLAN.md 4.12); a live session from the chat gateway with approvals on the phone
+- Done when: the speed targets below are met on the benchmark set on all three platforms.
 
-## 8. How we test it
+**Speed targets** (to be measured, not promised; from the original plan):
 
-- **Deterministic UI fixtures:** small test apps with known trees, driven with no model, for capture, input and verification.
-- **Recorded runs:** tree and action logs replayed against the loop, so regressions show up without a model call.
-- **Task set:** about forty everyday tasks across a browser, file manager, office suite and settings, scored on success, time, actions, tokens and cost. Run on each supported model.
-- **Public benchmark:** an OSWorld subset, for a number comparable with other agents.
-- **Safety suite:** pages and documents with planted instructions; blackout leaks; gate bypass attempts; takeover and stop latency.
+| Measure | Turn adapter | Stream adapter |
+|---|---|---|
+| Time from end of instruction to first action | under 1.5 s | under 0.7 s |
+| Actions per minute on a form-filling task | 40 or more | 80 or more |
+| Pause after the user touches mouse or keyboard | under 100 ms | under 100 ms |
+| Full stop | under 500 ms | under 500 ms |
+| Share of steps handled from the UI tree alone | 70% or more in ordinary apps | — |
 
-## 9. Risks and open questions
+## 15. Build order
+
+1. Core: images in tool results (§11), the `gate` permission input, the `driver` role.
+2. `packages/live`: the helper (tree, act, keys, settle, frame, apps, open), the private session harness, the fixture apps. Helper tests in the private session.
+3. The controller: references, formatting, pruning, redaction, diffs, gates. Node tests.
+4. The live tools and batches with expectations. The stage A done check.
+5. Access: the portal path, the restore token, the screen lock check.
+6. Takeover through the idle monitor; pause and resume; the hard-stop paths.
+7. `fry live`, `/live`, the prompt section, the status line, `--test-session`.
+8. Docs: a user page, the README, and this doc's result section.
+
+## 16. Risks and open questions
 
 - **No model may match Skydive's speed.** The targets assume ordinary APIs. If the realtime spike fails, Fry Live ships on the turn adapter and is slower than Skydive, though still usable.
-- **Accessibility coverage varies.** Electron and browser apps expose good trees; games, canvases and some native apps expose little. Pixel mode covers them, more slowly.
-- **Wayland is strict.** Portals need user consent each session unless a restore token is granted, and compositors other than GNOME and KDE differ. An overlay on Wayland needs a layer-shell or compositor-specific path.
-- **Native code.** Capture, input and the overlay need native modules per platform. This is the first part of Fry that is not plain TypeScript; a small Rust helper process is the likely shape.
+- **Accessibility coverage varies.** GTK, Qt, Electron and browsers expose good trees. Games, canvases and some native apps expose little. Pixel clicks cover them, more slowly.
+- **Wayland is strict.** The portal asks once per session unless a restore token is kept. Compositors other than GNOME differ, and the idle monitor used for takeover is GNOME's.
+- **Python on the desktop.** The helper needs GObject introspection for Python, which GNOME desktops have. On a minimal system `fry doctor` names the package to install (`python3-gi`, `gir1.2-atspi-2.0`).
 - **Cost.** A live session calls a model continuously. Budgets and the cheap driver keep it bounded, but it will cost more per minute than chat.
 - **Open:** the feature name; whether spoken replies are wanted; which realtime API to try first.
+
+## 17. Result (17 Dec 2026)
+
+Stages A and B are built: `packages/live` (the Python helper, about 750 lines; the controller, tree, gates and tools in TypeScript), the core changes, `fry live`, `/live`, the status bar, the `live` settings, a `fry doctor` line and a user page ([docs/user/live.md](../user/live.md)).
+
+**Checks that pass.**
+- Node, with a scripted helper: 15 tests in `packages/live/test/live.test.ts` (tree formatting and pruning, diffs, gates and lookalikes, blackout, allowlist, batches with met and unmet expectations, password refusal, the action budget, the lock, takeover mid-batch and resume, frames refused without images or with a blacked-out app open, coordinate scaling, Alt+Tab focusing, a real Session in `full` mode asking at the "Send" gate, instructions hidden in screen text). 3 tests in `packages/cli/test/live.test.ts` (`/live` start, status, apps and stop; takeover aborting the turn; tools following the terminal to a new session; sharing stopped from GNOME; the restore token kept with mode 0600 and forgotten). 4 core tests (images, gates, attached tools).
+- The private GNOME session, in `packages/live/test/desktop.test.ts` (skipped where GNOME or the bindings are missing):
+  - **The stage A done check:** a scripted provider with no model fills and submits a GTK 3 form, a GTK 4 form and a `zenity --forms` dialog through the live tools in a real Session. That is 9 actions in 3 batches; the "Send" gate is asked once; every call and result is in the session log; each app prints what it received.
+  - Alt+Tab focusing, then real keys typed into a field.
+  - Takeover: a second Mutter remote-desktop session moves the pointer; Fry pauses **9 to 48 ms** after the movement starts (target: 100 ms).
+  - **The portal path**: a helper without the private-session marker goes through `org.freedesktop.portal.RemoteDesktop`. The test answers GNOME's dialog through the accessibility tree (turn on remote interaction, press Share), types into a form through the portal's input, takes a frame, and then starts again with the restore token without a dialog.
+  - A frame of the screen as PNG.
+
+**Measured** (this machine, private session):
+
+| What | Time |
+|---|---|
+| Private GNOME session up | about 0.5 s |
+| Tree of a small app | 9–20 ms |
+| 9 actions in 3 apps, 3 batches, through Session and tools | about 3.0–3.3 s, mostly settling |
+| One frame, 1280 px | 120–160 ms |
+| Takeover noticed | 9–48 ms |
+| `fry live --test-session -p` start to exit | about 2.8 s |
+
+**Changed from the design while building.**
+- Focus uses Alt+Tab, not the overview (§7.2).
+- Settling waits for the first event, and expectations are retried for 1.5 s (§7.4), because GTK 4 acts late.
+- A wrapper element with no actions around an element of the same role and name (GTK 4 rows around switches, as in GNOME's own sharing dialog) is shown as the inner one, which is the one that can be pressed.
+- The private session sets `XDG_CURRENT_DESKTOP=GNOME`, without which the portal finds no remote-desktop backend.
+- `/live` attaches tools to the running session instead of needing a new one (§12).
+
+**Not done.**
+- By hand on the real desktop with a real model (§13): it needs the user's OK, because it drives the desktop in use.
+- `fry serve` and the GUI have no live control yet; the terminal has it.
+- Blackout windows cannot be painted out of frames; frames are refused while one is open.
 
 ## Sources
 

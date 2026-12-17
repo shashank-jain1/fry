@@ -455,6 +455,7 @@ function toInfo(model: Model<Api>, unpriced = false): ModelInfo {
     contextWindow: model.contextWindow,
     maxOutput: model.maxTokens,
     reasoning: model.reasoning,
+    images: model.input.includes("image"),
     cost: {
       input: model.cost.input,
       output: model.cost.output,
@@ -503,11 +504,13 @@ function toPiTool(tool: ToolSchema): Tool {
 function toPiMessage(message: ConversationMessage, model: Model<Api>): Message {
   if (message.role === "user") return { role: "user", content: message.text, timestamp: 0 };
   if (message.role === "tool") {
+    // Images (live mode's frames) go only to a model that reads them; the text already says one was taken.
+    const images = model.input.includes("image") ? (message.images ?? []).map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mimeType })) : [];
     return {
       role: "toolResult",
       toolCallId: message.callId,
       toolName: message.name,
-      content: [{ type: "text", text: message.content }],
+      content: [{ type: "text", text: message.content }, ...images],
       isError: message.isError,
       timestamp: 0,
     };

@@ -1,0 +1,154 @@
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+/**
+ * A private, headless GNOME session (Phase 8 §9): its own D-Bus bus, home and runtime folder,
+ * with the accessibility registry, PipeWire and `gnome-shell --headless`. Nothing in it can
+ * reach the desktop in use, so tests and `fry live --test-session` drive it freely.
+ */
+export interface PrivateSession {
+  /** The environment for programs inside the session: apps, the helper. */
+  env: NodeJS.ProcessEnv;
+  busAddress: string;
+  root: string;
+  /** Start a program inside the session. It is stopped with the session. `output` pipes its stdout. */
+  launch(command: string, args?: string[], opts?: { output?: boolean }): ChildProcess;
+  stop(): Promise<void>;
+}
+
+const WAYLAND = "fry-live-0";
+
+/** What is missing for a private session on this machine, or an empty list. */
+export function privateSessionMissing(): string[] {
+  const missing: string[] = [];
+  for (const program of ["gnome-shell", "dbus-daemon", "python3", "pipewire", "wireplumber", "gst-launch-1.0"]) {
+    if (!onPath(program)) missing.push(program);
+  }
+  for (const file of ["/usr/libexec/at-spi-bus-launcher", "/usr/libexec/at-spi2-registryd"]) if (!existsSync(file)) missing.push(file);
+  if (!missing.includes("python3") && !pythonHasBindings()) missing.push("python3-gi with Atspi 2.0 (gir1.2-atspi-2.0)");
+  return missing;
+}
+
+export function pythonHasBindings(): boolean {
+  try {
+    execFileSync("python3", ["-c", "import gi; gi.require_version('Atspi','2.0'); gi.require_version('GdkPixbuf','2.0'); from gi.repository import Atspi, GdkPixbuf"], { stdio: "ignore", timeout: 10_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function onPath(program: string): boolean {
+  return (process.env.PATH ?? "").split(":").some((dir) => dir && existsSync(join(dir, program)));
+}
+
+export async function startPrivateSession(opts: { width?: number; height?: number; root?: string } = {}): Promise<PrivateSession> {
+  const root = opts.root ?? mkdtempSync(join(tmpdir(), "fry-live-session-"));
+  const home = join(root, "home");
+  const run = join(root, "run");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(run, { recursive: true });
+  chmodSync(run, 0o700);
+  const base: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: home,
+    XDG_RUNTIME_DIR: run,
+    XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_DATA_HOME: join(home, ".local/share"),
+    XDG_CACHE_HOME: join(home, ".cache"),
+    XDG_DATA_DIRS: process.env.XDG_DATA_DIRS ?? "/usr/local/share:/usr/share",
+    LANG: process.env.LANG ?? "C.UTF-8",
+    // The portal picks its GNOME backend (screen sharing, remote desktop) by these.
+    XDG_CURRENT_DESKTOP: "GNOME",
+    XDG_SESSION_DESKTOP: "gnome",
+    XDG_SESSION_TYPE: "wayland",
+  };
+  const children: ChildProcess[] = [];
+  const start = (command: string, args: string[], env: NodeJS.ProcessEnv, output = false): ChildProcess => {
+    const child = spawn(command, args, { env, stdio: ["ignore", output ? "pipe" : "ignore", "ignore"], detached: true });
+    child.on("error", () => {});
+    children.push(child);
+    return child;
+  };
+
+  // The bus first: everything else lives on it.
+  const bus = spawn("dbus-daemon", ["--session", "--nofork", "--print-address=1", "--nopidfile"], { env: base, stdio: ["ignore", "pipe", "ignore"], detached: true });
+  children.push(bus);
+  const busAddress = await new Promise<string>((resolve, reject) => {
+    let out = "";
+    const timer = setTimeout(() => reject(new Error("The private D-Bus did not start.")), 5000);
+    bus.stdout!.on("data", (b: Buffer) => {
+      out += b.toString();
+      const line = out.split("\n")[0];
+      if (out.includes("\n") && line) {
+        clearTimeout(timer);
+        resolve(line.trim());
+      }
+    });
+    bus.on("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+  });
+  const env: NodeJS.ProcessEnv = { ...base, DBUS_SESSION_BUS_ADDRESS: busAddress };
+  const stop = async (): Promise<void> => {
+    for (const child of children.reverse()) {
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGTERM");
+      } catch {
+        // already gone
+      }
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    for (const child of children) {
+      try {
+        if (child.pid && child.exitCode === null) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+    if (!opts.root) rmSync(root, { recursive: true, force: true });
+  };
+  try {
+    // A private bus has no systemd to activate the accessibility registry, so start it by hand.
+    start("/usr/libexec/at-spi-bus-launcher", ["--launch-immediately"], env);
+    await waitFor(() => busHasName(busAddress, "org.a11y.Bus"), 5000, "The accessibility bus did not start.");
+    start("/usr/libexec/at-spi2-registryd", [], env);
+    start("pipewire", [], env);
+    await new Promise((r) => setTimeout(r, 200));
+    start("wireplumber", [], env);
+    const size = `${opts.width ?? 1280}x${opts.height ?? 800}`;
+    start("gnome-shell", ["--headless", "--wayland", "--no-x11", "--virtual-monitor", size, "--wayland-display", WAYLAND], env);
+    await waitFor(() => existsSync(join(run, WAYLAND)) && busHasName(busAddress, "org.gnome.Mutter.RemoteDesktop"), 20_000, "gnome-shell did not start.");
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  const appEnv: NodeJS.ProcessEnv = { ...env, WAYLAND_DISPLAY: WAYLAND, GDK_BACKEND: "wayland", NO_AT_BRIDGE: "0", GTK_A11Y: "atspi" };
+  return {
+    env: { ...appEnv, FRY_LIVE_PRIVATE_SESSION: busAddress },
+    busAddress,
+    root,
+    launch: (command, args = [], o = {}) => start(command, args, appEnv, o.output === true),
+    stop,
+  };
+}
+
+function busHasName(address: string, name: string): boolean {
+  try {
+    const out = execFileSync("gdbus", ["call", "--address", address, "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.NameHasOwner", name], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] });
+    return out.includes("true");
+  } catch {
+    return false;
+  }
+}
+
+async function waitFor(check: () => boolean, ms: number, message: string): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(message);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}

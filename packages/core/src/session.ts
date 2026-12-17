@@ -17,6 +17,7 @@ import { lastSnapshot, projectConversation, type SessionStats, sessionStats } fr
 import { SYSTEM_PROMPT } from "./prompt.js";
 import { type AgentDefinition, type HookOutcome, type HookPayload, type HookRunner, NO_HOOKS } from "./extensions/types.js";
 import {
+  type ConversationMessage,
   type Effort,
   type ModelInfo,
   type ModelProvider,
@@ -25,6 +26,7 @@ import {
   type StopReason,
   type StreamResult,
   type ToolCallPart,
+  type ToolImage,
   type ToolSchema,
   ZERO_USAGE,
 } from "./provider.js";
@@ -161,6 +163,7 @@ interface Decision {
 interface CallOutcome {
   content: string;
   details?: Record<string, unknown>;
+  images?: ToolImage[];
   isError: boolean;
   durationMs: number;
   decision?: Decision;
@@ -181,6 +184,8 @@ const SUBAGENT_STEPS = 40;
 
 const DEFAULT_MAX_STEPS = 100;
 const NUDGE_AT = 3;
+/** Tool results whose images are kept for the next requests. */
+const KEPT_IMAGE_RESULTS = 3;
 const HALT_AT = 6;
 
 /**
@@ -204,15 +209,20 @@ export class Session {
   /** Set by a PostToolUse hook answering `continue: false`; ends the turn after this step. */
   private hookStop: string | undefined;
   private running: Promise<void> | undefined;
-  private readonly tools: AnyTool[];
-  private readonly toolsByName: Map<string, AnyTool>;
-  private readonly schemas: ToolSchema[];
+  private tools: AnyTool[];
+  private toolsByName: Map<string, AnyTool>;
+  private schemas: ToolSchema[];
+  /** Tools added while the session runs (Phase 8: /live), with their system prompt sections. */
+  private readonly attached = new Map<string, { tools: AnyTool[]; prompt?: string }>();
+  private baseTools: AnyTool[];
   private readonly state: ToolSessionState;
   private readonly redactor: Redactor;
   private permissionMode: PermissionMode;
   private sessionRules: string[] = [];
   private approvals = new Map<string, { request: PermissionRequest; input: PermissionInput; resolve: (d: Decision) => void }>();
   private repeats = new Map<string, number>();
+  /** Images from the latest tool results, by call id: sent with requests, never logged (Phase 8 §11). */
+  private readonly images = new Map<string, ToolImage[]>();
   private readonly settings: ContextSettings;
   private precompute: { sessionId: string; uptoSeq: number; promise: Promise<SummaryResult>; controller: AbortController } | undefined;
   private lastCheckpointId: string | undefined;
@@ -238,7 +248,8 @@ export class Session {
     this.opts = opts;
     this.modelInfo = opts.model;
     this.permissionMode = mode;
-    this.tools = [...(opts.tools ?? builtinTools({ ...(opts.agents ? { agents: opts.agents } : {}) }))].sort((a, b) => a.name.localeCompare(b.name));
+    this.baseTools = [...(opts.tools ?? builtinTools({ ...(opts.agents ? { agents: opts.agents } : {}) }))];
+    this.tools = [...this.baseTools].sort((a, b) => a.name.localeCompare(b.name));
     this.toolsByName = new Map(this.tools.map((t) => [t.name, t]));
     this.schemas = toolSchemas(this.tools);
     this.state = createToolState(opts.cwd, join(opts.spillRoot ?? join(tmpdir(), "fry-spill"), id));
@@ -349,11 +360,38 @@ export class Session {
     else delete this.opts.effort;
   }
 
-  /** The system prompt: fixed for the life of the session. */
+  /** The system prompt: fixed for the life of the session, unless tools are attached. */
   private get systemText(): string {
     const base = this.opts.systemPrompt ?? SYSTEM_PROMPT;
     const soul = this.soul ? `${base}\n\n# Personality\n\n${this.soul}` : base;
-    return this.opts.systemPromptAppend ? `${soul}\n\n# Agent instructions\n\n${this.opts.systemPromptAppend.trim()}` : soul;
+    const withAgent = this.opts.systemPromptAppend ? `${soul}\n\n# Agent instructions\n\n${this.opts.systemPromptAppend.trim()}` : soul;
+    const sections = [...this.attached.values()].flatMap((a) => (a.prompt ? [a.prompt.trim()] : []));
+    return sections.length > 0 ? `${withAgent}\n\n${sections.join("\n\n")}` : withAgent;
+  }
+
+  /**
+   * Add a group of tools, and a system prompt section, to this session (Phase 8: /live). The
+   * next request carries them, so the prompt cache starts again once. A group with the same
+   * name is replaced.
+   */
+  attachTools(group: string, tools: AnyTool[], prompt?: string): void {
+    const taken = new Set(this.baseTools.map((t) => t.name));
+    for (const [name, other] of this.attached) if (name !== group) for (const t of other.tools) taken.add(t.name);
+    const clash = tools.find((t) => taken.has(t.name));
+    if (clash) throw new Error(`This session already has a tool called ${clash.name}.`);
+    this.attached.set(group, { tools, ...(prompt ? { prompt } : {}) });
+    this.rebuildTools();
+  }
+
+  /** Remove a group added with attachTools. */
+  detachTools(group: string): void {
+    if (this.attached.delete(group)) this.rebuildTools();
+  }
+
+  private rebuildTools(): void {
+    this.tools = [...this.baseTools, ...[...this.attached.values()].flatMap((a) => a.tools)].sort((a, b) => a.name.localeCompare(b.name));
+    this.toolsByName = new Map(this.tools.map((t) => [t.name, t]));
+    this.schemas = toolSchemas(this.tools);
   }
 
   private get hooks(): HookRunner {
@@ -537,6 +575,8 @@ export class Session {
     }
     const entry = this.approvals.get(callId);
     if (!entry) return;
+    // A gated action is allowed once at most: no rule may cover the next one.
+    if (response.decision === "allow-session" && entry.request.gate) response = { ...response, decision: "allow-once" };
     if (response.decision === "allow-session") {
       const rule = entry.request.suggestedRule;
       if (!this.sessionRules.includes(rule)) this.sessionRules.push(rule);
@@ -744,7 +784,7 @@ export class Session {
       const stream = provider.stream({
         model,
         system: this.systemText,
-        messages: conversationFor(log, this.id, this.opts.cwd),
+        messages: this.withImages(conversationFor(log, this.id, this.opts.cwd)),
         tools: this.schemas,
         sessionId: this.id,
         ...(this.opts.effort ? { effort: this.opts.effort } : {}),
@@ -842,6 +882,10 @@ export class Session {
       else if (count >= NUDGE_AT) {
         content += `\n\n[Note: this is call number ${count} with exactly these arguments in this turn. Try a different approach.]`;
       }
+      if (outcome.images?.length) {
+        this.keepImages(call.id, outcome.images);
+        content += `\n\n${outcome.images.map((i) => `[screen image${i.width && i.height ? ` ${i.width}×${i.height}` : ""} sent to the model; not kept]`).join("\n")}`;
+      }
       this.record({
         type: "tool.result",
         callId: call.id,
@@ -890,6 +934,7 @@ export class Session {
       subject: action.subject,
       paths: action.paths,
       root: this.opts.cwd,
+      ...(action.gate ? { gate: action.gate } : {}),
       ...(tool.kind === "exec" && !isMcp && !action.permission
         ? this.state.exec
           ? this.state.exec.sandboxed() ? { sandboxed: true } : {}
@@ -940,6 +985,7 @@ export class Session {
           return {
             content: this.redactor.redact(feedback ? `${out.content}\n\n${feedback}` : out.content),
             ...(out.details ? { details: out.details } : {}),
+            ...(out.images?.length ? { images: out.images } : {}),
             isError: out.isError ?? false,
             durationMs: Math.round(performance.now() - t0),
             decision,
@@ -956,6 +1002,18 @@ export class Session {
         }
       })
       .catch((error: unknown) => ({ content: `Internal error: ${String(error)}`, isError: true, durationMs: 0 }));
+  }
+
+  /** Keep a result's images for the next requests; only the latest few, to bound memory and cost. */
+  private keepImages(callId: string, images: ToolImage[]): void {
+    this.images.set(callId, images);
+    while (this.images.size > KEPT_IMAGE_RESULTS) this.images.delete(this.images.keys().next().value!);
+  }
+
+  /** Add the kept images back to their tool results in a request. */
+  private withImages(messages: ConversationMessage[]): ConversationMessage[] {
+    if (this.images.size === 0) return messages;
+    return messages.map((m) => (m.role === "tool" && this.images.has(m.callId) ? { ...m, images: this.images.get(m.callId)! } : m));
   }
 
   /** PostToolUse hooks: their feedback is appended to the result, so the log holds what the model saw. */
@@ -1074,6 +1132,7 @@ export class Session {
       ...(detail ? { detail } : {}),
       suggestedRule: suggestRule(tool.name, tool.kind, action.subject),
       ...(note ? { review: note } : {}),
+      ...(action.gate ? { gate: action.gate } : {}),
     };
     return new Promise<Decision>((resolve) => {
       const onAbort = () => this.settleApproval(call.id, { allow: false, by: "user", interrupted: true });
