@@ -1,4 +1,5 @@
 import type { Delivery, Job, JobStore } from "../schedule/jobs.js";
+import type { ExecBackend } from "../exec/types.js";
 import type { SearchHit } from "../log.js";
 import type { MemoryStore } from "../memory/store.js";
 import type { FileTracker } from "./files.js";
@@ -29,6 +30,11 @@ export interface ToolSessionState {
   services?: ToolServices;
   /** Runs shell commands in the OS sandbox. Absent, or `active()` false, means unsandboxed. */
   sandbox?: ShellSandbox;
+  /**
+   * Runs shell commands in a Docker container or on a remote host instead (Phase 6 §4).
+   * When set, bash uses it and never the OS sandbox: the container or the host is the boundary.
+   */
+  exec?: ExecBackend;
 }
 
 /** What bash needs from the session's sandbox. */
@@ -48,10 +54,29 @@ export interface ToolServices {
   searchSessions?(query: SessionSearchQuery): SessionSearchResult;
   /** Memory files (Phase 5 §2). */
   memory?: MemoryStore;
+  /**
+   * "ask": memory writes are judged like a command (asked in ask and auto-edit, refused in plan).
+   * Used for unattended runs and chats where text the model read could otherwise plant a
+   * standing instruction in every later session.
+   */
+  memoryWrites?: "allow" | "ask";
   /** Search every earlier session (Phase 5 §3). */
   searchAll?(query: string, limit: number): SearchHit[];
   /** Scheduled jobs (Phase 5 §7.4): the store and where new jobs deliver. `running`: a gateway is running them. */
-  jobs?: { store: JobStore; defaults: { deliver: Delivery; cwd: string; model?: string; createdBy: Job["createdBy"] }; running?: boolean };
+  jobs?: {
+    store: JobStore;
+    defaults: {
+      deliver: Delivery;
+      cwd: string;
+      model?: string;
+      createdBy: Job["createdBy"];
+      /** The most a job made here may run with; a wider mode is lowered to it. */
+      maxMode?: import("../permissions.js").PermissionMode;
+      /** "own": list, remove, pause and resume see only jobs delivered where this session delivers. */
+      scope?: "all" | "own";
+    };
+    running?: boolean;
+  };
   /** A short transcript of one session: user and assistant messages. */
   transcript?(sessionId: string): { title: string | null; cwd: string; createdAt: number; text: string } | undefined;
   runSubagent?(request: SubagentRequest, ctx: ToolContext): Promise<SubagentResult>;

@@ -4,7 +4,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type JobStore, Redactor } from "@fry/core";
+import { type JobStore, Redactor, wrapUntrusted } from "@fry/core";
 import type { AuthStore } from "../auth.js";
 import { AccessStore } from "./access.js";
 import { Gateway, type GatewayConfig, expandHome } from "./core.js";
@@ -109,7 +109,7 @@ export async function gatewayCommand(args: readonly string[], ctx: GatewayComman
     case "revoke": {
       try {
         const user = access.revoke(rest.join(" "));
-        print(`Removed ${user.name} (${user.platform} ${user.userId}).`);
+        print(`Removed ${user.name} (${user.platform} ${user.userId}).${user.owner ? " There is no owner now: the next person you approve with `fry gateway pair` becomes the owner, and until then job and webhook results go to this computer." : ""}`);
         return 0;
       } catch (error) {
         print(error instanceof Error ? error.message : String(error));
@@ -204,7 +204,7 @@ async function runGateway(ctx: GatewayCommandContext, access: AccessStore): Prom
         const deliver = parseDelivery(event.hook.deliver, owner ?? "local");
         const outcome = await gateway.run({
           name: `webhook ${event.name}`,
-          ...(event.hook.prompt ? { prompt: `${event.hook.prompt}\n\n<untrusted-data source="webhook ${event.name}">\n${event.body.slice(0, 200_000).replace(/<\/untrusted-data/gi, "<\\/untrusted-data")}\n</untrusted-data>` } : {}),
+          ...(event.hook.prompt ? { prompt: `${event.hook.prompt}\n\n${wrapUntrusted(`webhook ${event.name}`, event.body.slice(0, 200_000))}` } : {}),
           ...(event.hook.workflow ? { workflow: { name: event.hook.workflow, inputs: { event: event.payload } } } : {}),
           cwd: event.hook.cwd ? expandHome(event.hook.cwd) : homedir(),
           ...(event.hook.model ? { model: event.hook.model } : {}),

@@ -1,31 +1,24 @@
 # Fry
 
-A coding agent and personal assistant for the terminal. Fry is at **Phase 5** of [PLAN.md](PLAN.md). It reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky, and logs every step so a session can be resumed and replayed. It also keeps long sessions cheap through compaction and caching, and can undo its changes. It can be extended with skills, commands, agents, hooks and MCP servers (Claude Code's formats work unchanged), and it runs multi-step workflows that can be stopped and resumed. It works with about 40 model providers, custom endpoints and local Ollama models, can hand a turn or a whole task to other coding agents on your machine (opencode, Claude Agent, Codex, Gemini CLI and anything else that speaks ACP), and checks their work before keeping it. As a personal assistant it remembers what you tell it across sessions, can be reached from Telegram (with approvals as buttons on your phone), and runs jobs on a schedule or when a webhook arrives.
+A coding agent and personal assistant for the terminal. Fry reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky (or lets a guardian model decide in auto mode), and logs every step so a session can be resumed, replayed and measured. It works with about 40 model providers, local Ollama models, and coding agents already on your machine (Claude Code, opencode, Copilot and anything that speaks ACP). As a personal assistant it remembers what you tell it, can be reached from Telegram, and runs jobs on a schedule or when a webhook arrives.
 
-The design is in [PLAN.md](PLAN.md); the checklist for each phase is in [docs/phases](docs/phases/).
+**The user guide is in [docs/user](docs/user/README.md).** The design is in [PLAN.md](PLAN.md), and each phase's design doc is in [docs/phases](docs/phases/). Fry is at **Phase 6** (hardening).
 
-## Run it
+## Install
 
-Needs Node 24.11 or later and pnpm.
+Needs Node 24.11 or later.
 
 ```bash
-pnpm install
-pnpm build
-node packages/cli/dist/main.js
+curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh
+fry
 ```
 
-With no API key, Fry starts on an offline demo model so you can try the interface; ask it to "look around this repo" to see tools at work. To use a real model, save a key (or set it in the environment) and pick a model:
+No sudo; the download is checked against its published checksum. The first run shows what it found on your machine (installed agents, providers with keys, Ollama) and lets you pick, add a key, or try the offline demo. `fry doctor` checks your setup; `fry update` updates. See [getting started](docs/user/getting-started.md).
+
+From source:
 
 ```bash
-node packages/cli/dist/main.js auth set anthropic   # or google; input is hidden
-node packages/cli/dist/main.js --model sonnet
-```
-
-Saved keys go in `~/.config/fry/auth.json`, readable only by you. `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` and `OPENROUTER_API_KEY` in the environment take priority.
-
-To get a `fry` command, link it into a folder on your `PATH` (here `~/.local/bin`); after code changes, `pnpm build` is enough:
-
-```bash
+pnpm install && pnpm build
 ln -s "$PWD/packages/cli/dist/main.js" ~/.local/bin/fry
 ```
 
@@ -52,12 +45,15 @@ ln -s "$PWD/packages/cli/dist/main.js" ~/.local/bin/fry
 | `fry gateway` | Run Fry for Telegram, scheduled jobs and webhooks; `setup`, `pending`, `pair <code>`, `revoke`, `status`, `--print-service` |
 | `fry cron add "<when>" "<prompt>"` | Schedule a prompt (`"every weekday at 9am"`, `"in 20 minutes"`, cron syntax); `brief`, `list`, `rm`, `pause`, `resume`, `run`, `log` |
 | `fry profiles` | List profiles; `--profile <name>` keeps separate config, keys, memory, chats and jobs |
+| `fry doctor` | What works, what does not, and how to fix it |
+| `fry update [check\|rollback]` | Update Fry, after asking; `rollback` goes back a version |
+| `fry eval run\|report\|replay\|tasks` | Run the task set against Fry and other agents, compare runs, replay a session against today's tools |
 
-Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, any `provider/model-id`, `ollama/<name>`, `role:<role>` or `agent/<id>`), `-e, --effort` (`off`, `low`, `medium`, `high`, `max`), `--mode` (`ask`, `auto-edit`, `full`, `plan`) and `--inline`.
+Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, any `provider/model-id`, `ollama/<name>`, `role:<role>` or `agent/<id>`), `-e, --effort` (`off`, `low`, `medium`, `high`, `max`), `--mode` (`ask`, `auto-edit`, `auto`, `full`, `plan`), `--exec` (`local`, `docker`, `ssh:<host>`) and `--inline`.
 
 Fry uses the whole terminal window: the conversation scrolls in its own area and the input box stays at the bottom. When you quit, the conversation is printed to your normal terminal. `--inline`, or `"fullscreen": false` in the config, draws below your prompt instead, in the terminal's own scrollback.
 
-Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/memory`, `/remember`, `/gateway`, `/delegate`, `/goal`, `/review`, `/security-review`, `/exit`, plus your own commands and skills as `/name`.
+Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/memory`, `/remember`, `/gateway`, `/delegate`, `/goal`, `/review`, `/security-review`, `/theme`, `/keys`, `/doctor`, `/exit`, plus your own commands and skills as `/name`.
 
 - **Esc** interrupts the model and any running tools; work so far is kept.
 - **Mouse wheel, PageUp/PageDown, Home/End** scroll the conversation; **Ctrl+Shift+F** searches it. Dragging selects text and copies it to the clipboard.
@@ -74,7 +70,8 @@ Fry's tools are `read` (text, PDFs and notebooks), `write`, `edit`, `grep`, `glo
 |---|---|---|---|
 | `plan` | yes | no | read-only commands only |
 | `ask` (default) | yes | asks | asks, except read-only commands such as `ls` or `git status` |
-| `auto-edit` | yes | yes, inside the project | asks, except read-only commands |
+| `auto-edit` | yes | yes, inside the project | runs sandboxed commands; asks about the rest |
+| `auto` | yes | yes, inside the project | as auto-edit, but a guardian model reviews what would be asked: allows, blocks, or passes it to you |
 | `full` | yes | yes | yes |
 
 Some commands are refused in every mode, such as recursively deleting the home folder or formatting a disk. Add your own rules to the config:

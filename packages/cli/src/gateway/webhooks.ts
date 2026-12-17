@@ -61,6 +61,7 @@ export class WebhookServer {
   private readonly waiting = new Map<string, number>();
   private readonly hooks = new Map<string, { hook: WebhookHook; secret: string }>();
   private seq = 0;
+  private readonly seen = new Set<string>();
 
   constructor(
     private readonly config: WebhooksConfig,
@@ -91,7 +92,20 @@ export class WebhookServer {
   /** Starts listening; resolves with the address. */
   async start(): Promise<{ host: string; port: number }> {
     const host = this.config.host ?? "127.0.0.1";
-    this.server = createServer((req, res) => void this.handle(req, res));
+    this.server = createServer((req, res) => {
+      this.handle(req, res).catch((error: unknown) => {
+        // Never let one request take the gateway down.
+        this.opts.log(`webhooks: ${error instanceof Error ? error.message : String(error)}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end('{"error":"internal error"}');
+        } else res.destroy();
+      });
+    });
+    // Slow or idle unauthenticated connections are cut off.
+    this.server.requestTimeout = 15_000;
+    this.server.headersTimeout = 10_000;
+    this.server.maxConnections = 64;
     await new Promise<void>((resolve, reject) => {
       this.server!.once("error", reject);
       this.server!.listen(this.config.port ?? 8787, host, () => resolve());
@@ -113,7 +127,8 @@ export class WebhookServer {
     };
     const m = /^\/hooks\/([^/?#]+)\/?(?:\?.*)?$/.exec(req.url ?? "");
     if (req.method !== "POST" || !m) return reply(404, { error: "not found" });
-    const name = decodeURIComponent(m[1]!);
+    // Hook names are plain [A-Za-z0-9_-], so the raw path segment is compared without decoding.
+    const name = m[1]!;
     const entry = this.hooks.get(name);
     if (!entry) return reply(404, { error: "no such hook" });
     let body: string;
@@ -126,6 +141,12 @@ export class WebhookServer {
     const given = String(req.headers[header] ?? "");
     const expected = sign(entry.secret, body);
     if (given.length !== expected.length || !timingSafeEqual(Buffer.from(given), Buffer.from(expected))) return reply(401, { error: "bad signature" });
+    // A signed delivery is accepted once: GitHub's X-GitHub-Delivery or Fry's X-Fry-Delivery id,
+    // or else the body's signature, is remembered for the last 1,000 deliveries.
+    const delivery = `${name}:${String(req.headers["x-github-delivery"] ?? req.headers["x-fry-delivery"] ?? "") || expected}`;
+    if (this.seen.has(delivery)) return reply(409, { error: "already delivered" });
+    this.seen.add(delivery);
+    if (this.seen.size > 1000) this.seen.delete(this.seen.values().next().value!);
     const waiting = this.waiting.get(name) ?? 0;
     if (waiting >= QUEUE_LIMIT) return reply(429, { error: "too many events waiting" });
     let payload: unknown = body;

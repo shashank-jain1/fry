@@ -58,17 +58,64 @@ export const PALETTE: Palette = {
   panel: solid("#2a221d"),
 };
 
-export class Theme {
-  readonly palette: Palette;
-  readonly mode: TerminalColorMode;
+/** A theme's colours, or none at all: what `Theme.use` swaps in. */
+export interface ThemeColors {
+  name: string;
+  palette: Palette;
+  /** Draw no colour, only bold, italic and the like (the `plain` theme, and NO_COLOR). */
+  colorless?: boolean;
+}
 
-  constructor(palette: Palette = PALETTE, mode: TerminalColorMode = getTerminalColorMode()) {
-    this.palette = palette;
+/**
+ * Styles text with the current palette. Components keep a reference to one Theme and read its
+ * colours on every render, so `use` changes the colours of everything on screen at once: the
+ * caller only has to invalidate cached lines and redraw.
+ */
+export class Theme {
+  readonly mode: TerminalColorMode;
+  private current: Palette;
+  private noColor: boolean;
+  private themeName: string;
+
+  constructor(palette: Palette = PALETTE, mode: TerminalColorMode = getTerminalColorMode(), opts: { name?: string; colorless?: boolean } = {}) {
+    this.current = palette;
     this.mode = mode;
+    this.noColor = opts.colorless ?? false;
+    this.themeName = opts.name ?? "fry";
+  }
+
+  get palette(): Palette {
+    return this.current;
+  }
+
+  get colorless(): boolean {
+    return this.noColor;
+  }
+
+  /** The name of the theme in use, e.g. "fry" or "fry-light". */
+  get name(): string {
+    return this.themeName;
+  }
+
+  /** Swap the colours in place. */
+  use(colors: ThemeColors): void {
+    this.current = colors.palette;
+    this.noColor = colors.colorless ?? false;
+    this.themeName = colors.name;
+  }
+
+  /** The colours in use now, to restore later (the /theme picker's esc). */
+  colors(): ThemeColors {
+    return { name: this.themeName, palette: this.current, colorless: this.noColor };
   }
 
   style(text: string, style: TextStyle): string {
-    return text.length === 0 ? text : styleText(text, style, this.mode);
+    if (text.length === 0) return text;
+    if (this.noColor) {
+      const { fg: _fg, bg: _bg, ...attrs } = style;
+      return styleText(text, attrs, this.mode);
+    }
+    return styleText(text, style, this.mode);
   }
 
   fg(color: keyof Palette, text: string, attrs: Omit<TextStyle, "fg"> = {}): string {
@@ -77,6 +124,8 @@ export class Theme {
 
   /** Text on a coloured block, padded by a space each side: the status line's segments. */
   pill(text: string, bg: keyof Palette, fg: keyof Palette = "ink", bold = true): string {
+    // Without colour a pill is drawn in reverse video, so the segments still stand out.
+    if (this.noColor) return this.style(` ${text} `, { inverse: true, bold });
     return this.style(` ${text} `, { bg: this.palette[bg], fg: this.palette[fg], bold });
   }
 
@@ -86,6 +135,7 @@ export class Theme {
 
   /** Colour each character along a gradient. `shift` slides the gradient for animation. */
   gradient(text: string, from: Color = this.palette.ember, to: Color = this.palette.gold, shift = 0, attrs: Omit<TextStyle, "fg"> = {}): string {
+    if (this.noColor) return this.style(text, attrs);
     const chars = [...text];
     const span = Math.max(chars.length - 1, 1);
     let out = "";
@@ -110,6 +160,10 @@ export class Theme {
     for (let i = 0; i < chars.length; i++) {
       const distance = Math.abs(i - position);
       const k = Math.max(0, 1 - distance / 3);
+      if (this.noColor) {
+        out += k > 0.6 ? styleText(chars[i]!, { bold: true }, this.mode) : chars[i]!;
+        continue;
+      }
       out += styleText(chars[i]!, { fg: mixColors(base, glow, k), bold: k > 0.6 }, this.mode);
     }
     return out;

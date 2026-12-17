@@ -96,7 +96,7 @@ export class AccessStore {
     return { code, reply: true };
   }
 
-  /** Approve a code, typed with or without the dash, in any case. The first person approved becomes the owner. */
+  /** Approve a code, typed with or without the dash, in any case. While there is no owner, the person approved becomes the owner. */
   approve(typed: string): AllowedUser {
     const code = normaliseCode(typed);
     const now = this.now();
@@ -105,7 +105,7 @@ export class AccessStore {
     if (!hit) throw new Error(`No pending code ${typed}. \`fry gateway pending\` lists them; codes last an hour.`);
     if (hit.expires <= now) throw new Error(`Code ${hit.code} has expired. Ask them to message the bot again for a new one.`);
     file.pending = file.pending.filter((p) => p !== hit);
-    const user: AllowedUser = { platform: hit.platform, userId: hit.userId, name: hit.name, approvedAt: now, ...(file.allowed.length === 0 ? { owner: true } : {}) };
+    const user: AllowedUser = { platform: hit.platform, userId: hit.userId, name: hit.name, approvedAt: now, ...(!file.allowed.some((u) => u.owner) ? { owner: true } : {}) };
     file.allowed = [...file.allowed.filter((u) => !(u.platform === hit.platform && u.userId === hit.userId)), user];
     this.write(file);
     return user;
@@ -118,7 +118,7 @@ export class AccessStore {
     if (matches.length === 0) throw new Error(`Nobody called ${ref} is approved.`);
     if (matches.length > 1) throw new Error(`${matches.length} people match ${ref}; use their user id.`);
     file.allowed = file.allowed.filter((u) => u !== matches[0]);
-    if (matches[0]!.owner && file.allowed[0]) file.allowed[0].owner = true;
+    // Nobody is promoted: the next person approved from this computer becomes the owner.
     this.write(file);
     return matches[0]!;
   }

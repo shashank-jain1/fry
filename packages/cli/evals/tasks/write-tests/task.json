@@ -1,0 +1,1 @@
+{ "id": "write-tests", "title": "Write tests that would catch a bug", "prompt": "duration.mjs has no tests. Write test/duration.test.mjs (node:test and node:assert) covering parseDuration: each unit, combinations, and the inputs it must reject. Do not change duration.mjs.", "check": "node check/check.mjs", "timeoutSec": 300, "tags": ["tests"] }

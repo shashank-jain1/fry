@@ -1,8 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { NotifyConfig } from "./notify.js";
 import type { GatewayConfig } from "./gateway/core.js";
-import type { BudgetLimits, ContextSettings, Effort, FallbackChains, PermissionMode, PermissionRules, RoleTable, SandboxConfig } from "@fry/core";
+import type { BudgetLimits, ContextSettings, Effort, ExecConfig, FallbackChains, PermissionMode, PermissionRules, RoleTable, SandboxConfig } from "@fry/core";
 import type { CustomProviderConfig } from "@fry/providers";
 
 export interface FryConfig {
@@ -47,6 +47,16 @@ export interface FryConfig {
   aliases?: Record<string, string>;
   /** Chat, scheduled jobs and webhooks (Phase 5 §5–8). */
   gateway?: GatewayConfig;
+  /** Colour theme: fry, fry-light, contrast, plain, or one in `<configDir>/themes/<name>.json` (Phase 6 §5.1). */
+  theme?: string;
+  /** A command whose first line of output is drawn below or instead of the status line (Phase 6 §5.3). User config only. */
+  statusLine?: { command: string; position?: "below" | "replace" };
+  /** Path to the key bindings file; `<configDir>/keybindings.json` when unset (Phase 6 §5.2). */
+  keybindings?: string;
+  /** Where shell commands run: local (default), docker or ssh (Phase 6 §4). Never taken from a project's settings. */
+  exec?: ExecConfig;
+  /** Look for a newer Fry at most once a day and say so; off unless true (Phase 6 §6.3). */
+  updates?: { check?: boolean };
 }
 
 /** Read ~/.config/fry/config.json. A missing file is an empty config; a broken one is an error. */
@@ -70,9 +80,9 @@ export function withProjectSettings(config: FryConfig, cwd: string, trusted = fa
     if (Array.isArray(project.checks) && project.checks.length > 0) ignored.push(`${project.checks.length} check command(s)`);
   }
   // An agent backend is a program run with the user's rights: only a trusted folder may pick one.
-  const projectModel = typeof project.model === "string" && (trusted || !/^(agent\/|acp:)/.test(project.model)) ? project.model : undefined;
+  const projectModel = typeof project.model === "string" && project.model.trim() && (trusted || !namesAgentBackend(project.model, config.aliases)) ? project.model.trim() : undefined;
   if (!projectModel && typeof project.model === "string") ignored.push(`model "${project.model}"`);
-  const roles = projectRoles(config.roles, project.roles, trusted, ignored);
+  const roles = projectRoles(config.roles, project.roles, trusted, ignored, config.aliases);
   const permissions: PermissionRules = {
     allow: [...(config.permissions?.allow ?? []), ...(trusted ? (project.permissions?.allow ?? []) : [])],
     ask: [...(config.permissions?.ask ?? []), ...(project.permissions?.ask ?? [])],
@@ -96,18 +106,26 @@ export function withProjectSettings(config: FryConfig, cwd: string, trusted = fa
  * needed, except for agent backends: those run another program with the user's rights, so an
  * untrusted folder cannot route work to one.
  */
-function projectRoles(user: RoleTable | undefined, project: RoleTable | undefined, trusted: boolean, ignored: string[]): RoleTable | undefined {
+function projectRoles(user: RoleTable | undefined, project: RoleTable | undefined, trusted: boolean, ignored: string[], aliases?: Record<string, string>): RoleTable | undefined {
   if (!project || typeof project !== "object") return user;
   const merged: RoleTable = { ...user };
   for (const [role, ref] of Object.entries(project) as [keyof RoleTable, unknown][]) {
     if (typeof ref !== "string" || !ref.trim()) continue;
-    if (!trusted && /^(agent\/|acp:)/.test(ref.trim())) {
+    // The guardian judges the project's own actions in auto mode, so the project cannot pick it.
+    if (!trusted && (namesAgentBackend(ref, aliases) || role === "guardian")) {
       ignored.push(`role ${role} → ${ref}`);
       continue;
     }
     merged[role] = ref.trim();
   }
   return merged;
+}
+
+/** True when a model reference names an agent backend, directly or through one of the user's aliases. */
+export function namesAgentBackend(ref: string, aliases?: Record<string, string>): boolean {
+  const trimmed = ref.trim();
+  const expanded = aliases?.[trimmed.toLowerCase()] ?? aliases?.[trimmed] ?? trimmed;
+  return /^(agent\/|acp:)/i.test(trimmed) || /^(agent\/|acp:)/i.test(expanded.trim());
 }
 
 function readJson(path: string): FryConfig | undefined {
@@ -117,4 +135,25 @@ function readJson(path: string): FryConfig | undefined {
   } catch (error) {
     throw new Error(`Could not read ${path}: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+/**
+ * Change top-level fields of the user's config.json, keeping everything else. Used by the
+ * first-run picker and /theme. Refuses to touch a file that does not parse, rather than lose it.
+ */
+export function updateUserConfig(configDir: string, patch: Partial<FryConfig>): string {
+  const file = join(configDir, "config.json");
+  let current: Record<string, unknown> = {};
+  if (existsSync(file)) {
+    try {
+      current = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    } catch (error) {
+      throw new Error(`${file} does not parse (${error instanceof Error ? error.message : String(error)}), so Fry did not change it.`);
+    }
+  }
+  mkdirSync(configDir, { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify({ ...current, ...patch }, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, file);
+  return file;
 }

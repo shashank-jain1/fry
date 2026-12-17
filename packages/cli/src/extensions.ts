@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  changedBySession,
   type AgentDefinition,
   type AnyTool,
   type CommandInfo,
@@ -62,6 +63,16 @@ export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
   const commands = loadCommands(where);
   const agents = loadAgents(where);
   const warnings = [...skills.warnings, ...commands.warnings, ...agents.warnings];
+  // A project's agent may not hand its work to an agent backend (another program, run with the
+  // user's rights) until the folder is trusted: it runs on the session's model instead.
+  if (!opts.trusted) {
+    for (const agent of agents.agents) {
+      if (agent.source.scope === "project" && agent.model && /^(agent\/|acp:)/i.test(agent.model.trim())) {
+        warnings.push(`${agent.source.file}: ignored model "${agent.model}": a project's agent can use an agent backend only after \`fry trust\`.`);
+        delete agent.model;
+      }
+    }
+  }
   const untrusted: string[] = [];
   const root = projectRoot(opts.cwd);
 
@@ -70,10 +81,13 @@ export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
   const userConfig = readJsonFile(join(opts.configDir, "config.json"), warnings);
   if (userConfig?.hooks !== undefined) hookConfigs.push(parsed(parseHooksConfig(userConfig.hooks, "config.json"), warnings));
   const projectFiles = [join(root, ".fry", "settings.json"), join(root, ".claude", "settings.json"), join(root, ".claude", "settings.local.json")];
+  // A file a Fry session wrote, unchanged since, waits for `fry trust` (see ConfigWatch).
+  const changed = (file: string) => opts.trusted && changedBySession(opts.configDir, file);
   for (const file of projectFiles) {
     const json = readJsonFile(file, warnings);
     if (json?.hooks === undefined) continue;
     if (!opts.trusted) untrusted.push(`hooks in ${relativeTo(root, file)}`);
+    else if (changed(file)) untrusted.push(`hooks in ${relativeTo(root, file)} (changed during a Fry session; read it, then run \`fry trust\` to accept it)`);
     else hookConfigs.push(parsed(parseHooksConfig(json.hooks, file), warnings));
   }
   const hookConfig = mergeHooksConfigs(hookConfigs);
@@ -92,6 +106,7 @@ export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
     const value = file.endsWith(".mcp.json") ? json : json?.mcpServers;
     if (value === undefined) continue;
     if (!opts.trusted) untrusted.push(`MCP servers in ${relativeTo(root, file)}`);
+    else if (changed(file)) untrusted.push(`MCP servers in ${relativeTo(root, file)} (changed during a Fry session; read it, then run \`fry trust\` to accept it)`);
     else Object.assign(servers, parsed(parseMcpServers(value, file), warnings, "servers"));
   }
 
@@ -153,7 +168,7 @@ export function extensionsReport(ext: LoadedExtensions): string {
 }
 
 /** The nearest folder up from cwd that holds .git, else cwd. */
-function projectRoot(cwd: string): string {
+export function projectRoot(cwd: string): string {
   for (let dir = cwd; ; dir = dirname(dir)) {
     if (existsSync(join(dir, ".git"))) return dir;
     if (dirname(dir) === dir) return cwd;

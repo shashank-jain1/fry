@@ -79,9 +79,24 @@ export type LoggedEventData =
       callId: string;
       name: string;
       decision: "allow" | "deny";
-      by: "mode" | "rule" | "user" | "floor" | "hook";
+      by: "mode" | "rule" | "user" | "floor" | "hook" | "guardian";
       rule?: string;
       feedback?: string;
+    }
+  /** Auto mode: the guardian's review of a flagged call (Phase 6 §2). "ask" passed it to the user. */
+  | {
+      type: "permission.reviewed";
+      callId: string;
+      name: string;
+      decision: "allow" | "deny" | "ask";
+      reason: string;
+      risk: "low" | "medium" | "high";
+      model: string;
+      ms: number;
+      usage?: Usage;
+      error?: string;
+      /** Set when the guardian was skipped: "memo" (allowed before), "blocks" (too many blocks in a row). */
+      skipped?: "memo" | "blocks";
     }
   | { type: "mode.changed"; mode: PermissionMode }
   /** A command the user ran with "!"; the model sees it with the next message. */
@@ -170,6 +185,8 @@ export interface PermissionRequest {
   detail?: string;
   /** The rule "allow for this session" would add, e.g. "bash(pnpm test*)". */
   suggestedRule: string;
+  /** Auto mode: why the guardian passed this to the user. */
+  review?: string;
   /** Set when an agent backend asked: its id, and the answers it offered. */
   agent?: { id: string; options: { optionId: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" }[] };
 }

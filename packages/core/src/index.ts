@@ -9,6 +9,7 @@ export * from "./context/prune.js";
 export * from "./context/stats.js";
 export * from "./context/view.js";
 export * from "./environment.js";
+export * from "./exec/index.js";
 export * from "./events.js";
 export * from "./export.js";
 export * from "./extensions/types.js";
@@ -29,6 +30,7 @@ export * from "./instructions.js";
 export * from "./log.js";
 export * from "./paths.js";
 export * from "./permissions.js";
+export * from "./guardian.js";
 export * from "./projection.js";
 export * from "./prompt.js";
 export * from "./provider.js";
@@ -40,6 +42,7 @@ export {
   domainAllowed,
   type NetworkMode,
   normalizeHost,
+  linkedGitDir,
   PROTECTED_IN_WORKSPACE,
   type ResolveOptions,
   resolvePolicy,
@@ -78,4 +81,5 @@ export { memoryTool } from "./memory/tool.js";
 export * from "./schedule/cron.js";
 export * from "./schedule/parse.js";
 export * from "./schedule/jobs.js";
-export { scheduleTool } from "./schedule/tool.js";
+export { clampMode, scheduleTool } from "./schedule/tool.js";
+export * from "./evals/replay.js";

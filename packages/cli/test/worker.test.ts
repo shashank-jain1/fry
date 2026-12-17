@@ -183,7 +183,7 @@ describe("fry acp", () => {
     const res = await agent.request("session/new", { cwd, mcpServers: [] });
     expect(res.sessionId).toBe(opened[0]!.id);
     expect(res.modes?.currentModeId).toBe("ask");
-    expect(res.modes?.availableModes.map((m) => m.id)).toEqual(["ask", "auto-edit", "full", "plan"]);
+    expect(res.modes?.availableModes.map((m) => m.id)).toEqual(["ask", "auto-edit", "auto", "full", "plan"]);
     await expect(agent.request("session/new", { cwd: "relative/path", mcpServers: [] })).rejects.toThrow(/absolute/);
   });
 

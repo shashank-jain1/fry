@@ -1,0 +1,1 @@
+{ "id": "readme-options", "title": "Bring a README in line with the code", "prompt": "The Options table in README.md is out of date. Make it list exactly the options in DEFAULTS in options.mjs, with their real names and default values. Leave the rest of the README alone.", "check": "node check/check.mjs", "timeoutSec": 300, "tags": ["docs"] }

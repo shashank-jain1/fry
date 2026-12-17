@@ -17,6 +17,8 @@ export interface BannerInfo {
   notice?: string;
   /** A friendly getting-started line, e.g. how to leave the demo model. */
   hint?: string;
+  /** The keys shown in the last line, when they are rebound (Phase 6 §5.2). */
+  keys?: { mode: string; interrupt: string; quit: string };
 }
 
 /** The startup banner: a gradient logo, then the facts that matter for this session. */
@@ -54,7 +56,9 @@ export class Banner implements Component {
     if (this.info.notice) lines.push(...wrap(this.info.notice, width - 6).map((l, i) => `  ${t.fg("warning", i === 0 ? "!" : " ")} ${t.fg("warning", l)}`));
     if (this.info.hint) lines.push(...wrap(this.info.hint, width - 6).map((l, i) => `  ${t.fg("gold", i === 0 ? "✦" : " ")} ${highlightCommands(t, l)}`));
     const key = (k: string) => t.fg("muted", k);
-    lines.push(`  ${t.fg("faint", "")}${key("/help")}${t.fg("faint", " commands · ")}${key("/model")}${t.fg("faint", " models & agents · ")}${key("shift+tab")}${t.fg("faint", " mode · ")}${key("esc")}${t.fg("faint", " interrupt · ")}${key("ctrl+c ×2")}${t.fg("faint", " quit")}`);
+    const keys = this.info.keys ?? { mode: "shift+tab", interrupt: "esc", quit: "ctrl+c" };
+    const bound = (k: string, what: string) => (k === "unbound" ? "" : `${t.fg("faint", " · ")}${key(k)}${t.fg("faint", what)}`);
+    lines.push(`  ${t.fg("faint", "")}${key("/help")}${t.fg("faint", " commands · ")}${key("/model")}${t.fg("faint", " models & agents")}${bound(keys.mode, " mode")}${bound(keys.interrupt, " interrupt")}${bound(keys.quit === "unbound" ? keys.quit : `${keys.quit} ×2`, " quit")}`);
     lines.push("");
 
     const fitted = lines.map((l) => truncateToWidth(l, width));

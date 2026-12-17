@@ -170,7 +170,7 @@ function importTargets(text: string, lang: Lang): string[] {
 /** How many of the last 300 commits touched each file. Empty outside a git repository. */
 function gitChurn(dir: string, signal: AbortSignal): Promise<Map<string, number>> {
   return new Promise((resolveChurn) => {
-    execFile("git", ["log", "-n", "300", "--name-only", "--format=", "--relative"], { cwd: dir, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 10_000, signal }, (error, stdout) => {
+    execFile("git", ["-c", "core.fsmonitor=false", "log", "--no-ext-diff", "--no-textconv", "-n", "300", "--name-only", "--format=", "--relative"], { cwd: dir, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 10_000, signal }, (error, stdout) => {
       const counts = new Map<string, number>();
       if (!error) for (const line of stdout.split("\n")) if (line) counts.set(line, (counts.get(line) ?? 0) + 1);
       resolveChurn(counts);

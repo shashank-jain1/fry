@@ -370,6 +370,7 @@ export const MODE_COLORS: Record<PermissionMode, keyof Palette> = {
   plan: "link",
   ask: "muted",
   "auto-edit": "warning",
+  auto: "thinking",
   full: "error",
 };
 
@@ -377,6 +378,7 @@ export const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
   plan: "read-only: no edits, only read-only commands",
   ask: "asks before edits and commands",
   "auto-edit": "edits files without asking; asks before commands",
+  auto: "like auto-edit, but a guardian model reviews what would ask, and asks you only when unsure",
   full: "runs everything without asking",
 };
 

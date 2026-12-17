@@ -96,3 +96,82 @@ function quote(text: string): string {
     .map((l) => `> ${l}`)
     .join("\n");
 }
+
+// ── trajectories (Phase 6 §3.3) ─────────────────────────────────
+
+export interface TrajectoryToolResult {
+  callId: string;
+  name: string;
+  args: Record<string, unknown>;
+  content: string;
+  isError: boolean;
+  durationMs: number;
+}
+
+export interface TrajectoryStep {
+  index: number;
+  /** The user message this step answers, on the first step after it. */
+  user?: string;
+  assistant: { text: string; thinking?: string; toolCalls: { id: string; name: string; args: Record<string, unknown> }[]; stopReason: string };
+  /** The reply's parts exactly as logged, for replay. */
+  parts: import("./provider.js").Part[];
+  toolResults: TrajectoryToolResult[];
+  usage: import("./provider.js").Usage;
+  model: string;
+  durationMs: number;
+}
+
+export interface Trajectory {
+  schema: "fry.trajectory/1";
+  session: { id: string; title?: string; cwd: string; model: string; createdAt: string };
+  /** The checkpoint taken before the first step, when there is one: replay starts from it. */
+  startCheckpoint?: string;
+  steps: TrajectoryStep[];
+  totals: { tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; cost: number; steps: number; toolCalls: number };
+}
+
+/** A session as steps: each model reply with the tool results it led to. */
+export function exportTrajectory(row: Pick<SessionRow, "id" | "title" | "cwd" | "model" | "createdAt">, events: readonly LoggedEvent[]): Trajectory {
+  const steps: TrajectoryStep[] = [];
+  const results = new Map<string, Extract<LoggedEvent, { type: "tool.result" }>>();
+  for (const e of events) if (e.type === "tool.result") results.set(e.callId, e);
+  let pendingUser: string | undefined;
+  let startCheckpoint: string | undefined;
+  const totals = { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, steps: 0, toolCalls: 0 };
+  for (const e of events) {
+    if (e.type === "checkpoint.created" && steps.length === 0 && startCheckpoint === undefined) startCheckpoint = e.id;
+    if (e.type === "user.message") pendingUser = e.text;
+    if (e.type !== "assistant.message") continue;
+    const calls = e.parts.flatMap((p) => (p.type === "toolCall" ? [{ id: p.id, name: p.name, args: p.args }] : []));
+    const text = e.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
+    const thinking = e.parts.flatMap((p) => (p.type === "thinking" ? [p.text] : [])).join("");
+    steps.push({
+      index: steps.length + 1,
+      ...(pendingUser !== undefined ? { user: pendingUser } : {}),
+      assistant: { text, ...(thinking ? { thinking } : {}), toolCalls: calls, stopReason: e.stopReason },
+      parts: e.parts,
+      toolResults: calls.flatMap((c) => {
+        const r = results.get(c.id);
+        return r ? [{ callId: c.id, name: c.name, args: c.args, content: r.content, isError: r.isError, durationMs: r.durationMs }] : [];
+      }),
+      usage: e.usage,
+      model: e.model,
+      durationMs: e.durationMs,
+    });
+    pendingUser = undefined;
+    totals.tokens.input += e.usage.input;
+    totals.tokens.output += e.usage.output;
+    totals.tokens.cacheRead += e.usage.cacheRead;
+    totals.tokens.cacheWrite += e.usage.cacheWrite;
+    totals.cost += e.usage.cost;
+    totals.steps++;
+    totals.toolCalls += calls.length;
+  }
+  return {
+    schema: "fry.trajectory/1",
+    session: { id: row.id, ...(row.title ? { title: row.title } : {}), cwd: row.cwd, model: row.model, createdAt: new Date(row.createdAt).toISOString() },
+    ...(startCheckpoint ? { startCheckpoint } : {}),
+    steps,
+    totals,
+  };
+}

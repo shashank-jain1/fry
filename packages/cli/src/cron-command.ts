@@ -8,7 +8,7 @@ import { parseDelivery } from "./gateway/webhooks.js";
 
 export const CRON_USAGE = `fry cron add "<when>" "<prompt>"   Schedule a prompt, e.g. fry cron add "every weekday at 9am" "summarise my open PRs"
     --to telegram:<chat>|local   where the result goes (default: your Telegram chat when paired, else this computer)
-    --name <name> --cwd <folder> --model <model> --mode plan|ask|auto-edit|full --budget <usd>
+    --name <name> --cwd <folder> --model <model> --mode plan|ask|auto-edit|auto|full --budget <usd>
     --workflow <name> [-i key=value …]   run a workflow instead of a prompt
     --loud                       always deliver, even a "[SILENT]" (nothing to report) reply
 fry cron brief "<when>"            The daily brief, e.g. fry cron brief "every day at 8am"

@@ -912,6 +912,8 @@ describe("ChatApp with tools", () => {
     terminal.input("\x1b[Z");
     expect(session.mode).toBe("auto-edit");
     terminal.input("\x1b[Z");
+    expect(session.mode).toBe("auto");
+    terminal.input("\x1b[Z");
     expect(session.mode).toBe("full");
     await settle(terminal);
     const screen = screenText(terminal);
@@ -925,7 +927,7 @@ describe("ChatApp with tools", () => {
     app.submit("/mode nonsense");
     await settle(terminal);
     expect(session.mode).toBe("plan");
-    expect(screenText(terminal)).toContain("Mode must be one of: ask, auto-edit, full, plan.");
+    expect(screenText(terminal)).toContain("Mode must be one of: ask, auto-edit, auto, full, plan.");
     app.stop();
   });
 

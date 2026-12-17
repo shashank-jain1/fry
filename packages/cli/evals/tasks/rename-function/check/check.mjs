@@ -1,0 +1,11 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+for (const f of readdirSync("src")) assert.ok(!readFileSync(`src/${f}`, "utf8").includes("getUsr"), `getUsr still in src/${f}`);
+const users = await import(new URL("../src/users.mjs", import.meta.url));
+const { greet } = await import(new URL("../src/greet.mjs", import.meta.url));
+const { names } = await import(new URL("../src/report.mjs", import.meta.url));
+assert.equal(users.getUser(1).name, "Ada");
+assert.equal(greet(2), "Hello, Linus");
+assert.equal(greet(9), "Hello, stranger");
+assert.deepEqual(names([2, 9, 1]), ["Linus", "Ada"]);
+console.log("ok");

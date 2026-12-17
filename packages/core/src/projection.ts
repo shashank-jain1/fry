@@ -99,6 +99,7 @@ export function sessionStats(events: readonly LoggedEvent[]): SessionStats {
     if (event.type === "session.started" || event.type === "model.changed") model = event.model;
     if (event.type === "user.message") turns++;
     if (event.type === "context.compacted" || event.type === "context.handoff") total = addUsage(total, event.usage);
+    if (event.type === "permission.reviewed" && event.usage) total = addUsage(total, event.usage);
     if (event.type === "tool.result" && event.name === "task" && isUsage(event.details?.usage)) total = addUsage(total, event.details.usage);
     if (event.type === "assistant.message") {
       total = addUsage(total, event.usage);

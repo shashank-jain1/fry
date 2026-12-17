@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type NetworkMode = "off" | "allowlist" | "on";
@@ -24,6 +24,8 @@ export interface ResolveOptions {
   readOnlyWorkspace?: boolean;
   /** Fry's own secrets (the key file). Never readable inside the sandbox. */
   secretFiles?: string[];
+  /** The linked worktree's git folder, found when the session started; null for none. Found now when absent. */
+  linkedGitDir?: string | null;
 }
 
 /** What the sandbox enforces, with every path absolute and symlinks resolved. */
@@ -62,6 +64,28 @@ export const DEFAULT_DENY_READ: readonly string[] = [
   ".codex",
   ".gemini",
   ".local/share/opencode/auth.json",
+  ".config/git/credentials",
+  ".vault-token",
+  ".pgpass",
+  ".my.cnf",
+  ".cargo/credentials",
+  ".cargo/credentials.toml",
+  ".terraform.d",
+  ".config/rclone",
+  ".password-store",
+  ".local/share/keyrings",
+  ".bash_history",
+  ".zsh_history",
+  ".local/share/fish/fish_history",
+  ".python_history",
+  ".node_repl_history",
+  ".mozilla",
+  ".config/google-chrome",
+  ".config/chromium",
+  ".config/BraveSoftware",
+  ".config/fry/auth.json",
+  ".config/fry/config.json",
+  ".config/fry/trusted.json",
 ];
 
 /** Package registries and code hosts. An entry without a port allows ports 80 and 443. */
@@ -91,7 +115,7 @@ export const DEFAULT_ALLOW_DOMAINS: readonly string[] = [
 ];
 
 /** Inside the workspace, relative to it: places where a write would run code or change Fry's settings later. */
-export const PROTECTED_IN_WORKSPACE: readonly string[] = [".git/hooks", ".fry"];
+export const PROTECTED_IN_WORKSPACE: readonly string[] = [".git/hooks", ".git/config", ".fry"];
 
 /** Ports an allowlist entry without a port stands for. */
 export const DEFAULT_PORTS: readonly number[] = [80, 443];
@@ -109,7 +133,10 @@ export function resolvePolicy(config: SandboxConfig | undefined, options: Resolv
   };
 
   const userWrite = (config?.write ?? []).filter((p) => p.trim() !== "").map(expand);
-  const git = readOnlyWorkspace ? undefined : linkedGitDir(workspace);
+  // Worked out once, when the session starts (see SandboxRuntime): a command must not be able to
+  // widen the next command's sandbox by writing a `.git` file that points somewhere else.
+  const linked = options.linkedGitDir !== undefined ? options.linkedGitDir ?? undefined : linkedGitDir(workspace, home);
+  const git = readOnlyWorkspace ? undefined : linked;
   const write = unique([...userWrite, ...(git ? [git] : [])])
     // In plan mode nothing inside the workspace is writable, whatever the settings say.
     .filter((p) => !(readOnlyWorkspace && isInside(workspace, p)));
@@ -124,7 +151,7 @@ export function resolvePolicy(config: SandboxConfig | undefined, options: Resolv
 
   const readOnly = unique([
     ...PROTECTED_IN_WORKSPACE.map((p) => realish(join(workspace, p))),
-    ...(git ? [realish(join(git, "hooks"))] : []),
+    ...(git ? [realish(join(git, "hooks")), realish(join(git, "config"))] : []),
   ]);
 
   return {
@@ -208,7 +235,7 @@ function parseEntry(raw: string): Entry | undefined {
  * In a linked worktree or a submodule, `.git` is a file that points at the real git folder outside the
  * workspace. Git commands need to write there, so it is treated like the `.git` of a plain checkout.
  */
-function linkedGitDir(workspace: string): string | undefined {
+export function linkedGitDir(workspace: string, home?: string): string | undefined {
   try {
     const dotGit = join(workspace, ".git");
     if (!statSync(dotGit).isFile()) return undefined;
@@ -222,7 +249,11 @@ function linkedGitDir(workspace: string): string | undefined {
       // a submodule has no commondir
     }
     if (!statSync(common).isDirectory()) return undefined;
-    return realish(common);
+    const real = realish(common);
+    // It must really be a git folder, and never the home folder, `/` or a folder above home.
+    if (!existsSync(join(real, "HEAD")) || !existsSync(join(real, "objects"))) return undefined;
+    if (real === "/" || (home && isInside(real, realish(home)))) return undefined;
+    return real;
   } catch {
     return undefined;
   }

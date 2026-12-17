@@ -3,10 +3,12 @@
  * through the worker host like any other session; progress edited in place; approvals as
  * buttons that fail closed; scheduled and webhook runs delivered to a chat.
  */
+import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import {
+  clampMode,
   type ApprovalResponse,
   BRIEF_PROMPT,
   scheduledNote,
@@ -109,6 +111,15 @@ interface Approval {
   ref?: MessageRef;
   timer?: NodeJS.Timeout;
   owner: string;
+  /** Set for a scheduled or webhook run: its name. Chat commands never answer these. */
+  run?: string;
+}
+
+/** A fenced block no backtick run inside `text` can close, so no Markdown applies inside it. */
+function verbatim(text: string): string {
+  const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}\n${text}\n${fence}`;
 }
 
 /** What a scheduled or webhook run does. */
@@ -146,7 +157,7 @@ const HELP = [
   "/stop — interrupt the current reply",
   "/status — model, mode, folder, cost",
   "/model [name] — show or change the model",
-  "/mode [plan|ask|auto-edit|full] — show or change permissions",
+  "/mode [plan|ask|auto-edit|auto|full] — show or change permissions",
   "/cd <folder> — work in another folder (allowed folders only)",
   "/usage — tokens and cost of this session",
   "/memory — what Fry remembers; /remember <text> saves something",
@@ -162,7 +173,6 @@ export class Gateway {
   private readonly adapters = new Map<string, ChatAdapter>();
   private records: Record<string, ChatRecord>;
   private readonly recordsPath: string;
-  private approvalSeq = 0;
   private stopped = false;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
@@ -235,13 +245,13 @@ export class Gateway {
   }
 
   private async onButton(adapter: ChatAdapter, b: ButtonPress): Promise<void> {
-    const m = /^ap:(\d+):([osd])$/.exec(b.data);
+    const m = /^ap:([0-9a-f]+):([osd])$/.exec(b.data);
     if (!m) return;
     const approval = this.approvals.get(m[1]!);
     const key = `${adapter.platform}:${b.chatId}`;
     // Only an approved user, in the chat the card went to, for a request still open.
     if (!approval || approval.chatKey !== key || !this.opts.access.isAllowed(adapter.platform, b.userId)) return;
-    if (approval.ref && approval.ref.messageId !== b.ref.messageId) return;
+    if (!approval.ref || approval.ref.messageId !== b.ref.messageId) return;
     const decision = m[2] === "o" ? "allow-once" : m[2] === "s" ? "allow-session" : "deny";
     await this.decide(approval, decision, b.userName);
   }
@@ -257,6 +267,12 @@ export class Gateway {
     return chat;
   }
 
+  /** Folders a chat may work in: gateway.folders, trusted folders, and the default one. */
+  private folderAllowed(target: string): boolean {
+    const allowed = (this.opts.config.folders ?? []).map((f) => resolve(expandHome(f)));
+    return allowed.includes(target) || this.opts.isTrusted?.(target) === true || target === this.defaultCwd();
+  }
+
   private defaultCwd(): string {
     return this.opts.config.cwd ? expandHome(this.opts.config.cwd) : homedir();
   }
@@ -270,6 +286,8 @@ export class Gateway {
 
   private async session(chat: Chat): Promise<Session> {
     if (chat.open) return chat.open.session;
+    // Private chats only (groups are ignored), so the chat id is the user's id.
+    const owner = this.opts.access.isOwner(chat.adapter.platform, chat.chatId);
     chat.opening ??= this.opts.host
       .open({
         cwd: chat.record.cwd,
@@ -277,7 +295,23 @@ export class Gateway {
         mode: chat.record.mode,
         ...(chat.record.sessionId ? { resumeId: chat.record.sessionId } : {}),
         systemPromptAppend: PLATFORM_NOTE(chat.adapter.platform === "telegram" ? "Telegram" : chat.adapter.platform),
-        services: { jobs: { store: this.opts.jobs, defaults: { deliver: { platform: chat.adapter.platform, chatId: chat.chatId }, cwd: chat.record.cwd, createdBy: "chat" }, running: true } },
+        // The memory files are the owner's: other people's chats neither see nor change them.
+        ...(owner ? {} : { memory: "none" as const }),
+        services: {
+          jobs: {
+            store: this.opts.jobs,
+            defaults: {
+              deliver: { platform: chat.adapter.platform, chatId: chat.chatId },
+              cwd: chat.record.cwd,
+              createdBy: "chat",
+              // A job runs unattended later, so it never gets more than the chat itself has,
+              // and a non-owner's jobs at most auto-edit; others see only their own chat's jobs.
+              maxMode: clampMode(chat.record.mode, owner ? "full" : "auto-edit"),
+              scope: owner ? "all" : "own",
+            },
+            running: true,
+          },
+        },
       })
       .catch(async (error) => {
         // A session that cannot be resumed (deleted, or a model gone): start a fresh one.
@@ -457,20 +491,23 @@ export class Gateway {
   // ── approvals ──────────────────────────────────────────────────
 
   /** Send an approval card to a chat; unanswered, it is denied after the timeout. */
-  private async ask(chatKey: string, request: PermissionRequest, respond: (r: ApprovalResponse) => void): Promise<void> {
+  private async ask(chatKey: string, request: PermissionRequest, respond: (r: ApprovalResponse) => void, run?: { name: string; cwd: string }): Promise<void> {
     const [platform, chatId] = splitKey(chatKey);
     const adapter = this.adapters.get(platform);
     if (!adapter) {
       respond({ decision: "deny", feedback: "Nobody can approve this: the chat it would go to is not connected." });
       return;
     }
-    const id = String(++this.approvalSeq);
+    // Random, so a button from before a restart can never match a new card.
+    const id = randomBytes(6).toString("hex");
     const timeoutMs = this.opts.approvalTimeoutMs ?? (this.opts.config.approvalTimeout ?? 600) * 1000;
-    const approval: Approval = { id, chatKey, request, respond, owner: "" };
+    const approval: Approval = { id, chatKey, request, respond, owner: "", ...(run ? { run: run.name } : {}) };
     this.approvals.set(id, approval);
-    const where = this.chats.get(chatKey)?.record.cwd;
-    const detail = request.detail ? `\n\n\`\`\`\n${request.detail.slice(0, 700)}${request.detail.length > 700 ? "\n…" : ""}\n\`\`\`` : "";
-    const text = `🔐 Fry asks to: ${request.title}${detail}${where ? `\n\nin ${shortHome(where)}` : ""}`;
+    const where = run ? run.cwd : this.chats.get(chatKey)?.record.cwd;
+    // The title and detail are shown verbatim: Markdown in a command must not hide part of it.
+    const detail = request.detail ? `\n\n${verbatim(`${request.detail.slice(0, 700)}${request.detail.length > 700 ? "\n…" : ""}`)}` : "";
+    const who = run ? `🔔 The run “${run.name.replace(/[*_`[\]~]/g, "")}” asks to:` : "🔐 Fry asks to:";
+    const text = `${who}\n${verbatim(request.title)}${detail}${where ? `\n\nin ${shortHome(where)}` : ""}${run ? "\n\nAnswer with the buttons; /approve and /deny answer only this chat's own requests." : ""}`;
     approval.timer = setTimeout(() => void this.decide(approval, "deny", undefined, `⌛ No answer in ${formatMinutes(timeoutMs)}, so it was denied.`), timeoutMs);
     approval.timer.unref();
     try {
@@ -549,7 +586,7 @@ export class Gateway {
       case "mode": {
         if (!arg) return say(`Mode: ${chat.open?.session.mode ?? chat.record.mode}. Change it with /mode plan, ask, auto-edit or full.`);
         if (!PERMISSION_MODES.includes(arg as PermissionMode)) return say(`Modes are: ${PERMISSION_MODES.join(", ")}.`);
-        if (arg === "full" && !this.opts.access.isOwner(chat.adapter.platform, m.userId)) return say("Only the owner can switch to full mode.");
+        if ((arg === "full" || arg === "auto") && !this.opts.access.isOwner(chat.adapter.platform, m.userId)) return say(`Only the owner can switch to ${arg} mode.`);
         chat.record.mode = arg as PermissionMode;
         this.saveRecord(chat);
         chat.open?.session.setMode(arg as PermissionMode);
@@ -558,8 +595,7 @@ export class Gateway {
       case "cd": {
         if (!arg) return say(`Folder: ${shortHome(chat.record.cwd)}`);
         const target = resolve(chat.record.cwd, expandHome(arg));
-        const allowed = (this.opts.config.folders ?? []).map((f) => resolve(expandHome(f)));
-        if (!allowed.includes(target) && !this.opts.isTrusted?.(target) && target !== this.defaultCwd()) {
+        if (!this.folderAllowed(target)) {
           return say(`${shortHome(target)} is not an allowed folder. Add it to gateway.folders in config.json, or trust it with \`fry trust\` on the computer.`);
         }
         await this.closeSession(chat);
@@ -569,6 +605,8 @@ export class Gateway {
         return say(`Now working in ${shortHome(target)} (a fresh session).`);
       }
       case "memory": {
+        // Memory is the owner's: it is loaded into every session.
+        if (!this.opts.access.isOwner(chat.adapter.platform, m.userId)) return say("Only the owner can see or change memory.");
         const memory = this.opts.memory?.(chat.record.cwd);
         if (!memory) return say("Memory is not available.");
         const parts = (["user", "memory", "project"] as const).flatMap((t) => {
@@ -578,6 +616,7 @@ export class Gateway {
         return say(parts.length > 0 ? parts.join("\n\n") : "Nothing saved yet. Tell me to remember something.");
       }
       case "remember": {
+        if (!this.opts.access.isOwner(chat.adapter.platform, m.userId)) return say("Only the owner can see or change memory.");
         const memory = this.opts.memory?.(chat.record.cwd);
         if (!memory) return say("Memory is not available.");
         if (!arg) return say("Usage: /remember <something to keep>, e.g. /remember My sister Meera lives in Pune");
@@ -602,15 +641,21 @@ export class Gateway {
       }
       case "approve":
       case "deny": {
-        const open = [...this.approvals.values()].filter((a) => a.chatKey === chat.key);
+        // Only this chat's own session's requests; a run's card is answered with its buttons.
+        const open = [...this.approvals.values()].filter((a) => a.chatKey === chat.key && !a.run);
         if (open.length === 0) return say("Nothing is waiting for approval.");
         await this.decide(open[0]!, name === "approve" ? "allow-once" : "deny", m.userName);
         return true;
       }
       case "resume": {
+        // A session holds everything said in it, so only the owner may open one by id, only by
+        // its full id or its last 8 characters, and only in a folder /cd could switch to.
+        if (!this.opts.access.isOwner(chat.adapter.platform, m.userId)) return say("Only the owner can resume sessions.");
         if (!arg) return say("Usage: /resume <session id>");
+        if (!/^[a-z0-9_]{8,}$/i.test(arg)) return say("Give the session's id, or at least its last 8 characters.");
         const row = this.opts.host.findSession(arg);
-        if (!row) return say(`No session matches ${arg}.`);
+        if (!row || !(row.id === arg || row.id.endsWith(arg))) return say(`No session matches ${arg}.`);
+        if (!this.folderAllowed(row.cwd)) return say(`That session ran in ${shortHome(row.cwd)}, which is not an allowed folder. Add it to gateway.folders, or trust it with \`fry trust\` on the computer.`);
         await this.closeSession(chat);
         chat.record = { ...chat.record, sessionId: row.id, cwd: row.cwd };
         this.saveRecord(chat);
@@ -647,7 +692,7 @@ export class Gateway {
     const chatKey = task.deliver === "local" ? undefined : `${task.deliver.platform}:${task.deliver.chatId}`;
     const approve = (request: PermissionRequest, respond: (r: ApprovalResponse) => void) => {
       if (!chatKey) respond({ decision: "deny", feedback: "This run is unattended and delivers to this computer: nobody can approve calls. Use a mode or an allow rule that covers them." });
-      else void this.ask(chatKey, request, respond);
+      else void this.ask(chatKey, request, respond, { name: task.name, cwd: task.cwd });
     };
     try {
       const { text, sessionId, cost } = task.workflow ? await this.runWorkflow(task, approve) : await this.runPrompt(task, approve);
@@ -668,6 +713,8 @@ export class Gateway {
       mode: task.mode,
       budget: task.budget,
       systemPromptAppend: RUN_NOTE,
+      // A run reads webhook bodies and web pages nobody watches: memory writes are asked.
+      services: { memoryWrites: "ask" },
     });
     const session = open.session;
     let reply = "";

@@ -16,7 +16,7 @@ export const SHORTHAND_KINDS = ["council", "arena", "architect"] as const;
 
 export const MAX_LOOP = 50;
 const ID = /^[a-zA-Z0-9_-]+$/;
-const MODES: PermissionMode[] = ["plan", "ask", "auto-edit", "full"];
+const MODES: PermissionMode[] = ["plan", "ask", "auto-edit", "auto", "full"];
 const RESERVED_NAMES = new Set(["inputs", "steps", "loop"]);
 
 /** Fields shared by every step. */

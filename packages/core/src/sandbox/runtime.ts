@@ -1,12 +1,14 @@
+import { isSecretEnv } from "../exec/types.js";
 import { mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { sandboxAvailable, wrapCommand } from "./bwrap.js";
-import { resolvePolicy, type SandboxConfig, type SandboxPolicy } from "./policy.js";
+import { linkedGitDir, resolvePolicy, type SandboxConfig, type SandboxPolicy } from "./policy.js";
 import { AllowlistProxy, type BlockedHost, formatBlocked } from "./proxy.js";
 
 /** Environment variables that never enter the sandbox: model keys an allowed host could carry away. */
-const SCRUBBED_ENV = /^(ANTHROPIC|OPENAI|GEMINI|GOOGLE_GENERATIVE_AI|GOOGLE|OPENROUTER|DEEPSEEK|MISTRAL|GROQ|XAI|FRY)_[A-Z_]*(KEY|TOKEN|SECRET)[A-Z_]*$/;
+// Inside the sandbox even the agent sockets are dropped: nothing there should sign or authenticate.
+const SCRUBBED_ENV = { test: (name: string) => isSecretEnv(name) || name === "SSH_AUTH_SOCK" || name === "GPG_AGENT_INFO" };
 
 export interface SandboxRuntimeOptions {
   workspace: string;
@@ -35,6 +37,7 @@ export class SandboxRuntime {
   private starting: Promise<void> | undefined;
   private readonly opts: SandboxRuntimeOptions;
 
+  private readonly linkedGitDir: string | null;
   constructor(
     private readonly config: SandboxConfig,
     opts: SandboxRuntimeOptions,
@@ -42,6 +45,7 @@ export class SandboxRuntime {
     // Resolved now, so the path bash writes to is the path the policy mounts.
     mkdirSync(opts.tmpDir, { recursive: true, mode: 0o700 });
     this.opts = { ...opts, tmpDir: realpathSync(opts.tmpDir) };
+    this.linkedGitDir = linkedGitDir(opts.workspace, opts.home ?? homedir()) ?? null;
   }
 
   get tmpDir(): string {
@@ -58,6 +62,7 @@ export class SandboxRuntime {
       home: this.opts.home ?? homedir(),
       tmpDir: this.opts.tmpDir,
       readOnlyWorkspace,
+      linkedGitDir: this.linkedGitDir,
       ...(this.opts.secretFiles ? { secretFiles: this.opts.secretFiles } : {}),
     });
   }

@@ -1,25 +1,65 @@
-import { statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { ToolError } from "./types.js";
 
-/** Resolve a path the model gave against the working directory. `~` means the home folder. */
+/**
+ * Resolve a path the model gave against the working directory. `~` means the home folder.
+ * Symbolic links are followed, dangling ones included, so the result is where a read or write
+ * really lands: a link inside the workspace that points outside it gives an outside path.
+ */
 export function resolvePath(root: string, input: string): string {
   const trimmed = input.trim();
-  if (trimmed === "~") return homedir();
-  if (trimmed.startsWith("~/")) return resolve(homedir(), trimmed.slice(2));
-  return isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed);
+  if (trimmed === "~") return realPath(homedir());
+  if (trimmed.startsWith("~/")) return realPath(resolve(homedir(), trimmed.slice(2)));
+  return realPath(isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed));
 }
 
-export function isInside(root: string, path: string): boolean {
+/** The path with every symbolic link resolved; for a path that does not exist yet, its nearest existing parent's. */
+export function realPath(path: string, depth = 0): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    if (depth > 40) return path;
+    try {
+      // A dangling link: a write would create its target, so the target is the real path.
+      if (lstatSync(path).isSymbolicLink()) return realPath(resolve(dirname(path), readlinkSync(path)), depth + 1);
+    } catch {
+      // does not exist
+    }
+    const parent = dirname(path);
+    if (parent === path) return path;
+    return join(realPath(parent, depth + 1), basename(path));
+  }
+}
+
+const realRoots = new Map<string, string>();
+function realRoot(root: string): string {
+  let real = realRoots.get(root);
+  if (real === undefined) {
+    real = realPath(root);
+    if (realRoots.size > 100) realRoots.clear();
+    realRoots.set(root, real);
+  }
+  return real;
+}
+
+function within(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
 }
 
+/** True when `path` is the root or inside it, as given or once the root's own links are resolved. */
+export function isInside(root: string, path: string): boolean {
+  return within(root, path) || within(realRoot(root), path);
+}
+
 /** A path as the user would like to read it: relative inside the workspace, absolute outside. */
 export function displayPath(root: string, path: string): string {
-  if (!isInside(root, path)) return path;
-  return relative(root, path) || ".";
+  if (within(root, path)) return relative(root, path) || ".";
+  const real = realRoot(root);
+  if (within(real, path)) return relative(real, path) || ".";
+  return path;
 }
 
 /**

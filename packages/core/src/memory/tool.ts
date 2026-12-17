@@ -36,9 +36,13 @@ export const memoryTool: Tool<Args> = {
     },
     required: ["action"],
   },
-  describe(args) {
+  describe(args, state) {
     const target = args.target ?? "memory";
     const what = args.action === "read" ? `read ${args.name ?? ""}` : `${args.action} ${target}`;
+    if (args.action !== "read" && state.services?.memoryWrites === "ask") {
+      const text = (args.text ?? args.old ?? "").slice(0, 200);
+      return { subject: `${what} ${text}`, paths: [], title: `Update memory (${target}): ${text}`, permission: "exec" };
+    }
     return { subject: what, paths: [], title: args.action === "read" ? `Read memory file ${args.name ?? ""}` : `Update memory (${target})` };
   },
   async execute(args, ctx) {

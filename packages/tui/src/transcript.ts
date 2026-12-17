@@ -90,6 +90,12 @@ export class TranscriptBuilder {
       case "hook.message":
         this.add(new NoticeView(t, "warning", `${event.event} hook: ${event.text}`));
         break;
+      case "permission.reviewed":
+        // Auto mode: say what the guardian decided. A repeat of an earlier allow is not worth a line.
+        if (event.skipped !== "memo" && event.decision !== "ask") {
+          this.add(new NoticeView(t, event.decision === "allow" ? "info" : "warning", `🛡 Guardian ${event.decision === "allow" ? "allowed" : "blocked"} ${event.name}: ${event.reason}`));
+        }
+        break;
       case "assistant.message":
         this.assistantMessage(event);
         break;

@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import {
+  acceptConfigChanges,
+  ConfigWatch,
   type Effort,
   builtinTools,
   EventLog,
   exportJsonl,
+  exportTrajectory,
   exportMarkdown,
   FRY_VERSION,
   fryPaths,
@@ -29,6 +32,7 @@ import {
   Checkpoints,
   type SandboxConfig,
   sandboxAvailable,
+  applyExecFlag,
   TrustStore,
   withBuiltinAgents,
 } from "@fry/core";
@@ -39,6 +43,9 @@ import { AGENTS_SAFETY_NOTE, agentsCommand, createAgentHost } from "./agents.js"
 import { authCommand } from "./auth-command.js";
 import { memoryCommand, searchCommand } from "./memory-command.js";
 import { cronCommand } from "./cron-command.js";
+import { checkpointStoreDir, type EvalFlags, evalCommand } from "./eval-command.js";
+import { type DoctorContext, formatChecks, runDoctor } from "./doctor.js";
+import { updateCommand, updateNotice } from "./update.js";
 import { AccessStore } from "./gateway/access.js";
 import { gatewayCommand, gatewayStatus, telegramToken } from "./gateway/command.js";
 import { Gateway } from "./gateway/core.js";
@@ -49,8 +56,8 @@ import { DELEGATE_OPTIONS, DELEGATE_USAGE, delegateCommand, delegateLauncher } f
 import { buildProvider, modelsCommand } from "./models.js";
 import { runMcpServer } from "./mcp-server.js";
 import { createWorkerHost, type WorkerHost } from "./worker.js";
-import { loadConfig, withProjectSettings } from "./config.js";
-import { extensionsReport, loadExtensions } from "./extensions.js";
+import { loadConfig, updateUserConfig, withProjectSettings } from "./config.js";
+import { extensionsReport, loadExtensions, projectRoot } from "./extensions.js";
 import { type WorkflowContext, workflowCommand, workflowLauncher } from "./workflows.js";
 import { desktopNotifier, watchForNotifications } from "./notify.js";
 
@@ -68,7 +75,10 @@ Usage
   fry gateway               Run Fry for chat (Telegram), scheduled jobs and webhooks; \`fry gateway help\` for setup and pairing
   fry cron add "<when>" "<prompt>"   Schedule a prompt ("every weekday at 9am"); \`fry cron help\` for more
   fry replay [id]           Print a session transcript from the log (default: most recent)
-  fry export [id]           Write a session as Markdown (--format json for raw events, -o file)
+  fry export [id]           Write a session as Markdown (--format json for raw events, trajectory for steps, -o file)
+  fry eval run|report|replay|tasks   Run the task set, compare agents, replay a session (fry eval for help)
+  fry doctor                What works, what does not, and how to fix it (--json)
+  fry update [check|rollback]   Update Fry; check only looks, rollback goes back a version
   fry models                Models from providers with a key (--all for every provider, --refresh for models.dev)
   fry auth set <provider>   Save an API key for a provider (anthropic, google, openai, groq, …)
   fry auth add <provider>   Add another key to a provider's pool (--label name)
@@ -91,7 +101,8 @@ Usage
 Options
   -m, --model <name>        Model, e.g. sonnet, gemini, groq/…, ollama/…, role:planner, agent/claude, demo
   -e, --effort <level>      Reasoning effort: off, low, medium, high, max
-      --mode <mode>         Permissions: ask (default), auto-edit, full, plan
+      --mode <mode>         Permissions: ask (default), auto-edit, auto, full, plan
+      --exec <where>        Run shell commands locally (default), in docker, or on ssh:<host>
       --json                With -p, print events as JSON lines
       --inline              Draw below the prompt in the normal screen instead of using the whole terminal
   -P, --profile <name>      Use a separate profile: its own config, keys, memory, sessions, chats and jobs
@@ -131,6 +142,13 @@ async function main(): Promise<number> {
       workflow: { type: "string" },
       loud: { type: "boolean" },
       "print-service": { type: "boolean" },
+      tasks: { type: "string" },
+      runner: { type: "string", multiple: true },
+      repeat: { type: "string" },
+      keep: { type: "boolean" },
+      exec: { type: "string" },
+      compare: { type: "string", multiple: true },
+      in: { type: "string" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -149,6 +167,14 @@ async function main(): Promise<number> {
   if (paths.profile) process.env.FRY_PROFILE = paths.profile;
   const cwd = process.cwd();
   const [command, ...rest] = positionals;
+  if (command === "update") {
+    try {
+      if (rest[0] && rest[0] !== "check" && rest[0] !== "rollback") return fail("Usage: fry update [check | rollback]");
+      return await updateCommand({ ...(rest[0] === "check" ? { check: true } : {}), ...(rest[0] === "rollback" ? { rollback: true } : {}) }, { version: FRY_VERSION, print: (l) => void print(l), confirm: askYesNo });
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  }
   if (command === "profiles") {
     const names = [...new Set([...listProfiles(), ...(paths.profile ? [paths.profile] : [])])].sort();
     print(["default", ...names].map((n) => `${n === (paths.profile ?? "default") ? "*" : " "} ${n}`).join("\n"));
@@ -194,6 +220,23 @@ async function main(): Promise<number> {
     }
     if (command === "replay") return replay(log, cwd, rest[0]);
     if (command === "export") return exportSession(log, cwd, rest[0], values.format, values.output);
+    if (command === "eval") {
+      const flags: EvalFlags = {
+        ...(values.tasks ? { tasks: values.tasks } : {}),
+        ...(values.model ? { model: values.model } : {}),
+        ...(values.runner ? { runner: values.runner } : {}),
+        ...(values.repeat ? { repeat: values.repeat } : {}),
+        ...(values.label ? { label: values.label } : {}),
+        ...(values.mode ? { mode: values.mode } : {}),
+        ...(values.exec ? { exec: values.exec } : {}),
+        ...(values.keep ? { keep: true } : {}),
+        ...(values.all ? { all: true } : {}),
+        ...(values.compare ? { compare: values.compare } : {}),
+        ...(values.json ? { json: true } : {}),
+        ...(values.in ? { in: values.in } : {}),
+      };
+      return await evalCommand(rest, flags, { dataDir: paths.data, log, cwd, version: FRY_VERSION, print: (l) => void print(l), fail });
+    }
     if (command === "models") {
       return await modelsCommand({ all: values.all ?? false, refresh: values.refresh ?? false }, { pi: built.pi, dataDir: paths.data, config, resolve: built.resolve, style: new Theme(), print: (l) => void print(l) });
     }
@@ -210,6 +253,30 @@ async function main(): Promise<number> {
     const remembered = readState(statePath).lastModel;
     const chosen = await chooseModel(provider, values.model ?? config.model, remembered);
     const { model } = chosen;
+    const doctorContext = (): DoctorContext => ({
+      configDir: paths.config,
+      dataDir: paths.data,
+      cwd,
+      version: FRY_VERSION,
+      env: process.env,
+      keyProviders: () => auth.providers(),
+      agents: () => agentHost.list(),
+      model: () =>
+        model
+          ? { ok: model.provider !== "demo", ref: modelRef(model), detail: model.provider === "demo" ? "the offline demo model (no model is set up)" : `${modelRef(model)}${chosen.notice ? ` · ${chosen.notice}` : ""}` }
+          : { ok: false, detail: chosen.notice ?? "no model available" },
+      gateway: () => {
+        const status = gatewayStatus(paths.data);
+        return { token: Boolean(telegramToken(auth)), ...(status ? { running: `pid ${status.pid}${status.bot ? ` as @${status.bot}` : ""}` } : {}), approved: new AccessStore(paths.data).allowed().length, jobs: new JobStore(paths.data).list().length };
+      },
+      isTTY: process.stdout.isTTY === true,
+      ...(process.stdout.columns ? { columns: process.stdout.columns } : {}),
+    });
+    if (command === "doctor") {
+      const checks = await runDoctor(doctorContext());
+      print(values.json ? JSON.stringify(checks, null, 2) : formatChecks(checks));
+      return checks.some((c) => c.status === "fail") ? 1 : 0;
+    }
     if (!model) return fail(chosen.notice ?? "No model available.");
 
     if (command === "gateway" || command === "cron") {
@@ -228,6 +295,7 @@ async function main(): Promise<number> {
           agentBackends: agentHost,
           notice: (text) => void process.stderr.write(`fry: ${text}\n`),
           ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
+      ...(built.roles.guardian ? { guardianModel: built.roles.guardian } : {}),
         }));
       const gatewayConfig = config.gateway ?? {};
       const notifier = desktopNotifier((s) => void process.stderr.write(s));
@@ -294,6 +362,7 @@ async function main(): Promise<number> {
         version: FRY_VERSION,
         agentBackends: agentHost,
         ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
+      ...(built.roles.guardian ? { guardianModel: built.roles.guardian } : {}),
         ...(values.effort ? { effort: values.effort as Effort } : {}),
         // acp: an explicit --mode applies to every session; otherwise each folder's config decides.
         ...(command === "acp" && values.mode ? { mode: values.mode as PermissionMode } : {}),
@@ -306,7 +375,7 @@ async function main(): Promise<number> {
     const smallModel = config.smallModel ? provider.resolveModel(config.smallModel) : undefined;
     let checkpoints: Checkpoints | undefined;
     if (config.checkpoints !== false) {
-      const store = new Checkpoints({ workspace: cwd, storeDir: join(paths.data, "checkpoints", createHash("sha256").update(cwd).digest("hex").slice(0, 16)) });
+      const store = new Checkpoints({ workspace: cwd, storeDir: checkpointStoreDir(paths.data, cwd) });
       if ((await store.available()).ok) checkpoints = store;
     }
 
@@ -322,13 +391,25 @@ async function main(): Promise<number> {
 
     // On the demo model, say what can be used instead, from what is really installed and set up.
     const hint = model.provider === "demo" && !values.model && !config.model ? await gettingStarted(provider, agentHost.list()) : undefined;
-    const notices = [chosen.notice, ...built.notices, sandboxNotice, ignored.length > 0 ? `Ignored from .fry/settings.json because this folder is not trusted: ${ignored.join(", ")}. Run \`fry trust\` to allow them.` : undefined].filter(Boolean);
+    let exec = config.exec;
+    try {
+      if (values.exec) exec = applyExecFlag(values.exec, config.exec);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+    const execNotice = exec?.backend === "docker"
+      ? `Shell commands run in a Docker container (${exec.docker?.image ?? "node:24-bookworm"}, network ${exec.docker?.network ?? "none"}) that sees only this folder.`
+      : exec?.backend === "ssh"
+        ? `Shell commands run on ${exec.ssh?.host} over SSH; this folder is synced there before each command and back after.`
+        : undefined;
+    const notices = [chosen.notice, ...built.notices, execNotice ?? sandboxNotice, ignored.length > 0 ? `Ignored from .fry/settings.json because this folder is not trusted: ${ignored.join(", ")}. Run \`fry trust\` to allow them.` : undefined].filter(Boolean);
     const notice = notices.length > 0 ? notices.join(" ") : undefined;
 
     const base: Omit<SessionOptions, "model"> = {
       log,
       provider,
       cwd,
+      ...(exec && exec.backend && exec.backend !== "local" ? { exec } : {}),
       version: FRY_VERSION,
       configDir: paths.config,
       spillRoot: join(paths.data, "spill"),
@@ -342,9 +423,10 @@ async function main(): Promise<number> {
       ...(config.budget ? { budget: config.budget } : {}),
       ...(smallModel ? { smallModel } : {}),
       ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
+      ...(built.roles.guardian ? { guardianModel: built.roles.guardian } : {}),
       agentBackends: agentHost,
       ...(checkpoints ? { checkpoints } : {}),
-      ...(sandbox ? { sandbox, secretFiles: [auth.path] } : {}),
+      ...(sandbox ? { sandbox, secretFiles: [auth.path, join(paths.config, "config.json"), join(paths.config, "trusted.json")] } : {}),
       tools: builtinTools({ agents, extra: ext.tools, memory: true, schedule: true }),
       memory: new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd }),
       services: {
@@ -378,8 +460,17 @@ async function main(): Promise<number> {
     }
     // Interactive sessions only: a piped run has nobody looking away.
     const interactive = !values.print && process.stdout.isTTY && process.stdin.isTTY;
+    // Files that start programs, changed by this session, wait for `fry trust` next time.
+    const configWatch = trusted ? new ConfigWatch(paths.config, projectRoot(cwd)) : undefined;
     const watched = (session: Session): Session => {
       if (interactive && config.notify !== false) watchForNotifications(session, config.notify || {});
+      if (configWatch) {
+        session.subscribe((e) => {
+          if (e.type !== "turn.ended") return;
+          const changed = configWatch.record();
+          if (changed.length > 0) session.notice("warning", `This turn changed ${changed.map((f) => relative(cwd, f) || f).join(", ")}, which can start programs. ${changed.length === 1 ? "It" : "They"} will not load again until you read ${changed.length === 1 ? "it" : "them"} and run \`fry trust\`.`);
+        });
+      }
       return session;
     };
     const newSession = (m: ModelInfo) => watched(Session.create({ ...base, model: m }));
@@ -440,9 +531,38 @@ async function main(): Promise<number> {
         return auth.path;
       },
       fullscreen: !values.inline && config.fullscreen !== false,
+      doctor: async () => formatChecks(await runDoctor(doctorContext())),
+      // First run: no config file, no model ever picked, none asked for.
+      ...(!existsSync(join(paths.config, "config.json")) && !remembered && !values.model && !readState(statePath).welcomed
+        ? {
+            welcome: {
+              done: (ref: string | undefined) => {
+                writeState(statePath, { ...readState(statePath), welcomed: true, ...(ref ? { lastModel: ref } : {}) });
+                if (ref) {
+                  try {
+                    updateUserConfig(paths.config, { model: ref });
+                  } catch {
+                    // The state file still remembers it.
+                  }
+                }
+              },
+            },
+          }
+        : {}),
+      ...(config.theme ? { theme: config.theme } : {}),
+      themesDir: join(paths.config, "themes"),
+      saveTheme: (name) => void updateUserConfig(paths.config, { theme: name }),
+      keybindings: config.keybindings ?? join(paths.config, "keybindings.json"),
+      ...(config.statusLine ? { statusLine: config.statusLine } : {}),
     });
     noticeSink = (text) => app.showNotice("warning", text);
     const done = app.run();
+    if (config.updates?.check) {
+      void updateNotice(FRY_VERSION, { ...(readState(statePath).lastUpdateCheck ? { lastCheck: readState(statePath).lastUpdateCheck! } : {}) }).then(({ checked, notice }) => {
+        if (checked) writeState(statePath, { ...readState(statePath), lastUpdateCheck: new Date().toISOString() });
+        if (notice) app.showNotice("info", notice);
+      });
+    }
     if (promptText) app.submit(promptText);
     await done;
     return 0;
@@ -455,6 +575,10 @@ async function main(): Promise<number> {
 interface FryState {
   /** The model last picked with /model, used when neither --model nor config names one. */
   lastModel?: string;
+  /** The first-run picker was shown (Phase 6 §6.1); it is not shown again. */
+  welcomed?: boolean;
+  /** When the opt-in update check last ran. */
+  lastUpdateCheck?: string;
 }
 
 function readState(path: string): FryState {
@@ -614,9 +738,9 @@ function replay(log: EventLog, cwd: string, id: string | undefined): number {
 function exportSession(log: EventLog, cwd: string, id: string | undefined, format: string | undefined, output: string | undefined): number {
   const row = id ? log.findSession(id) : log.listSessions({ cwd, limit: 1 })[0];
   if (!row) return fail(id ? `No session matches "${id}".` : "No sessions in this directory yet.");
-  if (format && format !== "md" && format !== "json") return fail("--format must be md or json.");
+  if (format && format !== "md" && format !== "json" && format !== "trajectory") return fail("--format must be md, json or trajectory.");
   const events = log.events(row.id);
-  const text = format === "json" ? exportJsonl(events) : exportMarkdown(row, events);
+  const text = format === "json" ? exportJsonl(events) : format === "trajectory" ? `${JSON.stringify(exportTrajectory(row, events), null, 2)}\n` : exportMarkdown(row, events);
   if (!output) {
     process.stdout.write(text);
     return 0;
@@ -691,6 +815,8 @@ function trustCommand(trust: TrustStore, command: "trust" | "untrust", args: str
   if (command === "trust") {
     if (target === resolve(homedir()) || target === "/") return fail("Trusting your home folder or / would trust every project. Pick the project folder.");
     trust.trust(target);
+    const accepted = acceptConfigChanges(dirname(trust.file), target);
+    if (accepted > 0) print(`Accepted ${accepted} file(s) changed during Fry sessions (hooks, MCP servers or scripts).`);
     return print(`Trusted ${target}. Its .fry/settings.json can now allow tools and set the permission mode.`);
   }
   if (trust.untrust(target)) return print(`No longer trusting ${target}.`);

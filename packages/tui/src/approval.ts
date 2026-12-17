@@ -144,6 +144,7 @@ export class ApprovalPanel implements Component, Focusable {
     const wrapped = wrapTextWithAnsi(title, inner);
     for (const l of wrapped.slice(0, MAX_TITLE_LINES)) lines.push(row(t.fg("text", l, { bold: true })));
     if (wrapped.length > MAX_TITLE_LINES) lines.push(row(t.fg("faint", "…")));
+    if (r.review) for (const l of wrapTextWithAnsi(`🛡 ${cleanLine(r.review)}`, inner).slice(0, 3)) lines.push(row(t.fg("thinking", l)));
 
     if (r.detail?.trim()) {
       const detail = r.detail.replace(/\n+$/, "").split("\n").map(cleanLine);

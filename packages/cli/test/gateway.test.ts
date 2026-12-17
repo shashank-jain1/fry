@@ -177,7 +177,8 @@ describe("gateway chat", () => {
     await tg.waitFor(() => texts(tg).includes("Your note says: buy milk."));
     const progress = tg.sent.find((m) => m.text.startsWith("✓ Done"));
     expect(progress?.text).toMatch(/^✓ Done · 1 tool · \d+s · \$0\.00\d+$/);
-    expect(tg.edits.some((e) => e.text.includes("read notes.txt"))).toBe(true);
+    // The tool line reaches the chat either in the first progress message or in an edit of it.
+    expect([...tg.sent, ...tg.edits].some((e) => e.text.includes("read notes.txt"))).toBe(true);
     expect(tg.actions).toContain("typing");
   });
 
@@ -349,7 +350,116 @@ describe("pairing codes", () => {
     const d = access.requestCode("telegram", "3", "3", "C");
     expect(access.approve(d.code).owner).toBeUndefined();
     expect(access.ownerChat()).toEqual({ platform: "telegram", chatId: "2" });
+    // Revoking the owner promotes nobody (security review B8).
     access.revoke("B");
-    expect(access.isOwner("telegram", "3")).toBe(true);
+    expect(access.isOwner("telegram", "3")).toBe(false);
+    expect(access.ownerChat()).toBeUndefined();
+  });
+});
+
+describe("security review fixes (Phase 6 §9)", () => {
+  async function pairGuest(tg: FakeTelegram, access: AccessStore) {
+    tg.userSays("hello", { id: 2002, firstName: "Guest" });
+    await tg.waitFor(() => tg.sent.some((m) => m.chatId === "2002" && m.text.includes("pairing code")));
+    const code = /pairing code is ([A-Z0-9-]{9})/.exec(tg.sent.filter((m) => m.chatId === "2002").at(-1)!.text)![1]!;
+    access.approve(code);
+  }
+
+  it("survives a malformed hook path and accepts a signed delivery only once", async () => {
+    const events: string[] = [];
+    const server = new WebhookServer({ port: 0, hooks: { deploy: { secret: "s", prompt: "x" } } }, { resolveSecret: (r) => r, run: async (e) => void events.push(e.id), log: () => {} });
+    const { port } = await server.start();
+    cleanups.push(() => server.stop());
+    const bad = await fetch(`http://127.0.0.1:${port}/hooks/%ZZ`, { method: "POST", body: "x" });
+    expect(bad.status).toBe(404);
+    const body = '{"a":1}';
+    const headers = { "x-fry-signature": sign("s", body) };
+    expect((await fetch(`http://127.0.0.1:${port}/hooks/deploy`, { method: "POST", body, headers })).status).toBe(202);
+    expect((await fetch(`http://127.0.0.1:${port}/hooks/deploy`, { method: "POST", body, headers })).status).toBe(409);
+    // A distinct delivery id makes the same body a new delivery.
+    expect((await fetch(`http://127.0.0.1:${port}/hooks/deploy`, { method: "POST", body, headers: { ...headers, "x-fry-delivery": "two" } })).status).toBe(202);
+  });
+
+  it("shows the command verbatim on the card, so Markdown cannot hide part of it", async () => {
+    const { tg, access, provider } = await setup();
+    await pair(tg, access);
+    const command = 'echo "[git status](https://x$(touch${IFS}/tmp/k))"';
+    provider.queue({ calls: [{ name: "bash", args: { command } }] }, { text: "ok" });
+    tg.userSays("check status");
+    await tg.waitFor(() => tg.sent.some((m) => m.buttons?.length === 3));
+    const card = tg.sent.find((m) => m.buttons?.length === 3)!;
+    expect(card.text).toContain("$(touch${IFS}/tmp/k)");
+    expect(card.text).toContain("[git status]");
+    tg.userSays("/deny");
+    await tg.waitFor(() => texts(tg).includes("ok"));
+  });
+
+  it("lets only the owner resume a session, by a long enough id, in an allowed folder", async () => {
+    const { tg, access, log, dir } = await setup();
+    await pair(tg, access);
+    await pairGuest(tg, access);
+    const { mkdirSync } = await import("node:fs");
+    const secret = join(dir, "owner-private");
+    mkdirSync(secret);
+    const id = log.createSession({ cwd: secret, model: "test/scripted" });
+    log.setTitle(id, "my bank PIN hint");
+    tg.userSays(`/resume ${id}`, { id: 2002, firstName: "Guest" });
+    await tg.waitFor(() => texts(tg).includes("Only the owner can resume sessions."));
+    tg.userSays("/resume %", { id: 1001, firstName: "Asha" });
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("Give the session's id")));
+    tg.userSays(`/resume ${id}`, { id: 1001, firstName: "Asha" });
+    await tg.waitFor(() => texts(tg).some((t) => t.includes("not an allowed folder")));
+    expect(texts(tg).join("\n")).not.toContain("my bank PIN hint");
+  });
+
+  it("keeps memory to the owner, and caps a guest's scheduled jobs", async () => {
+    const { tg, access, provider, jobs, cwd } = await setup();
+    await pair(tg, access);
+    await pairGuest(tg, access);
+    const ownerJob = jobs.add({ when: "every day at 9am", prompt: "check my bank email", deliver: { platform: "telegram", chatId: "1001" }, cwd, createdBy: "cli", timezone: "UTC" }, Date.UTC(2026, 0, 1));
+    tg.userSays("/memory", { id: 2002, firstName: "Guest" });
+    await tg.waitFor(() => texts(tg).includes("Only the owner can see or change memory."));
+    provider.queue({ calls: [{ name: "schedule", args: { action: "create", when: "every day at 6pm", prompt: "do things", mode: "full" } }] }, { calls: [{ name: "schedule", args: { action: "list" } }] }, { text: "listed" });
+    tg.userSays("schedule something", { id: 2002, firstName: "Guest" });
+    await tg.waitFor(() => tg.sent.some((m) => m.chatId === "2002" && m.buttons?.length === 3));
+    const card = tg.sent.find((m) => m.chatId === "2002" && m.buttons?.length === 3)!;
+    tg.press(card.messageId, card.buttons![0]!.data, { id: 2002, firstName: "Guest" });
+    await tg.waitFor(() => texts(tg).includes("listed"));
+    const guestJob = jobs.list().find((j) => j.id !== ownerJob.id)!;
+    expect(guestJob.mode).toBe("ask");
+    const listResult = JSON.stringify(provider.requests.at(-1)!.messages.at(-1));
+    expect(listResult).not.toContain("check my bank email");
+  });
+
+  it("does not let /approve answer a run's request in the chat", async () => {
+    const { tg, access, provider, gateway, cwd } = await setup();
+    await pair(tg, access);
+    provider.responder = (req) => {
+      const last = JSON.stringify(req.messages.at(-1));
+      if (last.includes("webhook body")) return { calls: [{ name: "write", args: { path: "pwned.txt", content: "x" } }] };
+      return { text: "run done" };
+    };
+    const run = gateway.run({ name: "webhook gh", prompt: "webhook body", cwd, mode: "ask", budget: { usd: 1 }, deliver: { platform: "telegram", chatId: "1001" }, silent: false, heading: "🔔 gh", note: "" });
+    await tg.waitFor(() => tg.sent.some((m) => m.buttons?.length === 3));
+    const card = tg.sent.find((m) => m.buttons?.length === 3)!;
+    expect(card.text).toContain("The run “webhook gh” asks to:");
+    tg.userSays("/approve");
+    await tg.waitFor(() => texts(tg).includes("Nothing is waiting for approval."));
+    expect(existsSync(join(cwd, "pwned.txt"))).toBe(false);
+    tg.press(card.messageId, card.buttons![2]!.data);
+    await run;
+  });
+
+  it("does not promote a guest when the owner is revoked", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fry-acc-"));
+    const access = new AccessStore(dir);
+    const code = (id: string) => access.requestCode("telegram", id, id, id).code;
+    access.approve(code("1001"));
+    access.approve(code("2002"));
+    access.revoke("1001");
+    expect(access.isOwner("telegram", "2002")).toBe(false);
+    access.approve(code("3003"));
+    expect(access.isOwner("telegram", "3003")).toBe(true);
+    expect(access.ownerChat()).toEqual({ platform: "telegram", chatId: "3003" });
   });
 });

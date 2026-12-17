@@ -1,0 +1,1 @@
+{ "id": "cli-flag", "title": "Add a CLI flag with help text", "prompt": "Add a --shout flag to cli.mjs that prints the greeting in upper case (so `node cli.mjs --shout --name ada` prints `HELLO, ADA!`). List it in the --help output like the other options.", "check": "node check/check.mjs", "timeoutSec": 300, "tags": ["feature"] }

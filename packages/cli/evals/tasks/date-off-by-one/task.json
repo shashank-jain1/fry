@@ -1,0 +1,1 @@
+{ "id": "date-off-by-one", "title": "Fix off-by-one errors in date helpers", "prompt": "Users report that lastDayOfMonth(2024, 2) returns \"2024-02-28\" instead of \"2024-02-29\", and that daysInclusive seems a day short. Fix dates.mjs so every function does what its comment says.", "check": "node check/check.mjs", "timeoutSec": 300, "tags": ["bugfix"] }

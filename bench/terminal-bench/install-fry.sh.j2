@@ -1,0 +1,15 @@
+#!/bin/bash
+# Installs Node 24 and Fry's release tarball inside a Terminal-Bench task container.
+set -euo pipefail
+apt-get update -qq && apt-get install -y -qq curl ca-certificates xz-utils git >/dev/null
+if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 24 ]; then
+  arch=$(uname -m); case "$arch" in x86_64) arch=x64;; aarch64) arch=arm64;; esac
+  curl -fsSL "https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt" -o /tmp/node-sums
+  file=$(grep "linux-$arch.tar.xz" /tmp/node-sums | awk '{print $2}')
+  curl -fsSL "https://nodejs.org/dist/latest-v24.x/$file" -o "/tmp/$file"
+  (cd /tmp && grep " $file\$" node-sums | sha256sum -c -)
+  tar -xJf "/tmp/$file" -C /usr/local --strip-components=1
+fi
+export FRY_TARBALL_URL="${FRY_TARBALL_URL:-https://github.com/shashank-jain1/fry/releases/latest/download/fry.tar.gz}"
+curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | FRY_PREFIX=/usr/local sh
+fry --version

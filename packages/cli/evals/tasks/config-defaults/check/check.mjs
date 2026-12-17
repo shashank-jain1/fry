@@ -1,0 +1,14 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const { loadConfig } = await import(new URL("../config.mjs", import.meta.url));
+const empty = mkdtempSync(join(tmpdir(), "cfg-"));
+assert.deepEqual(loadConfig(empty), { port: 8080, host: "127.0.0.1", verbose: false });
+const some = mkdtempSync(join(tmpdir(), "cfg-"));
+writeFileSync(join(some, "config.json"), '{"port": 9000}');
+assert.deepEqual(loadConfig(some), { port: 9000, host: "127.0.0.1", verbose: false });
+const bad = mkdtempSync(join(tmpdir(), "cfg-"));
+writeFileSync(join(bad, "config.json"), "{port:");
+assert.throws(() => loadConfig(bad), /config\.json/);
+console.log("ok");

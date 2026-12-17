@@ -35,7 +35,7 @@ const TOOLS: Tool[] = [
         prompt: { type: "string", description: "The task, as you would type it to Fry" },
         cwd: { type: "string", description: "Project folder (absolute, or relative to the server's folder)" },
         model: { type: "string", description: "Model, e.g. sonnet, opus, gemini, or provider/model-id" },
-        mode: { type: "string", enum: ["plan", "ask", "auto-edit", "full"], description: "Permission mode, at most the server's --mode. Default plan" },
+        mode: { type: "string", enum: ["plan", "ask", "auto-edit", "auto", "full"], description: "Permission mode, at most the server's --mode. Default plan" },
       },
       required: ["prompt"],
     },

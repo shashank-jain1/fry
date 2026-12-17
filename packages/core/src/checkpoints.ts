@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmdirSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -245,6 +246,27 @@ export class Checkpoints {
       if (!(await this.available()).ok) return [];
       const out = await this.git(["log", "-z", LOG_FORMAT, REF, "--"], { allow: [128] });
       return parseLog(out).map(publish);
+    });
+  }
+
+  /**
+   * Write a checkpoint's files into another, empty folder, leaving the workspace and the
+   * shadow index alone. Replay uses it to start from a session's first state (Phase 6 §3.4).
+   */
+  exportTo(id: string, dir: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      if (!(await this.available()).ok) return false;
+      const target = await this.find(id);
+      if (!target) return false;
+      mkdirSync(dir, { recursive: true });
+      const index = join(dir, `.fry-export-index-${process.pid}`);
+      await execFileAsync("git", ["--git-dir", this.gitDir, "--work-tree", dir, ...CONFIG, "checkout", target.id, "--", "."], {
+        cwd: dir,
+        env: { ...this.env, GIT_INDEX_FILE: index },
+        maxBuffer: MAX_BUFFER,
+      });
+      rmSync(index, { force: true });
+      return true;
     });
   }
 

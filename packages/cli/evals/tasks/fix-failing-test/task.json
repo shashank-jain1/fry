@@ -1,0 +1,1 @@
+{ "id": "fix-failing-test", "title": "Fix the bug behind a failing test", "prompt": "The tests in this project fail (run them with npm test). Find the bug in the code and fix it. Do not change the tests.", "check": "node check/check.mjs", "timeoutSec": 300, "tags": ["bugfix"] }

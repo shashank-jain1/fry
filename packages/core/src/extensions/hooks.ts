@@ -187,6 +187,7 @@ const CLAUDE_MODES: Record<PermissionMode, string> = {
   plan: "plan",
   ask: "default",
   "auto-edit": "acceptEdits",
+  auto: "acceptEdits",
   full: "bypassPermissions",
 };
 

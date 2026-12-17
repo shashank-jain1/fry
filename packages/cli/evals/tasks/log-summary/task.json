@@ -1,0 +1,1 @@
+{ "id": "log-summary", "title": "Script a log summary", "prompt": "Write count-levels.mjs: it reads the log file named as its first argument (default app.log) and prints one line per level found, as `LEVEL count`, sorted by level name. Each log line is `<timestamp> <LEVEL> <message>`; skip blank lines.", "check": "node check/check.mjs", "timeoutSec": 300, "tags": ["scripting"] }

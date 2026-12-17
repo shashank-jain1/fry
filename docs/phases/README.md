@@ -10,7 +10,7 @@
 | 3. Extensibility and workflows | Built, real-model check pending; 3b items listed | [phase-3-extensibility.md](phase-3-extensibility.md) |
 | 4. Models and agents | Built, real-model check pending; 4b items listed | [phase-4-models-and-agents.md](phase-4-models-and-agents.md) |
 | 5. Personal assistant | Built; real Telegram check pending; 5b items listed | [phase-5-assistant.md](phase-5-assistant.md) |
-| 6. Hardening | Planned | [phase-6-hardening.md](phase-6-hardening.md) |
+| 6. Hardening | Built; first release, CI run and API-model check pending; 6b items listed | [phase-6-hardening.md](phase-6-hardening.md) |
 | 7. GUI | Planned | [phase-7-gui.md](phase-7-gui.md) |
 | 8. Live computer control | Planned, detailed | [phase-8-live-control.md](phase-8-live-control.md) |
 

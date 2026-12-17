@@ -15,6 +15,7 @@ import { protectStdout, type WorkerHost, type WorkerSession } from "./worker.js"
 const MODES: acp.SessionMode[] = [
   { id: "ask", name: "Ask", description: "Ask before edits and commands" },
   { id: "auto-edit", name: "Auto-edit", description: "Edit files in the project freely; ask before other commands" },
+  { id: "auto", name: "Auto", description: "Like auto-edit, but a guardian model reviews other actions and asks only when unsure" },
   { id: "full", name: "Full access", description: "Run everything without asking (hard safety floors still apply)" },
   { id: "plan", name: "Plan", description: "Read-only: look around and plan, no changes" },
 ];

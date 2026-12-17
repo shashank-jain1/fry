@@ -4,7 +4,10 @@ export { type ApprovalAnswer, ApprovalPanel, type ApprovalPanelOptions } from ".
 export { Banner, type BannerInfo } from "./banner.js";
 export * from "./components.js";
 export * from "./format.js";
-export { PALETTE, type Palette, Theme } from "./theme.js";
+export { PALETTE, type Palette, Theme, type ThemeColors } from "./theme.js";
+export { BUILTIN_THEMES, type LoadedThemes, loadThemes, parseThemeColor, pickTheme, type ThemeInfo } from "./themes.js";
+export { ACTIONS, type AppAction, type KeybindingsConfig, KeyMap, keyLabel, loadKeybindings, normalizeKey, resolveKeybindings, type ResolvedKeybindings } from "./keybindings.js";
+export { sanitizeStatusLine, StatusArea, type StatusLineConfig, type StatusLineInput, StatusLineRunner } from "./status-line.js";
 export { TodoPanel, todoLine } from "./todos.js";
 export { renderDiff, ToolCardView, type ToolResultInfo } from "./tools.js";
 export { renderTranscript, TranscriptBuilder, type TranscriptOptions, viewsForEvents } from "./transcript.js";

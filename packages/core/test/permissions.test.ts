@@ -44,7 +44,7 @@ describe("read-only commands", () => {
     "rg TODO src",
     "find . -name '*.ts'",
     "cd src && ls",
-    "FOO=1 grep -r x .",
+    "LC_ALL=C grep -r x .",
     "sed -n 1,5p file.txt",
   ])("%s is read-only", (cmd) => expect(isReadOnlyCommand(cmd)).toBe(true));
 
@@ -60,6 +60,7 @@ describe("read-only commands", () => {
     "npm install",
     "cat $(echo /etc/passwd)",
     "ls; rm -rf build",
+    "FOO=1 grep -r x .",
     "",
   ])("%s is not read-only", (cmd) => expect(isReadOnlyCommand(cmd)).toBe(false));
 });
@@ -101,12 +102,12 @@ describe("hard floors", () => {
 
 describe("modes", () => {
   const table: [string, PermissionInput, Record<PermissionMode, string>][] = [
-    ["read inside", read("src/a.ts"), { plan: "allow", ask: "allow", "auto-edit": "allow", full: "allow" }],
-    ["read outside", read("x", "/etc/hosts"), { plan: "ask", ask: "ask", "auto-edit": "ask", full: "allow" }],
-    ["edit inside", edit("src/a.ts"), { plan: "deny", ask: "ask", "auto-edit": "allow", full: "allow" }],
-    ["edit outside", edit("x", "/etc/hosts"), { plan: "deny", ask: "ask", "auto-edit": "ask", full: "allow" }],
-    ["read-only command", bash("git status"), { plan: "allow", ask: "allow", "auto-edit": "allow", full: "allow" }],
-    ["other command", bash("pnpm test"), { plan: "deny", ask: "ask", "auto-edit": "ask", full: "allow" }],
+    ["read inside", read("src/a.ts"), { plan: "allow", ask: "allow", "auto-edit": "allow", auto: "allow", full: "allow" }],
+    ["read outside", read("x", "/etc/hosts"), { plan: "ask", ask: "ask", "auto-edit": "ask", auto: "ask", full: "allow" }],
+    ["edit inside", edit("src/a.ts"), { plan: "deny", ask: "ask", "auto-edit": "allow", auto: "allow", full: "allow" }],
+    ["edit outside", edit("x", "/etc/hosts"), { plan: "deny", ask: "ask", "auto-edit": "ask", auto: "ask", full: "allow" }],
+    ["read-only command", bash("git status"), { plan: "allow", ask: "allow", "auto-edit": "allow", auto: "allow", full: "allow" }],
+    ["other command", bash("pnpm test"), { plan: "deny", ask: "ask", "auto-edit": "ask", auto: "ask", full: "allow" }],
   ];
   for (const [name, input, expected] of table) {
     for (const mode of Object.keys(expected) as PermissionMode[]) {

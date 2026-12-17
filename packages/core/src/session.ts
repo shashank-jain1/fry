@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { agentParts } from "./models/resolve.js";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +8,11 @@ import type { LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent, Tur
 import { type InstructionFile, loadInstructions } from "./instructions.js";
 import type { MemoryStore } from "./memory/store.js";
 import type { EventLog } from "./log.js";
-import { checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "./permissions.js";
+import { AGENT_TOOL, checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "./permissions.js";
+import { flaggedBecause, Guardian, GUARDIAN_MAX_BLOCKS, type GuardianContext } from "./guardian.js";
+import { isInside } from "./tools/files.js";
+import { createExecBackend } from "./exec/index.js";
+import type { ExecConfig } from "./exec/types.js";
 import { lastSnapshot, projectConversation, type SessionStats, sessionStats } from "./projection.js";
 import { SYSTEM_PROMPT } from "./prompt.js";
 import { type AgentDefinition, type HookOutcome, type HookPayload, type HookRunner, NO_HOOKS } from "./extensions/types.js";
@@ -109,6 +114,12 @@ export interface SessionOptions {
   memory?: MemoryStore;
   /** Extra tool services, such as scheduling jobs from a conversation (Phase 5 §7.4). */
   services?: Partial<ToolServices>;
+  /** Auto mode's reviewer (the `guardian` role); else smallModel, else the session's model (Phase 6 §2). */
+  guardianModel?: ModelInfo;
+  /** Set for a subagent: the parent's guardian context, given the task the parent wrote. */
+  guardianParent?: (delegatedTask: string) => GuardianContext;
+  /** Where shell commands run: locally (default), in a Docker container, or over SSH (Phase 6 §4). User config only. */
+  exec?: ExecConfig;
 }
 
 /** The parts of the checkpoint store the session uses. */
@@ -138,11 +149,13 @@ type Listener = (event: SessionEvent) => void;
 
 interface Decision {
   allow: boolean;
-  by: "mode" | "rule" | "user" | "floor" | "hook";
+  by: "mode" | "rule" | "user" | "floor" | "hook" | "guardian";
   rule?: string;
   reason?: string;
   feedback?: string;
   interrupted?: boolean;
+  /** Auto mode: what the guardian said, logged with the decision. */
+  review?: Omit<Extract<LoggedEventData, { type: "permission.reviewed" }>, "type" | "callId" | "name">;
 }
 
 interface CallOutcome {
@@ -205,6 +218,10 @@ export class Session {
   private reportedJobs = new Set<string>();
   private jobTimer: NodeJS.Timeout | undefined;
   private budgetWarned = false;
+  /** Auto mode: actions the guardian allowed (exact), and blocks in a row this turn. */
+  private readonly guardianMemo = new Set<string>();
+  private guardianBlocks = 0;
+  private guardianBlockNotice = false;
   private reportedScans = new Set<string>();
   /** SOUL.md, read once: the system prompt stays the same for the whole session. */
   private readonly soul: string | undefined;
@@ -232,7 +249,15 @@ export class Session {
       transcript: (sessionId) => this.transcriptOf(sessionId),
       ...(opts.subagent ? {} : { runSubagent: (req: SubagentRequest, ctx: ToolContext) => this.runSubagent(req, ctx) }),
     };
-    if (opts.sandbox && opts.sandbox.enabled !== false) {
+    const exec = createExecBackend(opts.exec, {
+      workspace: opts.cwd,
+      sessionId: id,
+      ...(process.env.XDG_RUNTIME_DIR ? { runDir: join(process.env.XDG_RUNTIME_DIR, "fry") } : {}),
+      notify: (text) => void this.record({ type: "notice", level: "info", text }),
+    });
+    if (exec) this.state.exec = exec;
+    // A container or remote host replaces the OS sandbox: bash never wraps those commands.
+    if (!exec && opts.sandbox && opts.sandbox.enabled !== false) {
       const runtime = new SandboxRuntime(opts.sandbox, {
         workspace: opts.cwd,
         tmpDir: join(tmpdir(), `fry-${process.getuid?.() ?? "user"}`, `sandbox-${id}`),
@@ -340,10 +365,32 @@ export class Session {
     return this.permissionMode;
   }
 
+  private firstPrompt(): string {
+    for (const e of this.events()) if (e.type === "user.message") return e.text;
+    return "";
+  }
+
+  /** For a subagent's guardian: the user's own messages and todos, plus the task the agent wrote. */
+  guardianContextFor(delegatedTask: string): GuardianContext {
+    return { ...this.guardianContext(), delegatedTask };
+  }
+
+  /** Add a notice to the log, shown by every client. */
+  notice(level: "info" | "warning", text: string): void {
+    void this.record({ type: "notice", level, text });
+  }
+
   setMode(mode: PermissionMode): void {
     if (mode === this.permissionMode) return;
     this.permissionMode = mode;
     this.record({ type: "mode.changed", mode });
+    if (mode === "auto" && !this.guardianModel()) {
+      this.record({
+        type: "notice",
+        level: "info",
+        text: "Auto mode needs an API model to review actions, and this session has none (an agent backend cannot be the guardian). Fry will ask you instead. Set one with the guardian role, e.g. \"roles\": { \"guardian\": \"haiku\" }.",
+      });
+    }
     // Calls waiting for approval are judged again: switching to full mode answers them.
     for (const [id, entry] of this.approvals) {
       const verdict = checkPermission(entry.input, mode, this.effectiveRules());
@@ -588,6 +635,9 @@ export class Session {
       }
       if (submitted.context) hookContext.push(submitted.context);
     }
+    // Auto mode: blocks in a row are counted per turn.
+    this.guardianBlocks = 0;
+    this.guardianBlockNotice = false;
     await this.checkpointChain;
     await this.checkpoint("before turn");
     this.record({ type: "user.message", text: hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text });
@@ -761,6 +811,9 @@ export class Session {
       const pending = outcomes.get(call.id) ?? this.startCall(call, scheduler, signal);
       const outcome = await pending;
       // Routine calls the mode allows are not worth an audit entry; denials, rules and people are.
+      if (outcome.decision?.review && !outcome.decision.interrupted) {
+        this.record({ type: "permission.reviewed", callId: call.id, name: call.name, ...outcome.decision.review });
+      }
       if (outcome.decision && !outcome.decision.interrupted && !(outcome.decision.allow && outcome.decision.by === "mode")) {
         const d = outcome.decision;
         this.record({
@@ -829,12 +882,18 @@ export class Session {
       subject: action.subject,
       paths: action.paths,
       root: this.opts.cwd,
-      ...(tool.kind === "exec" && !isMcp && !action.permission && this.sandboxActive() ? (action.escapesSandbox ? { escapesSandbox: true } : { sandboxed: true }) : {}),
+      ...(tool.kind === "exec" && !isMcp && !action.permission
+        ? this.state.exec
+          ? this.state.exec.sandboxed() ? { sandboxed: true } : {}
+          : this.sandboxActive() ? (action.escapesSandbox ? { escapesSandbox: true } : { sandboxed: true }) : {}
+        : {}),
     };
     const checked = checkPermission(input, this.permissionMode, this.effectiveRules());
     const fromVerdict = (verdict: typeof checked): Promise<Decision> =>
       verdict.decision === "ask"
-        ? this.requestApproval(call, tool, args, action, input, signal)
+        ? verdict.reviewable
+          ? this.guarded(tool.name, action.title, input, () => tool.preview?.(args, this.state), signal, (note) => this.requestApproval(call, tool, args, action, input, signal, note))
+          : this.requestApproval(call, tool, args, action, input, signal)
         : Promise.resolve({
             allow: verdict.decision === "allow",
             by: verdict.by,
@@ -902,6 +961,88 @@ export class Session {
     return notes.length > 0 ? notes.map((t) => `[hook] ${t.trim()}`).join("\n") : undefined;
   }
 
+  /** The guardian's model, or undefined when auto mode has nobody to ask but the user. */
+  private guardianModel(): ModelInfo | undefined {
+    const model = this.opts.guardianModel ?? this.opts.smallModel ?? this.modelInfo;
+    return model.provider === "agent" ? undefined : model;
+  }
+
+  /**
+   * Auto mode (Phase 6 §2): the guardian reviews a call that would otherwise ask. Allow and
+   * deny settle it; "ask", a failure, or too many blocks in a row go to the user via `ask`.
+   */
+  private async guarded(
+    name: string,
+    title: string,
+    input: PermissionInput,
+    preview: () => Promise<string | undefined> | string | undefined,
+    signal: AbortSignal,
+    ask: (note?: string) => Promise<Decision>,
+  ): Promise<Decision> {
+    const model = this.guardianModel();
+    if (!model) return ask();
+    let detail: string | undefined;
+    try {
+      detail = (await preview()) ?? undefined;
+    } catch {
+      detail = undefined;
+    }
+    // What the guardian reads goes through the same redaction as tool output.
+    if (detail) detail = this.redactor.redact(detail);
+    // The memo remembers the whole action: an agent's command, a write's content, a fetch's URL.
+    const key = createHash("sha256").update([name, title, input.subject, input.command ?? "", ...input.paths, detail ?? ""].join("\u0000")).digest("hex");
+    const base = { model: modelRef(model), ms: 0, risk: "low" as const };
+    if (this.guardianMemo.has(key)) {
+      return { allow: true, by: "guardian", reason: "allowed by the guardian earlier in this session", review: { ...base, decision: "allow", reason: "allowed earlier in this session", skipped: "memo" } };
+    }
+    if (this.guardianBlocks >= GUARDIAN_MAX_BLOCKS) {
+      if (!this.guardianBlockNotice) {
+        this.guardianBlockNotice = true;
+        this.record({ type: "notice", level: "warning", text: `The guardian blocked ${GUARDIAN_MAX_BLOCKS} actions in a row, so Fry asks you instead for the rest of this turn.` });
+      }
+      const decision = await ask();
+      return { ...decision, review: { ...base, risk: "medium", decision: "ask", reason: `${GUARDIAN_MAX_BLOCKS} blocks in a row`, skipped: "blocks" } };
+    }
+    const outside = input.paths.some((p) => !isInside(input.root, p));
+    const result = await new Guardian(this.opts.provider, model).review(
+      { tool: name, title, input, ...(detail ? { detail } : {}), flagged: flaggedBecause(input, outside) },
+      this.guardianContext(),
+      this.id,
+      signal,
+    );
+    if (signal.aborted) return { allow: false, by: "user", interrupted: true };
+    const review: NonNullable<Decision["review"]> = {
+      decision: result.decision,
+      reason: result.reason,
+      risk: result.risk,
+      model: result.model,
+      ms: result.ms,
+      ...(result.usage ? { usage: result.usage } : {}),
+      ...(result.error ? { error: result.error } : {}),
+    };
+    if (result.decision === "allow") {
+      this.guardianBlocks = 0;
+      this.guardianMemo.add(key);
+      return { allow: true, by: "guardian", reason: result.reason, review };
+    }
+    if (result.decision === "deny") {
+      this.guardianBlocks++;
+      return { allow: false, by: "guardian", reason: `The guardian blocked this: ${result.reason} Do something else, or ask the user.`, review };
+    }
+    const decision = await ask(result.error ? `The guardian could not decide (${result.error}).` : `The guardian is unsure: ${result.reason}`);
+    return { ...decision, review };
+  }
+
+  /** What the guardian is told about the user's request: the last user messages and the todo list. */
+  private guardianContext(): GuardianContext {
+    // A subagent's "user" messages are its parent's words: the guardian sees the real user's.
+    if (this.opts.guardianParent) return this.opts.guardianParent(this.firstPrompt());
+    const userMessages = visibleEvents(this.events())
+      .flatMap((e) => (e.type === "user.message" ? [e.text] : []))
+      .slice(-3);
+    return { userMessages, ...(this.state.todos.length ? { todos: this.state.todos.map((t) => ({ content: t.content, status: t.status })) } : {}) };
+  }
+
   private async requestApproval(
     call: ToolCallPart,
     tool: AnyTool,
@@ -909,6 +1050,7 @@ export class Session {
     action: ReturnType<AnyTool["describe"]>,
     input: PermissionInput,
     signal: AbortSignal,
+    note?: string,
   ): Promise<Decision> {
     let detail: string | undefined;
     try {
@@ -923,6 +1065,7 @@ export class Session {
       title: action.title,
       ...(detail ? { detail } : {}),
       suggestedRule: suggestRule(tool.name, tool.kind, action.subject),
+      ...(note ? { review: note } : {}),
     };
     return new Promise<Decision>((resolve) => {
       const onAbort = () => this.settleApproval(call.id, { allow: false, by: "user", interrupted: true });
@@ -1493,6 +1636,7 @@ export class Session {
       subagent: { parentId, agent: req.agent, ...(forkUpto !== undefined ? { forkUpto } : {}) },
       ...(remaining !== undefined ? { budget: { usd: remaining } } : {}),
       jobPollMs: 0,
+      guardianParent: (task) => this.guardianContextFor(task),
     });
     const label = req.agent;
     const unsubscribe = child.subscribe((event) => {
@@ -1616,8 +1760,15 @@ export class Session {
     };
   }
 
-  /** Wait for the user's answer to an agent's request, through the same path as Fry's own tools. */
+  /** Wait for the user's answer to an agent's request, through the same path as Fry's own tools; in auto mode the guardian looks first. */
   private awaitAgentApproval(request: PermissionRequest, input: PermissionInput, signal: AbortSignal): Promise<Decision> {
+    if (checkPermission(input, this.permissionMode, this.effectiveRules()).reviewable) {
+      return this.guarded(AGENT_TOOL, request.title, input, () => request.detail, signal, (note) => this.awaitUserForAgent(note ? { ...request, review: note } : request, input, signal));
+    }
+    return this.awaitUserForAgent(request, input, signal);
+  }
+
+  private awaitUserForAgent(request: PermissionRequest, input: PermissionInput, signal: AbortSignal): Promise<Decision> {
     if (signal.aborted) return Promise.resolve({ allow: false, by: "user", interrupted: true });
     return new Promise<Decision>((resolve) => {
       const onAbort = () => this.settleApproval(request.callId, { allow: false, by: "user", interrupted: true });
@@ -1644,6 +1795,7 @@ export class Session {
     this.abort();
     if (this.jobTimer) clearInterval(this.jobTimer);
     void this.sandbox?.stop();
+    void this.state.exec?.close();
     this.precompute?.controller.abort();
     for (const job of this.state.jobs.values()) {
       if (job.exitCode === undefined) job.kill();
@@ -1671,7 +1823,7 @@ function hookFeedbackBlock(event: string, text: string): string {
   return `<hook-feedback event="${event}">\n${text.trim()}\n</hook-feedback>`;
 }
 
-const MODE_ORDER: PermissionMode[] = ["plan", "ask", "auto-edit", "full"];
+const MODE_ORDER: PermissionMode[] = ["plan", "ask", "auto-edit", "auto", "full"];
 
 /** The narrower of two permission modes. */
 export function narrowerMode(a: PermissionMode, b: PermissionMode): PermissionMode {

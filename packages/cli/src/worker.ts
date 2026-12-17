@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import {
+  ConfigWatch,
   type AgentBackendHost,
   type ModelProvider,
   builtinTools,
@@ -24,7 +25,7 @@ import {
 } from "@fry/core";
 import type { AuthStore } from "./auth.js";
 import { loadConfig, withProjectSettings } from "./config.js";
-import { loadExtensions } from "./extensions.js";
+import { loadExtensions, projectRoot } from "./extensions.js";
 import type { WorkflowContext } from "./workflows.js";
 
 /**
@@ -55,6 +56,8 @@ export interface OpenRequest {
   /** Permission mode; the folder's configured mode (or ask) when absent. */
   mode?: PermissionMode;
   resumeId?: string;
+  /** "none": the session neither sees nor saves the user's memory (chats of people other than the owner). */
+  memory?: "none";
   /** Appended to the system prompt: a chat platform's note, or a scheduled run's (Phase 5 §4). */
   systemPromptAppend?: string;
   /** Tool services for this session; `jobs` also adds the schedule tool (Phase 5 §7.4). */
@@ -77,6 +80,8 @@ export interface WorkerHostOptions {
   agentBackends?: AgentBackendHost;
   /** The summariser role's model, for compaction. */
   summariserModel?: ModelInfo;
+  /** The guardian role's model, for auto mode. */
+  guardianModel?: ModelInfo;
   /** The model sessions use when a request names none. */
   model: ModelInfo;
   effort?: Effort;
@@ -119,6 +124,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
     const effort = opts.effort ?? config.effort;
     const mode = opts.mode ?? config.mode;
     const base: Omit<SessionOptions, "model"> = {
+      ...(config.exec && config.exec.backend && config.exec.backend !== "local" ? { exec: config.exec } : {}),
       log: opts.log,
       provider: opts.provider,
       cwd,
@@ -135,9 +141,10 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       ...(config.budget ? { budget: config.budget } : {}),
       ...(smallModel ? { smallModel } : {}),
       ...(opts.summariserModel ? { summariserModel: opts.summariserModel } : {}),
+      ...(opts.guardianModel ? { guardianModel: opts.guardianModel } : {}),
       ...(opts.agentBackends ? { agentBackends: opts.agentBackends } : {}),
       ...(checkpoints ? { checkpoints } : {}),
-      ...(sandbox ? { sandbox, secretFiles: [opts.auth.path] } : {}),
+      ...(sandbox ? { sandbox, secretFiles: [opts.auth.path, join(opts.paths.config, "config.json"), join(opts.paths.config, "trusted.json")] } : {}),
       tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: true }),
       memory: new MemoryStore({ configDir: opts.paths.config, dataDir: opts.paths.data, cwd }),
       ...(ext.agents.length > 0 ? { agents: ext.agents } : {}),
@@ -160,15 +167,16 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
     async open(request) {
       const model = resolveModel(request.model);
       if (!(await opts.provider.isConfigured(model))) throw new Error(`${model.provider}/${model.id} needs an API key for ${model.provider}.`);
-      const { base, ext } = await prepare(request.cwd, request.mcpServers);
+      const { base, ext, trusted } = await prepare(request.cwd, request.mcpServers);
+      const { memory: _memory, ...withoutMemory } = base;
       const options: SessionOptions = {
-        ...base,
+        ...(request.memory === "none" ? withoutMemory : base),
         model,
         ...(request.mode ? { mode: request.mode } : {}),
         ...(request.systemPromptAppend ? { systemPromptAppend: request.systemPromptAppend } : {}),
         ...(request.services ? { services: request.services } : {}),
         ...(request.budget ? { budget: request.budget } : {}),
-        ...(request.services?.jobs ? { tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: true, schedule: true }) } : {}),
+        ...(request.services?.jobs || request.memory === "none" ? { tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: request.memory !== "none", ...(request.services?.jobs ? { schedule: true } : {}) }) } : {}),
       };
       let session: Session;
       try {
@@ -176,6 +184,13 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       } catch (error) {
         await ext.mcp?.close();
         throw error;
+      }
+      // Files that start programs, changed by this session, wait for `fry trust` next time.
+      if (trusted) {
+        const watch = new ConfigWatch(opts.paths.config, projectRoot(request.cwd));
+        session.subscribe((e) => {
+          if (e.type === "turn.ended" && watch.record().length > 0) session.notice("warning", "This turn changed project files that can start programs (hooks, MCP servers or scripts). They will not load again until you read them and run `fry trust` on the computer.");
+        });
       }
       return {
         session,

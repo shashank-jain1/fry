@@ -1,5 +1,5 @@
 /** Environment variables whose values are secrets. */
-const SECRET_ENV = /(_API_KEY|_TOKEN|_SECRET|_PASSWORD|_ACCESS_KEY|^GH_TOKEN|^GITHUB_TOKEN)$/;
+const SECRET_ENV = /(^|_)(API_?KEY|KEY|TOKEN|SECRET|SECRET_KEY|PASSWORD|PASSWD|PASS|ACCESS_KEY|PAT|DSN|CREDENTIALS?)$|^(DATABASE|REDIS|MONGO(DB)?|POSTGRES|MYSQL|AMQP)_URL$/i;
 
 /** Common key formats, matched even when the key did not come from the environment. */
 const KEY_PATTERNS: RegExp[] = [
@@ -7,9 +7,16 @@ const KEY_PATTERNS: RegExp[] = [
   /sk-(proj-)?[A-Za-z0-9_-]{32,}/g, // OpenAI
   /AIza[0-9A-Za-z_-]{35}/g, // Google
   /gh[pousr]_[A-Za-z0-9]{36,}/g, // GitHub
+  /github_pat_[A-Za-z0-9_]{40,}/g, // GitHub fine-grained
+  /glpat-[A-Za-z0-9_-]{20,}/g, // GitLab
+  /\bnpm_[A-Za-z0-9]{36}\b/g, // npm
+  /\b[sr]k_(live|test)_[A-Za-z0-9]{20,}/g, // Stripe
+  /xapp-[A-Za-z0-9-]{10,}/g, // Slack app
+  /\bhf_[A-Za-z0-9]{30,}/g, // Hugging Face
+  /\b(aws_secret_access_key|aws_session_token)\s*[=:]\s*\S+/gi, // AWS credentials file lines
   /xox[abpr]-[A-Za-z0-9-]{10,}/g, // Slack
   /AKIA[0-9A-Z]{16}/g, // AWS access key id
-  /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/g, // Telegram bot token
+  /\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b/g, // Telegram bot token
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
 ];
 

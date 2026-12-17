@@ -1,0 +1,1 @@
+{ "id": "implement-slugify", "title": "Implement a function from its doc comment", "prompt": "Implement slugify in slug.mjs exactly as its doc comment describes.", "check": "node check/check.mjs", "timeoutSec": 300, "tags": ["feature"] }

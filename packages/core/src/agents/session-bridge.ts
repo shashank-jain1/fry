@@ -18,7 +18,7 @@ import type { AgentBackendHost, AgentBackendSession, AgentPermissionOption, Agen
 /** What the bridge decides about a permission request, in the session's terms. */
 export interface BridgeDecision {
   allow: boolean;
-  by: "mode" | "rule" | "user" | "floor" | "hook";
+  by: "mode" | "rule" | "user" | "floor" | "hook" | "guardian";
   rule?: string;
   reason?: string;
   feedback?: string;
@@ -46,7 +46,9 @@ export interface AgentBridgeHost {
 
 /** ACP tool kind → the Fry kind its permission is judged as. */
 export function fryKindOf(acpKind: string): "read" | "write" | "exec" {
-  if (acpKind === "read" || acpKind === "search" || acpKind === "think" || acpKind === "fetch") return "read";
+  // A fetch reaches the network with whatever the URL carries, so it is asked like a command
+  // (Fry's own web_fetch asks per domain), never allowed as a read.
+  if (acpKind === "read" || acpKind === "search" || acpKind === "think") return "read";
   if (acpKind === "edit" || acpKind === "delete" || acpKind === "move") return "write";
   return "exec";
 }

@@ -69,7 +69,7 @@ describe("resolvePolicy", () => {
       expect(policy.denyRead).toContain(join(home, p));
     }
     expect(policy.denyRead).toContain(keyFile);
-    expect(policy.readOnly).toEqual([join(workspace, ".git", "hooks"), join(workspace, ".fry")]);
+    expect(policy.readOnly).toEqual([join(workspace, ".git", "hooks"), join(workspace, ".git", "config"), join(workspace, ".fry")]);
   });
 
   it("adds the user's settings, expanding ~ and relative paths", () => {
@@ -112,12 +112,16 @@ describe("resolvePolicy", () => {
     const main = join(base, "main");
     mkdirSync(join(main, ".git", "worktrees", "ws", "x"), { recursive: true });
     mkdirSync(join(main, ".git", "hooks"));
+    // A real git folder: anything else named by a .git file is refused.
+    mkdirSync(join(main, ".git", "objects"));
+    writeFileSync(join(main, ".git", "HEAD"), "ref: refs/heads/main\n");
     rmSync(join(workspace, ".git"), { recursive: true });
     writeFileSync(join(workspace, ".git"), `gitdir: ${join(main, ".git", "worktrees", "ws")}\n`);
     writeFileSync(join(main, ".git", "worktrees", "ws", "commondir"), "../..\n");
     const policy = policyFor();
     expect(policy.write).toEqual([join(main, ".git")]);
     expect(policy.readOnly).toContain(join(main, ".git", "hooks"));
+    expect(policy.readOnly).toContain(join(main, ".git", "config"));
     expect(policyFor({}, { readOnlyWorkspace: true }).write).toEqual([]);
   });
 });

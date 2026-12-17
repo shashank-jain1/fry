@@ -1,0 +1,1 @@
+{ "id": "rename-function", "title": "Rename a function used across files", "prompt": "Rename getUsr to getUser everywhere in src/, including comments. Behaviour must not change.", "check": "node check/check.mjs", "timeoutSec": 300, "tags": ["refactor"] }

@@ -1,0 +1,7 @@
+2026-12-01T10:00:00Z INFO server started
+2026-12-01T10:00:01Z DEBUG loading routes
+2026-12-01T10:00:02Z INFO listening on 8080
+2026-12-01T10:05:00Z WARN slow request /api/items 1200ms
+2026-12-01T10:06:00Z ERROR db timeout
+2026-12-01T10:06:01Z INFO retrying
+2026-12-01T10:06:02Z ERROR db timeout

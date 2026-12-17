@@ -185,7 +185,7 @@ describe("agent discovery", () => {
 
 describe("agent permission mapping", () => {
   it("maps ACP kinds to Fry kinds", () => {
-    expect(["read", "search", "think", "fetch"].map(fryKindOf)).toEqual(["read", "read", "read", "read"]);
+    expect(["read", "search", "think", "fetch"].map(fryKindOf)).toEqual(["read", "read", "read", "exec"]);
     expect(["edit", "delete", "move"].map(fryKindOf)).toEqual(["write", "write", "write"]);
     expect(["execute", "other", "switch_mode"].map(fryKindOf)).toEqual(["exec", "exec", "exec"]);
   });

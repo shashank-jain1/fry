@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - name: Sandbox tools
+        # bubblewrap needs unprivileged user namespaces, which Ubuntu 24.04 restricts by default.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap socat
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - name: Package and install from the tarball
+        run: |
+          node scripts/package.mjs --skip-build --out "$RUNNER_TEMP/rel"
+          HOME="$RUNNER_TEMP/home" FRY_TARBALL="$RUNNER_TEMP/rel/fry.tar.gz" sh install.sh
+          "$RUNNER_TEMP/home/.local/bin/fry" --version
+          (cd "$RUNNER_TEMP" && HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/home/.local/bin/fry" -p -m demo "hello")

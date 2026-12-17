@@ -36,7 +36,7 @@ export const scheduleTool: Tool<Args> = {
       when: { type: "string", description: "When to run, in words or as a cron expression" },
       prompt: { type: "string", description: "What each run should do" },
       name: { type: "string", description: "A short name for the job" },
-      mode: { type: "string", enum: ["plan", "ask", "auto-edit", "full"], description: "Permission mode for runs; default plan" },
+      mode: { type: "string", enum: ["plan", "ask", "auto-edit", "auto", "full"], description: "Permission mode for runs; default plan" },
       budget_usd: { type: "number", description: "Most a run may spend, in US dollars" },
       report_always: { type: "boolean", description: "Always send the reply, even when there is nothing new" },
       id: { type: "string", description: "The job for remove, pause and resume" },
@@ -48,12 +48,16 @@ export const scheduleTool: Tool<Args> = {
       return { subject: `create ${args.when ?? ""}`, paths: [], title: `Schedule "${args.name ?? args.prompt?.slice(0, 60) ?? "a job"}" ${args.when ?? ""} (${args.mode ?? "plan"} mode)`, permission: "exec" };
     }
     if (args.action === "resume") return { subject: `resume ${args.id ?? ""}`, paths: [], title: `Resume scheduled job ${args.id ?? ""}`, permission: "exec" };
-    return { subject: `${args.action} ${args.id ?? ""}`.trim(), paths: [], title: args.action === "list" ? "List scheduled jobs" : `${args.action[0]!.toUpperCase()}${args.action.slice(1)} scheduled job ${args.id ?? ""}`, permission: "meta" };
+    if (args.action === "list") return { subject: "list", paths: [], title: "List scheduled jobs", permission: "meta" };
+    // Removing or pausing a job changes what runs later, so it is asked like creating one.
+    return { subject: `${args.action} ${args.id ?? ""}`.trim(), paths: [], title: `${args.action[0]!.toUpperCase()}${args.action.slice(1)} scheduled job ${args.id ?? ""}`, permission: "exec" };
   },
   async execute(args, ctx) {
     const jobs = ctx.state.services?.jobs;
     if (!jobs) throw new ToolError("Scheduling is not available in this session.");
     const { store, defaults } = jobs;
+    const sameDelivery = (a: typeof defaults.deliver, b: typeof defaults.deliver) => (a === "local" || b === "local" ? a === b : a.platform === b.platform && a.chatId === b.chatId);
+    const visible = (j: { deliver: typeof defaults.deliver }) => defaults.scope !== "own" || sameDelivery(j.deliver, defaults.deliver);
     try {
       switch (args.action) {
         case "create": {
@@ -66,7 +70,7 @@ export const scheduleTool: Tool<Args> = {
             deliver: defaults.deliver,
             cwd: defaults.cwd,
             ...(defaults.model ? { model: defaults.model } : {}),
-            ...(args.mode ? { mode: args.mode } : {}),
+            ...(args.mode ? { mode: clampMode(args.mode, defaults.maxMode) } : {}),
             ...(args.budget_usd !== undefined ? { budget: { usd: Math.min(Math.max(args.budget_usd, 0.01), 20) } } : {}),
             silent: !args.report_always,
             createdBy: defaults.createdBy,
@@ -75,7 +79,7 @@ export const scheduleTool: Tool<Args> = {
           return { content: `Scheduled ${job.id}: ${describeJob(job)}.${note}`, details: { job } };
         }
         case "list": {
-          const all = store.list();
+          const all = store.list().filter(visible);
           if (all.length === 0) return { content: "No scheduled jobs." };
           return { content: all.map((j) => `${j.id} · ${describeJob(j)}${j.lastStatus ? ` · last: ${j.lastStatus}` : ""}`).join("\n") };
         }
@@ -83,6 +87,8 @@ export const scheduleTool: Tool<Args> = {
         case "pause":
         case "resume": {
           if (!args.id) throw new ToolError(`${args.action} needs id.`);
+          const target = store.list().find((j) => j.id === args.id || j.id.endsWith(args.id!));
+          if (target && !visible(target)) throw new ToolError(`No job ${args.id} here.`);
           if (args.action === "remove") return { content: `Removed ${store.remove(args.id).name}.` };
           const job = store.setEnabled(args.id, args.action === "resume");
           return { content: `${args.action === "resume" ? "Resumed" : "Paused"}: ${describeJob(job)}.` };
@@ -96,3 +102,11 @@ export const scheduleTool: Tool<Args> = {
     }
   },
 };
+
+const MODE_RANK: Record<string, number> = { plan: 0, ask: 1, "auto-edit": 2, auto: 3, full: 4 };
+
+/** The narrower of two modes; `auto` and `ask` both sit below `full`. */
+export function clampMode<M extends string>(mode: M, max: M | undefined): M {
+  if (!max) return mode;
+  return (MODE_RANK[mode] ?? 0) > (MODE_RANK[max] ?? 0) ? max : mode;
+}

@@ -46,7 +46,8 @@ const GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat", PAGER: "cat", LC_A
 /** Run git with an argument list; resolves with stdout, rejects with a GitError carrying stderr. */
 export function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, env: { ...process.env, ...GIT_ENV }, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+    // A repository's own config must not run programs through Fry (core.fsmonitor runs on status).
+    execFile("git", ["-c", "core.fsmonitor=false", ...args], { cwd, env: { ...process.env, ...GIT_ENV }, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         const text = [stdout, stderr].filter((t) => t?.trim()).join("\n").trim() || error.message;
         reject(new GitError(`git ${args[0]} failed: ${text.split("\n").slice(-3).join(" ")}`, text));

@@ -1,0 +1,12 @@
+import assert from "node:assert/strict";
+const { slugify } = await import(new URL("../slug.mjs", import.meta.url));
+assert.equal(slugify("Hello, World!"), "hello-world");
+assert.equal(slugify("Crème Brûlée"), "creme-brulee");
+assert.equal(slugify("  --Already--slugged--  "), "already-slugged");
+assert.equal(slugify("!!!"), "untitled");
+assert.equal(slugify(""), "untitled");
+assert.equal(slugify("one two three four", 9), "one-two");
+assert.equal(slugify("abcdefghij", 5), "abcde");
+const long = slugify("a".repeat(30) + " " + "b".repeat(40));
+assert.ok(long.length <= 60 && !long.endsWith("-"), long);
+console.log("ok");

@@ -1,3 +1,4 @@
+import { changedBySession } from "../trust.js";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { BUILTIN_WORKFLOWS } from "./builtin.js";
@@ -67,6 +68,10 @@ export function findWorkflows(opts: FindOptions): WorkflowListing {
       if (file.endsWith(".mjs")) {
         if (scope === "project" && !opts.trusted) {
           skipped.push({ source, reason: "script workflows in a project run only in a trusted folder (fry trust)" });
+          continue;
+        }
+        if (scope === "project" && changedBySession(opts.configDir, source)) {
+          skipped.push({ source, reason: "a Fry session changed this script; read it, then run `fry trust` to accept it" });
           continue;
         }
         const description = scriptDescription(source);

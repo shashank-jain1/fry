@@ -20,6 +20,8 @@ export interface PickerOptions {
 export class Picker implements Component {
   onSelect?: (item: SelectItem) => void;
   onCancel?: () => void;
+  /** The highlighted item changed (arrow keys or filtering): the /theme picker previews it. */
+  onHighlight?: (item: SelectItem) => void;
   private list: SelectList;
   private filter = "";
   private readonly maxVisible: number;
@@ -39,6 +41,7 @@ export class Picker implements Component {
     const list = new SelectList(items, this.maxVisible, this.theme.selectList(), { minPrimaryColumnWidth: 18, maxPrimaryColumnWidth: 42 });
     list.onSelect = (item) => this.onSelect?.(item);
     list.onCancel = () => this.onCancel?.();
+    list.onSelectionChange = (item) => this.onHighlight?.(item);
     return list;
   }
 
@@ -51,6 +54,8 @@ export class Picker implements Component {
     });
     this.list = this.makeList(shown);
     this.shown = shown.length;
+    const first = this.list.getSelectedItem();
+    if (first) this.onHighlight?.(first);
   }
 
   private shown = -1;

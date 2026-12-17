@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CwdMarkerFilter, cwdScript, type ExecBackend, type ExecLaunch } from "../exec/types.js";
 import { type BackgroundJob, type ShellSandbox, type Tool, type ToolContext, ToolError, type ToolOutput } from "./types.js";
 
 interface Args {
@@ -40,7 +41,9 @@ export const bashTool: Tool<Args> = {
     },
     required: ["command"],
   },
-  describe(args) {
+  describe(args, state) {
+    // A Docker or ssh backend replaces the OS sandbox, so there is nothing to step out of.
+    if (state?.exec) return { subject: args.command, paths: [], title: `$ ${args.command}` };
     if (args.unsandboxed) return { subject: args.command, paths: [], title: `$ ${args.command}  (outside the sandbox)`, escapesSandbox: true };
     return { subject: args.command, paths: [], title: `$ ${args.command}` };
   },
@@ -51,6 +54,10 @@ export const bashTool: Tool<Args> = {
     if (!isDirectory(cwd)) {
       note = `${cwd} no longer exists; ran in ${state.root}.`;
       cwd = state.shellCwd = state.root;
+    }
+    if (state.exec) {
+      if (args.background) return startBackgroundExec(args.command, cwd, ctx, state.exec);
+      return runForegroundExec(args, cwd, ctx, note, state.exec);
     }
     const sandbox = !args.unsandboxed && state.sandbox?.active() ? state.sandbox : undefined;
     if (args.background) return startBackground(args.command, cwd, ctx, sandbox);
@@ -215,6 +222,164 @@ async function startBackground(command: string, cwd: string, ctx: ToolContext, s
       ? `Started background job ${id} in its own sandbox. Output goes to ${logPath}; read it with read. You will be told when it ends. Later commands cannot signal it or reach its ports; it stops when the session ends.`
       : `Started background job ${id} (pid ${pid}). Output goes to ${logPath}. Read it with read or tail; stop it with kill -- -${pid}.`,
     details: { command, exitCode: null, timedOut: false, interrupted: false, cwd, background: true, jobId: id, logPath },
+  };
+}
+
+/** Runs `before` and `launch` on a backend; its failures reach the model as a plain message. */
+async function prepareExec(exec: ExecBackend, script: string, cwd: string, background: boolean): Promise<{ launch: ExecLaunch; notes: string[] }> {
+  try {
+    const notes = await exec.before();
+    const launch = await exec.launch(script, cwd, { env: SHELL_ENV, background });
+    return { launch, notes };
+  } catch (error) {
+    throw new ToolError((error as Error).message);
+  }
+}
+
+/** Stop a backend command: where it really runs first, then the local docker/ssh client. */
+function stopExec(launch: ExecLaunch, pid: number | undefined): void {
+  void launch.kill("TERM").finally(() => killGroup(pid, "SIGTERM"));
+  setTimeout(() => {
+    void launch.kill("KILL").finally(() => killGroup(pid, "SIGKILL"));
+  }, KILL_GRACE_MS).unref();
+}
+
+/**
+ * The foreground path for a Docker or ssh backend. Like runForeground, but the shell's final
+ * directory comes back as a marker line on the client's stderr (see ExecBackend), stopping
+ * a command signals it where it runs, and the backend's hooks run before and after.
+ */
+async function runForegroundExec(args: Args, cwd: string, ctx: ToolContext, note: string | undefined, exec: ExecBackend): Promise<ToolOutput> {
+  const { state } = ctx;
+  const timeout = Math.min(Math.max(args.timeout ?? DEFAULT_TIMEOUT_S, 1), MAX_TIMEOUT_S);
+  const base = { command: args.command, cwd, timedOut: false, backend: exec.kind };
+  if (ctx.signal.aborted) {
+    return { content: "[interrupted]", isError: true, details: { ...base, exitCode: null, interrupted: true } };
+  }
+  const { launch, notes: before } = await prepareExec(exec, cwdScript(args.command), cwd, false);
+  let child: ChildProcess;
+  try {
+    child = spawn(launch.file, launch.args, { cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+  } catch (error) {
+    await launch.done();
+    throw new ToolError(`Could not start ${exec.kind}: ${(error as Error).message}`);
+  }
+
+  const capture = new Capture();
+  const onData = (chunk: string) => {
+    if (!chunk) return;
+    capture.add(chunk);
+    ctx.progress(stripAnsi(chunk));
+  };
+  const marker = new CwdMarkerFilter();
+  child.stdout?.setEncoding("utf8").on("data", onData);
+  child.stderr?.setEncoding("utf8").on("data", (chunk: string) => onData(marker.push(chunk)));
+
+  let timedOut = false;
+  let interrupted = false;
+  const timer = setTimeout(() => {
+    if (interrupted) return;
+    timedOut = true;
+    stopExec(launch, child.pid);
+  }, timeout * 1000);
+  const onAbort = () => {
+    if (timedOut) return;
+    interrupted = true;
+    stopExec(launch, child.pid);
+  };
+  ctx.signal.addEventListener("abort", onAbort, { once: true });
+
+  let exit: { code: number | null; signal: NodeJS.Signals | null };
+  try {
+    exit = await new Promise((done, fail) => {
+      let drain: NodeJS.Timeout | undefined;
+      child.on("error", fail);
+      child.on("close", (code, signal) => {
+        clearTimeout(drain);
+        done({ code, signal });
+      });
+      child.on("exit", (code, signal) => {
+        drain = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          done({ code, signal });
+        }, DRAIN_MS);
+      });
+    });
+  } catch (error) {
+    throw new ToolError(`Could not start ${exec.kind}: ${(error as Error).message}`);
+  } finally {
+    clearTimeout(timer);
+    ctx.signal.removeEventListener("abort", onAbort);
+    await launch.done();
+  }
+  onData(marker.flush());
+
+  const notes: string[] = note ? [note, ...before] : [...before];
+  notes.push(...(await exec.after()));
+  const moved = marker.cwd === undefined ? undefined : exec.localPath(marker.cwd);
+  if (moved && isDirectory(moved) && realpath(moved) !== realpath(cwd)) {
+    state.shellCwd = moved;
+    notes.push(`Working directory is now ${moved}.`);
+  }
+  if (timedOut) notes.push(`[timed out after ${timeout}s]`);
+  else if (interrupted) notes.push("[interrupted]");
+  else if (exit.code === null) notes.push(`[killed by ${exit.signal ?? "a signal"}]`);
+  else if (exit.code !== 0) notes.push(`[exit code ${exit.code}]`);
+
+  const output = cleanOutput(capture.text()) || "(no output)";
+  const fit = state.spill.fit(output, OUTPUT_LIMIT, `bash-${ctx.callId}`);
+  const content = notes.length > 0 ? `${fit.text}\n\n${notes.join("\n")}` : fit.text;
+  return {
+    content,
+    isError: timedOut || interrupted || exit.code !== 0,
+    details: { ...base, exitCode: exit.code, timedOut, interrupted, ...(fit.path ? { spilledPath: fit.path } : {}) },
+  };
+}
+
+/** The background path for a Docker or ssh backend: the job's pid is recorded where it runs, so kill stops it there. */
+async function startBackgroundExec(command: string, cwd: string, ctx: ToolContext, exec: ExecBackend): Promise<ToolOutput> {
+  const { state } = ctx;
+  let n = state.jobs.size + 1;
+  while (state.jobs.has(`job${n}`)) n++;
+  const id = `job${n}`;
+  const logPath = state.spill.save("", `job-${ctx.callId}`);
+  const { launch, notes } = await prepareExec(exec, command, cwd, true);
+  const fd = openSync(logPath, "a");
+  let child: ChildProcess;
+  try {
+    child = spawn(launch.file, launch.args, { cwd, env: launch.env, stdio: ["ignore", fd, fd], detached: true });
+  } catch (error) {
+    await launch.done();
+    throw new ToolError(`Could not start ${exec.kind}: ${(error as Error).message}`);
+  } finally {
+    closeSync(fd);
+  }
+  child.unref();
+  const pid = child.pid;
+  const job: BackgroundJob = {
+    id,
+    command,
+    logPath,
+    pid,
+    exitCode: undefined,
+    kill() {
+      stopExec(launch, pid);
+    },
+  };
+  child.on("exit", (code) => {
+    job.exitCode = code;
+    void launch.done();
+  });
+  child.on("error", () => {
+    job.exitCode = 127;
+    void launch.done();
+  });
+  state.jobs.set(id, job);
+  const text = `Started background job ${id} in ${exec.describe()}. Output goes to ${logPath}; read it with read. You will be told when it ends; it stops when the session ends.`;
+  return {
+    content: notes.length > 0 ? `${text}\n\n${notes.join("\n")}` : text,
+    details: { command, exitCode: null, timedOut: false, interrupted: false, cwd, background: true, jobId: id, logPath, backend: exec.kind },
   };
 }
 

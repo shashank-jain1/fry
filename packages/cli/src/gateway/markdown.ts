@@ -114,9 +114,10 @@ function inline(text: string): string {
     const body = /^ .*[^ ].* $/s.test(code) ? code.slice(1, -1) : code;
     return hold(`<code>${escapeHtml(body)}</code>`);
   });
-  s = s.replace(AUTOLINK, (_m, url: string) => hold(`<a href="${escapeAttr(url)}">${escapeHtml(url)}</a>`));
+  // A URL that spans a held piece (a code span) is not a link: the piece would land inside href.
+  s = s.replace(AUTOLINK, (m, url: string) => (url.includes(HOLD_OPEN) ? m : hold(`<a href="${escapeAttr(url)}">${escapeHtml(url)}</a>`)));
   s = s.replace(LINK, (m, bang: string, label: string, url: string) => {
-    if (!SAFE_URL.test(url)) return m;
+    if (!SAFE_URL.test(url) || url.includes(HOLD_OPEN)) return m;
     const shown = label.trim() || (bang ? "image" : url);
     return hold(`<a href="${escapeAttr(url)}">${rest(shown)}</a>`);
   });

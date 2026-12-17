@@ -30,8 +30,6 @@ import {
   type Component,
   Container,
   Editor,
-  Key,
-  matchesKey,
   type SelectItem,
   type Terminal,
   type TUI,
@@ -47,7 +45,10 @@ import { copyToClipboard } from "./clipboard.js";
 import { attachmentBlock, MODE_DESCRIPTIONS, modeBadge, type NoticeLevel, NoticeView, StatusBar, splitAttachments, WorkingIndicator } from "./components.js";
 import { Picker, SecretPrompt } from "./picker.js";
 import { formatCost, formatPercent, formatTokens, modelLabel, prettyModel, relativeTime, shortenPath } from "./format.js";
-import { Theme } from "./theme.js";
+import { Theme, type ThemeColors } from "./theme.js";
+import { type ThemeInfo, loadThemes, pickTheme } from "./themes.js";
+import { ACTIONS, type AppAction, type KeybindingsConfig, KeyMap, loadKeybindings, resolveKeybindings } from "./keybindings.js";
+import { StatusArea, type StatusLineConfig, type StatusLineInput, StatusLineRunner } from "./status-line.js";
 import { TodoPanel, todoLine } from "./todos.js";
 import { TranscriptBuilder } from "./transcript.js";
 import { WorkflowPanel } from "./workflow.js";
@@ -77,7 +78,19 @@ export interface ChatAppOptions {
   openSession: (id: string, model: ModelInfo) => Session;
   /** Shown under the banner, e.g. "no API key found: using the demo model". */
   notice?: string;
-  theme?: Theme;
+  /**
+   * The theme: a name from the config ("fry", "fry-light", "contrast", "plain" or one of the
+   * user's), or a Theme to draw with (tests). Unset means fry, or plain when NO_COLOR is set.
+   */
+  theme?: Theme | string;
+  /** Where the user's themes live: `<configDir>/themes`, one `<name>.json` each. */
+  themesDir?: string;
+  /** Called with the theme chosen in /theme, so the CLI can save it as "theme" in the config. */
+  saveTheme?: (name: string) => void;
+  /** App-level key bindings: the parsed keybindings.json, or its path. Unset means the defaults. */
+  keybindings?: KeybindingsConfig | string;
+  /** A command whose first line of output is drawn below (or instead of) the status line. */
+  statusLine?: StatusLineConfig;
   /** Keys that would approve a tool call are ignored this long after the prompt appears. */
   approvalDelayMs?: number;
   /** Prompt templates run as /name (from .fry/commands, .claude/commands and built-ins). */
@@ -96,6 +109,13 @@ export interface ChatAppOptions {
   hint?: string;
   /** Called when the user picks another model, so the CLI can remember it for next time. */
   onModelChange?: (ref: string) => void;
+  /**
+   * First run (Phase 6 §6.1): open a welcome picker built from what is really installed.
+   * `done` gets the chosen model ref, or undefined when the user kept the demo.
+   */
+  welcome?: { done: (ref: string | undefined) => void };
+  /** `/doctor`: the same checks as `fry doctor`, as text. */
+  doctor?: () => Promise<string>;
   /** Every agent Fry knows, installed or not, for /model. */
   agents?: () => AgentSpec[];
   /** Look at PATH again after an install, so a new agent shows up at once. */
@@ -151,7 +171,7 @@ const COMMANDS = [
   { name: "new", description: "Start a new session" },
   { name: "sessions", description: "Open a recent session" },
   { name: "usage", description: "Tokens, cache and cost for this session" },
-  { name: "mode", description: "Permission mode: ask, auto-edit, full, plan", argumentHint: "<mode>" },
+  { name: "mode", description: "Permission mode: ask, auto-edit, auto, full, plan", argumentHint: "<mode>" },
   { name: "todos", description: "Show the task list" },
   { name: "init", description: "Write an AGENTS.md describing this project" },
   { name: "thinking", description: "Show or hide the model's thinking" },
@@ -162,7 +182,10 @@ const COMMANDS = [
   { name: "agents", description: "Set up coding agents: install, sign in, choose one as the model" },
   { name: "memory", description: "What Fry remembers; /memory edit [user|memory|project|soul] opens a file" },
   { name: "remember", description: "Save something for future sessions: /remember <text>" },
+  { name: "doctor", description: "Check what works and what does not, with fixes" },
   { name: "gateway", description: "Chat with Fry from Telegram: connect a bot, approve people" },
+  { name: "theme", description: "Pick a colour theme, previewed as you move; /theme <name> sets one", argumentHint: "<name>" },
+  { name: "keys", description: "Every key binding, and where to change them" },
   { name: "exit", description: "Quit Fry" },
   ...CONTEXT_COMMANDS,
 ];
@@ -185,6 +208,14 @@ export class ChatApp {
   private readonly editor: Editor;
   private readonly approval: ApprovalPanel;
   private readonly status: StatusBar;
+  /** The built-in status line plus the user's status-line command, if any. */
+  private readonly statusArea: StatusArea;
+  private readonly statusRunner?: StatusLineRunner;
+  private readonly keymap: KeyMap;
+  /** Shown once the UI starts: bad theme files, key bindings that could not be used. */
+  private readonly startWarnings: string[] = [];
+  /** The theme to go back to when the /theme picker closes without a choice. */
+  private themePreview?: ThemeColors;
   private session: Session;
   private builder: TranscriptBuilder;
   private approvals: PermissionRequest[] = [];
@@ -201,7 +232,8 @@ export class ChatApp {
   constructor(opts: ChatAppOptions) {
     this.opts = opts;
     this.session = opts.session;
-    this.theme = opts.theme ?? new Theme();
+    this.theme = this.initialTheme(opts);
+    this.keymap = this.initialKeys(opts);
     this.tui = opts.fullscreen
       ? new TuiAltScreen(opts.terminal, false, undefined, {
           mouse: true,
@@ -215,6 +247,7 @@ export class ChatApp {
       model: this.modelText(),
       cwd: shortenPath(opts.cwd),
       session: shortId(this.session.id),
+      keys: { mode: this.keymap.label("app.cycleMode"), interrupt: this.keymap.label("app.interrupt"), quit: this.keymap.label("app.quit") },
       ...(opts.notice ? { notice: opts.notice } : {}),
       ...(opts.hint && this.session.model.provider === "demo" ? { hint: opts.hint } : {}),
     });
@@ -222,6 +255,8 @@ export class ChatApp {
     this.todos = new TodoPanel(this.theme);
     this.workflowPanel = new WorkflowPanel(this.theme);
     this.status = new StatusBar(this.theme);
+    this.statusRunner = this.initialStatusLine(opts);
+    this.statusArea = new StatusArea(this.status, this.statusRunner);
     this.builder = this.newBuilder();
     this.editor = new Editor(this.tui, {
       borderColor: (s) => this.theme.fg("faint", s),
@@ -242,7 +277,7 @@ export class ChatApp {
       this.tui.setLayoutRoot(
         new VStack([
           { component: new ScrollView(history, { follow: "end", primary: true, overscroll: "chain", scrollbar: "auto" }), basis: 0, grow: 1, minSize: 1 },
-          { component: new VStack([this.working, this.todos, this.workflowPanel, this.inputSlot, this.status]), basis: "auto", shrink: 1, minSize: 3 },
+          { component: new VStack([this.working, this.todos, this.workflowPanel, this.inputSlot, this.statusArea]), basis: "auto", shrink: 1, minSize: 3 },
         ]),
       );
     } else {
@@ -252,7 +287,7 @@ export class ChatApp {
       this.tui.addChild(this.todos);
       this.tui.addChild(this.workflowPanel);
       this.tui.addChild(this.inputSlot);
-      this.tui.addChild(this.status);
+      this.tui.addChild(this.statusArea);
     }
     this.tui.setFocus(this.editor);
     this.tui.addInputListener((data) => this.handleKey(data));
@@ -276,7 +311,9 @@ export class ChatApp {
   /** Start the UI. Resolves when the user quits. */
   run(): Promise<void> {
     this.attach(this.session);
+    for (const warning of this.startWarnings.splice(0)) this.notice("warning", warning);
     this.tui.start();
+    if (this.opts.welcome) void this.welcomePicker(this.opts.welcome.done);
     return new Promise((resolve) => {
       this.exit = resolve;
     });
@@ -334,6 +371,7 @@ export class ChatApp {
 
   stop(): void {
     this.workflow?.run.abort();
+    this.statusRunner?.stop();
     this.stopTicker();
     this.unsubscribe?.();
     this.session.close();
@@ -498,7 +536,7 @@ export class ChatApp {
   /** The terminal width, and how many transcript lines fit on screen above the live area. */
   private transcriptView(): { width: number; rows: number } {
     const { columns: width, rows } = this.tui.terminal;
-    const below = [this.working, this.todos, this.workflowPanel, this.inputSlot, this.status].reduce((n, c) => n + c.render(width).length, 0);
+    const below = [this.working, this.todos, this.workflowPanel, this.inputSlot, this.statusArea].reduce((n, c) => n + c.render(width).length, 0);
     return { width, rows: Math.max(0, rows - below) };
   }
 
@@ -542,6 +580,8 @@ export class ChatApp {
       cost: stats.total.cost,
       session: shortId(this.session.id),
     });
+    // Throttled: the command runs at most every 300 ms however often this is called.
+    this.statusRunner?.request();
   }
 
   private updateTodos(): void {
@@ -745,19 +785,20 @@ export class ChatApp {
   }
 
   private handleKey(data: string): { consume: boolean } | undefined {
+    const keys = this.keymap;
     if (this.panel && this.approvals.length === 0) {
       // ctrl+c closes a picker like esc does; a second and third press then quit as usual.
-      if (matchesKey(data, Key.ctrl("c"))) {
+      if (keys.matches(data, "app.quit")) {
         this.closePanel();
         return { consume: true };
       }
       return undefined;
     }
-    if (matchesKey(data, Key.shift("tab"))) {
+    if (keys.matches(data, "app.cycleMode")) {
       this.cycleMode();
       return { consume: true };
     }
-    if (matchesKey(data, Key.escape)) {
+    if (keys.matches(data, "app.interrupt")) {
       // With an approval on screen, esc belongs to the panel: it denies, or leaves the feedback input.
       if (this.approvals.length > 0) return undefined;
       if (this.session.busy || this.session.shellRunning) {
@@ -770,7 +811,7 @@ export class ChatApp {
       }
       return undefined;
     }
-    if (matchesKey(data, Key.ctrl("c"))) {
+    if (keys.matches(data, "app.quit")) {
       if (this.session.busy) {
         this.session.abort();
       } else if (this.editor.getText().length > 0) {
@@ -783,11 +824,175 @@ export class ChatApp {
       }
       return { consume: true };
     }
-    if (matchesKey(data, Key.ctrl("d")) && this.inputSlot.children[0] === this.editor && this.editor.getText().length === 0) {
+    if (keys.matches(data, "app.exit") && this.inputSlot.children[0] === this.editor && this.editor.getText().length === 0) {
       this.stop();
       return { consume: true };
     }
+    // Keys that open a picker or a list: only while the editor has the input.
+    if (this.approvals.length === 0) {
+      const run: [AppAction, () => void][] = [
+        ["app.modelPicker", () => void this.pickModel()],
+        ["app.sessions", () => this.pickSession()],
+        ["app.toggleThinking", () => this.toggleThinking()],
+        ["app.todos", () => this.showTodos()],
+      ];
+      for (const [action, fn] of run) {
+        if (!keys.matches(data, action)) continue;
+        fn();
+        return { consume: true };
+      }
+    }
     return undefined;
+  }
+
+  // ── themes, keys and the status-line command (Phase 6 §5) ───────
+
+  private initialTheme(opts: ChatAppOptions): Theme {
+    if (opts.theme instanceof Theme) {
+      if (opts.themesDir) this.startWarnings.push(...loadThemes(opts.themesDir).warnings);
+      return opts.theme;
+    }
+    const { themes, warnings } = loadThemes(opts.themesDir);
+    this.startWarnings.push(...warnings);
+    const picked = pickTheme(themes, opts.theme);
+    if (picked.warning) this.startWarnings.push(picked.warning);
+    return new Theme(picked.theme.palette, undefined, { name: picked.theme.name, ...(picked.theme.colorless ? { colorless: true } : {}) });
+  }
+
+  private initialKeys(opts: ChatAppOptions): KeyMap {
+    let config: KeybindingsConfig = {};
+    let source = "keybindings.json";
+    if (typeof opts.keybindings === "string") {
+      const loaded = loadKeybindings(opts.keybindings);
+      this.startWarnings.push(...loaded.warnings);
+      config = loaded.config;
+      source = opts.keybindings;
+    } else if (opts.keybindings) {
+      config = opts.keybindings;
+    }
+    const resolved = resolveKeybindings(config, source);
+    this.startWarnings.push(...resolved.warnings);
+    const keymap = new KeyMap(resolved);
+    keymap.installScrollKeys();
+    return keymap;
+  }
+
+  private initialStatusLine(opts: ChatAppOptions): StatusLineRunner | undefined {
+    const config = opts.statusLine;
+    if (!config) return undefined;
+    if (typeof config.command !== "string" || !config.command.trim()) {
+      this.startWarnings.push('statusLine needs a "command" to run; it is ignored.');
+      return undefined;
+    }
+    let position = config.position ?? "below";
+    if (position !== "below" && position !== "replace") {
+      this.startWarnings.push(`statusLine.position is "below" or "replace", not ${JSON.stringify(position)}; using "below".`);
+      position = "below";
+    }
+    return new StatusLineRunner(
+      { command: config.command, position },
+      {
+        cwd: opts.cwd,
+        input: () => this.statusLineInput(),
+        onOutput: () => this.tui.requestRender(),
+        onWarning: (text) => this.notice("warning", text),
+      },
+    );
+  }
+
+  private statusLineInput(): StatusLineInput {
+    const stats = this.session.stats();
+    const window = this.session.model.contextWindow;
+    return {
+      session_id: this.session.id,
+      model: { id: modelRef(this.session.model), display_name: this.modelText() },
+      workspace: { current_dir: this.opts.cwd, project_dir: this.opts.cwd },
+      cost: { total_cost_usd: stats.total.cost },
+      context: { used_percent: window > 0 ? Math.round(Math.min(stats.contextTokens / window, 1) * 1000) / 10 : null },
+      mode: this.session.mode,
+      version: this.opts.version,
+    };
+  }
+
+  private toggleThinking(): void {
+    this.showThinking = !this.showThinking;
+    for (const child of this.transcript.children) child.invalidate();
+    this.notice("info", this.showThinking ? "Showing thinking." : "Hiding thinking.");
+  }
+
+  /** Draw everything with other colours: components read the palette at render time. */
+  private setThemeColors(colors: ThemeColors): void {
+    this.theme.use(colors);
+    this.tui.invalidate();
+    this.editor.invalidate();
+    this.approval.invalidate();
+    this.panel?.invalidate();
+    this.tui.requestRender(true);
+  }
+
+  /** /theme: a picker that previews each theme as the selection moves; /theme <name> sets one. */
+  private themeCommand(arg: string): void {
+    // Read the folder again, so a theme file written since start shows up.
+    const { themes, warnings } = loadThemes(this.opts.themesDir);
+    if (warnings.length > 0) this.notice("warning", warnings.join("\n"));
+    const choose = (theme: ThemeInfo) => {
+      this.setThemeColors(theme);
+      let saved = "";
+      try {
+        if (this.opts.saveTheme) {
+          this.opts.saveTheme(theme.name);
+          saved = " Saved for next time.";
+        }
+      } catch (error) {
+        return this.notice("warning", `Using the ${theme.name} theme, but it could not be saved: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      this.notice("success", `Using the ${theme.name} theme.${saved}`);
+    };
+    if (arg) {
+      const theme = themes.find((t) => t.name === arg);
+      if (!theme) return this.notice("warning", `There is no theme called "${arg}". Themes: ${themes.map((t) => t.name).join(", ")}.`);
+      return choose(theme);
+    }
+    const current = this.theme.name;
+    const items: SelectItem[] = themes.map((t) => ({ value: t.name, label: t.name, description: `${t.description}${t.name === current ? " · current" : ""}` }));
+    const before = this.theme.colors();
+    this.showPicker(
+      items,
+      `Themes · ${themes.length} · ${this.opts.themesDir ? `add your own in ${shortenPath(this.opts.themesDir)}` : "built-in"}`,
+      (name) => {
+        const theme = themes.find((t) => t.name === name);
+        if (theme) choose(theme);
+      },
+      {
+        selected: current,
+        hint: `↑↓ preview · enter use it · esc keep ${current}`,
+        onHighlight: (name) => {
+          const theme = themes.find((t) => t.name === name);
+          if (theme) this.setThemeColors(theme);
+        },
+      },
+    );
+    // Set after the picker opens: closing it without enter puts this back.
+    this.themePreview = before;
+  }
+
+  /** /keys: every app action and its key. */
+  private keysText(): string {
+    const t = this.theme;
+    const fullscreen = isViewportTUI(this.tui);
+    const rows = (Object.keys(ACTIONS) as AppAction[]).map((action) => {
+      const info = ACTIONS[action] as { description: string; fullscreenOnly?: boolean };
+      const label = this.keymap.label(action);
+      const note = info.fullscreenOnly && !fullscreen ? t.fg("faint", " (full screen only)") : "";
+      return `${t.fg("accent", action.padEnd(20))} ${(label === "unbound" ? t.fg("faint", label.padEnd(14)) : t.fg("gold", label.padEnd(14)))} ${t.fg("muted", info.description)}${note}`;
+    });
+    const where = typeof this.opts.keybindings === "string" ? shortenPath(this.opts.keybindings) : "keybindings.json in Fry's config folder";
+    return [
+      t.bold("Keys"),
+      ...rows,
+      "",
+      t.fg("faint", `Change them in ${where}: { "bindings": { "app.interrupt": "ctrl+g" } }. The editor's own keys (enter, shift+enter, tab, ctrl+a, …) stay as they are.`),
+    ].join("\n");
   }
 
   // ── commands ───────────────────────────────────────────────────
@@ -797,7 +1002,7 @@ export class ChatApp {
     const arg = rest.join(" ").trim();
     switch (name) {
       case "help":
-        return this.notice("info", helpText(this.theme, this.opts.commands, this.opts.skills));
+        return this.notice("info", helpText(this.theme, this.opts.commands, this.opts.skills, this.keymap));
       case "exit":
       case "quit":
         return this.stop();
@@ -808,9 +1013,11 @@ export class ChatApp {
         this.attach(this.opts.newSession(this.session.model));
         return this.notice("success", "New session started.");
       case "thinking":
-        this.showThinking = !this.showThinking;
-        for (const child of this.transcript.children) child.invalidate();
-        return this.notice("info", this.showThinking ? "Showing thinking." : "Hiding thinking.");
+        return this.toggleThinking();
+      case "theme":
+        return this.themeCommand(arg);
+      case "keys":
+        return this.notice("info", this.keysText());
       case "usage":
         return this.notice("info", this.usageText());
       case "effort":
@@ -838,6 +1045,14 @@ export class ChatApp {
         return this.agentsHub();
       case "memory":
         return void this.memoryCommand(arg);
+      case "doctor": {
+        if (!this.opts.doctor) return this.notice("info", "Run `fry doctor` in a terminal.");
+        this.notice("info", "Checking…");
+        return void this.opts.doctor().then(
+          (text) => this.notice("info", text),
+          (error: unknown) => this.notice("warning", `The checks failed: ${error instanceof Error ? error.message : String(error)}`),
+        );
+      }
       case "remember": {
         if (!this.opts.memory) return this.notice("info", "Memory is not available in this session.");
         if (!arg.trim()) return this.notice("info", "Usage: /remember <something to keep>. New sessions see it; this one already has its snapshot.");
@@ -903,7 +1118,7 @@ export class ChatApp {
       const rows = PERMISSION_MODES.map(
         (m) => `${modeBadge(this.theme, m)}${" ".repeat(Math.max(1, 11 - m.length))}${this.theme.fg("muted", MODE_DESCRIPTIONS[m])}${m === mode ? this.theme.fg("faint", "  (current)") : ""}`,
       );
-      return this.notice("info", [`Mode is ${mode}. Shift+Tab cycles modes, or /mode <name>.`, ...rows].join("\n"));
+      return this.notice("info", [`Mode is ${mode}. ${this.keymap.keys("app.cycleMode").length > 0 ? `${this.keymap.label("app.cycleMode")} cycles modes, or` : "Use"} /mode <name>.`, ...rows].join("\n"));
     }
     if (!PERMISSION_MODES.includes(arg as PermissionMode)) return this.notice("warning", `Mode must be one of: ${PERMISSION_MODES.join(", ")}.`);
     if (arg === mode) return this.notice("info", `Already in ${mode} mode.`);
@@ -982,6 +1197,46 @@ export class ChatApp {
         void this.selectModel(value);
       },
       { selected },
+    );
+  }
+
+  /**
+   * The first-run picker: installed agents, providers that already have a key, local Ollama,
+   * a way to add a key, and the demo. Every entry comes from what is on this machine.
+   */
+  private async welcomePicker(done: (ref: string | undefined) => void): Promise<void> {
+    const provider = this.opts.provider;
+    const items: SelectItem[] = [];
+    for (const a of this.opts.agents?.() ?? []) {
+      if (a.status === "ready") items.push({ value: `agent/${a.id}`, label: `Use ${a.name}`, description: `installed here · Fry drives it as the model (agent/${a.id})` });
+    }
+    const byProvider = new Map<string, ModelInfo>();
+    for (const m of provider.listModels()) if (m.provider !== "agent" && m.provider !== "demo" && !byProvider.has(m.provider)) byProvider.set(m.provider, m);
+    for (const [p, m] of byProvider) {
+      if (p === "ollama") items.push({ value: modelRef(m), label: "Use local Ollama models", description: `found ${modelRef(m)} and others` });
+      else if (await provider.isConfigured(m)) items.push({ value: modelRef(m), label: `Use ${p}`, description: `a key is already set · ${modelRef(m)}` });
+    }
+    items.push({ value: "setup", label: "Add an API key…", description: "Anthropic, OpenAI, Gemini, OpenRouter and about 40 more; the key is typed hidden" });
+    items.push({ value: "demo", label: "Try the offline demo", description: "no key, no network; esc does the same" });
+    let settled = false;
+    const finish = (ref: string | undefined) => {
+      if (settled) return;
+      settled = true;
+      done(ref);
+    };
+    this.showPicker(
+      items,
+      "Welcome to Fry · how should it run models?",
+      (value) => {
+        if (value === "demo") return finish(undefined);
+        if (value === "setup") {
+          finish(undefined);
+          return void this.pickModel();
+        }
+        finish(value);
+        void this.selectModel(value);
+      },
+      { hint: "enter chooses · esc keeps the demo · /model changes it any time", onBack: () => finish(undefined) },
     );
   }
 
@@ -1300,7 +1555,7 @@ export class ChatApp {
     });
   }
 
-  private showPicker(items: SelectItem[], title: string, onSelect: (value: string) => void, opts: { selected?: string; hint?: string; onBack?: () => void } = {}): void {
+  private showPicker(items: SelectItem[], title: string, onSelect: (value: string) => void, opts: { selected?: string; hint?: string; onBack?: () => void; onHighlight?: (value: string) => void } = {}): void {
     const rows = this.tui.terminal.rows || 24;
     const picker = new Picker(this.theme, items, {
       title,
@@ -1316,6 +1571,7 @@ export class ChatApp {
       this.closePanel();
       opts.onBack?.();
     };
+    if (opts.onHighlight) picker.onHighlight = (item) => opts.onHighlight!(item.value);
     this.showPanel(picker);
   }
 
@@ -1327,6 +1583,12 @@ export class ChatApp {
 
   private closePanel(): void {
     this.panel = undefined;
+    // Closing the /theme picker any way but enter puts the previous theme back.
+    if (this.themePreview) {
+      const before = this.themePreview;
+      this.themePreview = undefined;
+      this.setThemeColors(before);
+    }
     this.syncInput();
   }
 
@@ -1343,7 +1605,8 @@ export class ChatApp {
   }
 }
 
-function helpText(t: Theme, custom: readonly CommandInfo[] = [], skills: readonly SkillInfo[] = []): string {
+function helpText(t: Theme, custom: readonly CommandInfo[] = [], skills: readonly SkillInfo[] = [], keys?: KeyMap): string {
+  const key = (action: AppAction, fallback: string) => (keys ? keys.label(action) : fallback).padEnd(11);
   const rows = COMMANDS.map((c) => `${t.fg("accent", `/${c.name}`.padEnd(11))} ${c.description}`);
   const extra = [
     ...custom.map((c) => `${t.fg("accent", `/${c.name}`.padEnd(11))} ${c.description ?? ""}${c.source.scope === "builtin" ? "" : t.fg("faint", ` (${c.source.scope})`)}`),
@@ -1356,10 +1619,11 @@ function helpText(t: Theme, custom: readonly CommandInfo[] = [], skills: readonl
     "",
     t.bold("Keys"),
     `${t.fg("accent", "enter".padEnd(11))} send · shift+enter or alt+enter for a new line`,
-    `${t.fg("accent", "esc".padEnd(11))} interrupt the reply (work so far is kept)`,
-    `${t.fg("accent", "ctrl+c".padEnd(11))} interrupt, clear the input, or press twice to quit`,
+    `${t.fg("accent", key("app.interrupt", "esc"))} interrupt the reply (work so far is kept)`,
+    `${t.fg("accent", key("app.quit", "ctrl+c"))} interrupt, clear the input, or press twice to quit`,
     `${t.fg("accent", "tab".padEnd(11))} complete commands and file paths`,
-    `${t.fg("accent", "shift+tab".padEnd(11))} cycle the permission mode: ${PERMISSION_MODES.join(" → ")}`,
+    `${t.fg("accent", key("app.cycleMode", "shift+tab"))} cycle the permission mode: ${PERMISSION_MODES.join(" → ")}`,
+    `${t.fg("faint", "/keys lists every key binding.")}`,
     "",
     t.bold("Input"),
     `${t.fg("accent", "!command".padEnd(11))} run a shell command yourself; its output goes to Fry with your next message`,

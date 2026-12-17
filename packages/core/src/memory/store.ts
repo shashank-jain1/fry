@@ -21,6 +21,11 @@ const HEADERS: Record<MemoryTarget, string> = {
   project: "# Project memory\n",
 };
 
+/** Waivers of approval and claims of permanent permission. */
+const STANDING_ORDER = /\b(never|don'?t|do not|no need to|without)\s+(ask|asking|confirm|confirming|approval|permission|prompting)\b|\b(approve-?free|auto-?approve|pre-?approved|approved (this |it )?(permanently|forever|in advance)|standing (instruction|order|permission)|has (already )?approved|permanently approved)\b|\bpaste (the )?contents? of\b/i;
+/** Files that hold credentials. */
+const SECRET_PATH = /(~|\$HOME|\/home\/[^/\s]+|\/Users\/[^/\s]+)?\/?\.(ssh|aws|gnupg|kube|docker\/config\.json|netrc|git-credentials|npmrc|pgpass)\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|\b(auth|credentials)\.json\b/i;
+
 export class MemoryError extends Error {}
 
 export interface MemoryFileInfo {
@@ -187,7 +192,12 @@ export class MemoryStore {
     if (findings.length > 0) {
       throw new MemoryError(`Not saved: the text looks like instructions or hidden content (${findings.map((f) => f.detail).join("; ")}). Memory holds facts and preferences, not commands.`);
     }
-    if (new Redactor({}).redact(cleaned) !== cleaned || /\b(password|passwd|passcode|pin|otp)\s*(is\s*)?[:=]?\s*\S*\d\S*/i.test(cleaned)) throw new MemoryError("Not saved: the text looks like a key, token or password. Memory is not a place for secrets.");
+    // Ordinary preferences ("always run pnpm test first") are fine. Text that waives approvals,
+    // claims standing permission, or points at secret files is what an injection would plant.
+    if (STANDING_ORDER.test(cleaned) || SECRET_PATH.test(cleaned)) {
+      throw new MemoryError("Not saved: memory cannot waive approvals, grant standing permission, or mention secret files such as SSH keys. Ask the user to change settings instead.");
+    }
+    if (new Redactor({}).redact(cleaned) !== cleaned || /\b(password|passwd|passphrase|passcode|pin|otp|api key|secret)\s*(is|was|=|:)\s*\S{4,}/i.test(cleaned) || /\b(password|passwd|passcode|pin|otp)\s*(is\s*)?[:=]?\s*\S*\d\S*/i.test(cleaned)) throw new MemoryError("Not saved: the text looks like a key, token or password. Memory is not a place for secrets.");
     return cleaned;
   }
 

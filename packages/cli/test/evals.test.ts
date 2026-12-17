@@ -1,0 +1,128 @@
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { checkReason } from "../src/eval-command.js";
+import { formatReport, regressions, summarise } from "../src/evals/report.js";
+import { type AttemptResult, baselineModel, defaultTaskRoot, loadResults, loadTasks, parseClaude, parseFry, parseOpencode, runEval, taskSetVersion } from "../src/evals/run.js";
+
+describe("task set", () => {
+  it("ships ten tasks, each with a prompt, a check and starting files", () => {
+    const tasks = loadTasks(defaultTaskRoot());
+    expect(tasks).toHaveLength(10);
+    for (const t of tasks) expect(t.prompt.length).toBeGreaterThan(20);
+    expect(taskSetVersion(defaultTaskRoot())).toBe("1");
+  });
+});
+
+describe("runner output", () => {
+  it("sums Fry's JSON events", () => {
+    const out = [
+      { type: "user.message", text: "x" },
+      { type: "tool.started", call: { id: "c1", name: "read" } },
+      { type: "assistant.message", usage: { input: 100, output: 20, cacheRead: 50, cacheWrite: 0, cost: 0.01 } },
+      { type: "permission.reviewed", usage: { input: 30, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.001 } },
+      { type: "agent.tool", callId: "a1" },
+      { type: "agent.tool", callId: "a1" },
+      { type: "assistant.message", usage: { input: 10, output: 2, cacheRead: 150, cacheWrite: 10, cost: 0.002 } },
+    ]
+      .map((e) => JSON.stringify(e))
+      .join("\n");
+    const p = parseFry(`${out}\nnot json\n`);
+    expect(p).toEqual({ tokens: { input: 140, output: 27, cacheRead: 200, cacheWrite: 10 }, cost: 0.013, steps: 2, toolCalls: 2 });
+  });
+
+  it("reads Claude Code's stream-json result line", () => {
+    const out = [
+      { type: "system", subtype: "init" },
+      { type: "assistant", message: { content: [{ type: "text" }, { type: "tool_use" }] } },
+      { type: "assistant", message: { content: [{ type: "tool_use" }, { type: "tool_use" }] } },
+      { type: "result", is_error: false, num_turns: 3, total_cost_usd: 0.021, usage: { input_tokens: 12, output_tokens: 300, cache_read_input_tokens: 9000, cache_creation_input_tokens: 4000 } },
+    ]
+      .map((e) => JSON.stringify(e))
+      .join("\n");
+    expect(parseClaude(out)).toEqual({ tokens: { input: 12, output: 300, cacheRead: 9000, cacheWrite: 4000 }, cost: 0.021, steps: 3, toolCalls: 3 });
+    expect(parseClaude("").error).toBe("no result line");
+  });
+
+  it("reads opencode's step-finish parts", () => {
+    const out = [
+      { type: "tool_use", part: { type: "tool", callID: "t1" } },
+      { type: "step_finish", part: { type: "step-finish", cost: 0.003, tokens: { input: 50, output: 10, reasoning: 5, cache: { read: 400, write: 20 } } } },
+      { type: "step_finish", part: { type: "step-finish", cost: 0.001, tokens: { input: 5, output: 4, reasoning: 0, cache: { read: 450, write: 0 } } } },
+    ]
+      .map((e) => JSON.stringify(e))
+      .join("\n");
+    expect(parseOpencode(out)).toEqual({ tokens: { input: 55, output: 19, cacheRead: 850, cacheWrite: 20 }, cost: 0.004, steps: 2, toolCalls: 1 });
+  });
+
+  it("maps Fry's agent model to the baseline's own model", () => {
+    expect(baselineModel("claude", "agent/claude/haiku")).toBe("haiku");
+    expect(baselineModel("claude", "agent/claude")).toBeUndefined();
+    expect(baselineModel("opencode", "agent/claude/haiku")).toBeUndefined();
+    expect(baselineModel("claude", "sonnet")).toBe("sonnet");
+    expect(baselineModel("fry", "agent/claude/haiku")).toBe("agent/claude/haiku");
+  });
+
+  it("finds the reason a check failed", () => {
+    expect(checkReason("node:internal\n  AssertionError [ERR_ASSERTION]: Expected 3 got 2\n    at file.mjs:3\n\nNode.js v24.19.0")).toBe("AssertionError [ERR_ASSERTION]: Expected 3 got 2");
+  });
+});
+
+describe("runEval", () => {
+  it("runs each task in a fresh folder, hides the check until the end, and records the result", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fry-evtasks-"));
+    for (const id of ["solved", "unsolved"]) {
+      mkdirSync(join(root, id, "repo"), { recursive: true });
+      mkdirSync(join(root, id, "check"), { recursive: true });
+      writeFileSync(join(root, id, "task.json"), JSON.stringify({ id, title: id, prompt: `make ${id}.txt say yes`, check: "test \"$(cat answer.txt)\" = yes && test ! -e saw-check", timeoutSec: 20 }));
+      writeFileSync(join(root, id, "repo", "README.md"), "start\n");
+      writeFileSync(join(root, id, "check", "noop"), "");
+    }
+    // A stand-in for `fry -p --json`: solves "solved", fails "unsolved", and notes whether it could see the check.
+    const bin = join(root, "fake-fry.mjs");
+    writeFileSync(
+      bin,
+      `import { existsSync, writeFileSync } from "node:fs";
+const prompt = process.argv.at(-1);
+if (existsSync("check")) writeFileSync("saw-check", "");
+writeFileSync("answer.txt", prompt.includes("unsolved") ? "no" : "yes");
+console.log(JSON.stringify({ type: "tool.started", call: { id: "1" } }));
+console.log(JSON.stringify({ type: "assistant.message", usage: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0, cost: 0.01 } }));
+`,
+    );
+    chmodSync(bin, 0o755);
+    const results = join(root, "results");
+    const seen: AttemptResult[] = [];
+    const run = await runEval({ tasks: loadTasks(root), runners: ["fry"], model: "test/x", resultsDir: results, taskSetVersion: "t1", fryVersion: "9.9.9", fryBin: bin, onResult: (r) => void seen.push(r) });
+    expect(seen.map((r) => [r.task, r.passed])).toEqual([["solved", true], ["unsolved", false]]);
+    expect(seen[0]).toMatchObject({ runner: "fry", model: "test/x", taskSetVersion: "t1", fryVersion: "9.9.9", steps: 1, toolCalls: 1, cost: 0.01, tokens: { input: 1000, output: 100 } });
+    expect(loadResults(results).map((r) => r.runId)).toEqual([run.runId, run.runId]);
+    const rows = summarise(loadResults(results));
+    expect(rows).toEqual([expect.objectContaining({ solved: 1, attempted: 2, tokensPerSolved: 2200, costPerSolved: 0.02 })]);
+    expect(formatReport(rows)).toMatch(/fry\s+test\/x\s+1\/2\s+2\.2k\s+\$0\.0200/);
+  });
+
+  it("times a stuck agent out", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fry-evtasks-"));
+    mkdirSync(join(root, "slow", "repo"), { recursive: true });
+    mkdirSync(join(root, "slow", "check"), { recursive: true });
+    writeFileSync(join(root, "slow", "task.json"), JSON.stringify({ prompt: "wait forever please", check: "true", timeoutSec: 1 }));
+    const bin = join(root, "hang.mjs");
+    writeFileSync(bin, "setInterval(() => {}, 1000);\n");
+    const run = await runEval({ tasks: loadTasks(root), runners: ["fry"], resultsDir: join(root, "r"), taskSetVersion: "t", fryVersion: "x", fryBin: bin });
+    expect(run.results[0]).toMatchObject({ timedOut: true });
+    expect(run.results[0]!.durationMs).toBeLessThan(5000);
+  });
+});
+
+describe("report", () => {
+  const r = (runId: string, task: string, passed: boolean): AttemptResult => ({
+    runId, runner: "fry", model: "m", task, taskSetVersion: "1", attempt: 1, passed, tokens: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, durationMs: 1000, steps: 1, toolCalls: 0, fryVersion: "x", host: "h", ts: 1,
+  });
+  it("lists tasks that passed before and fail now", () => {
+    const all = [r("eval_a", "t1", true), r("eval_a", "t2", true), r("eval_a", "t3", false), r("eval_b", "t1", true), r("eval_b", "t2", false), r("eval_b", "t3", false)];
+    expect(regressions(all, "eval_a", "eval_b")).toEqual([{ runner: "fry", model: "m", task: "t2" }]);
+    expect(formatReport([])).toContain("No eval results yet");
+  });
+});

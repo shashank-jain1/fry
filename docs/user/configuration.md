@@ -1,0 +1,96 @@
+# Configuration
+
+Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in that profile's folder). Every field is optional. `fry doctor` checks the file and points out unknown keys. Fry itself writes to it only when you pick a model in the welcome picker or a theme with `/theme`.
+
+```json
+{
+  "model": "sonnet",
+  "smallModel": "haiku",
+  "mode": "ask",
+  "permissions": { "allow": ["bash(pnpm test*)"], "deny": ["read(.env*)"] },
+  "theme": "fry"
+}
+```
+
+## Fields
+
+| Field | Type | Default | What it does |
+|---|---|---|---|
+| `model` | model ref | the model you last picked, else the first provider with a key, else the demo | The default model. See [models-and-agents.md](models-and-agents.md) |
+| `smallModel` | model ref | none | A cheap model for session titles, the guardian (without a `guardian` role) and summaries when `context.summaryModel` is `"small"` |
+| `effort` | `off` `low` `medium` `high` `max` | the model's default | How much the model thinks before answering |
+| `mode` | `plan` `ask` `auto-edit` `auto` `full` | `ask` | The starting permission mode |
+| `permissions` | `{ allow, ask, deny }` lists of rules | none | See [permissions-and-safety.md](permissions-and-safety.md#rules) |
+| `maxSteps` | number | 100 | Model calls allowed in one turn |
+| `cacheRetention` | `short` `long` `none` | `short` | Prompt cache lifetime: about 5 minutes, or about an hour where the provider supports it |
+| `budget` | `{ usd, tokens, steps }` | none | Per-session limits; Fry stops and says so when one is reached |
+| `context` | object | see below | When to prune old tool output and compact the conversation |
+| `checkpoints` | boolean | `true` | Snapshots for `/undo` and `/rewind` |
+| `sandbox` | object | on where it works | `enabled`, `network` (`off`, `allowlist`, `on`), `allowDomains`, `write`, `denyRead` |
+| `exec` | object | local | Where shell commands run: `{ "backend": "docker" \| "ssh", "docker": {…}, "ssh": {…} }` |
+| `fullscreen` | boolean | `true` | `false` draws below your prompt, in the terminal's scrollback (same as `--inline`) |
+| `notify` | `false` or `{ minSeconds, approvals }` | on: turns over 30 s, and approvals | Desktop notifications |
+| `providers` | object | none | Your own OpenAI- or Anthropic-compatible endpoints |
+| `ollama` | boolean | `true` | Look for a local Ollama |
+| `fallback` | object | none | Model → models to try when it fails before answering; `"*"` for any model |
+| `roles` | object | none | `planner`, `editor`, `reviewer`, `summariser`, `guardian`, `oracle` → model |
+| `aliases` | object | none | Your own short names for models |
+| `claude` | `{ "tools": "core" \| "full" }` | `core` | Which tools Claude Code gets as an agent backend |
+| `agents` | object | none | Extra or overridden ACP agents |
+| `checks` | list of commands | none | Commands manager mode runs to verify a task |
+| `gateway` | object | none | Telegram, jobs and webhooks; see below |
+| `theme` | name | `fry` | `fry`, `fry-light`, `contrast`, `plain`, or one of yours |
+| `keybindings` | path | `~/.config/fry/keybindings.json` | The key bindings file |
+| `statusLine` | `{ command, position }` | none | Your own status line; `position` is `below` or `replace` |
+| `updates` | `{ "check": true }` | off | Look for a newer release at most once a day and say so |
+| `mcpServers`, `hooks` | objects | none | See [extending.md](extending.md) |
+
+### `context`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `pruneAt` | 0.5 | Share of the usable window at which old tool output starts being cleared |
+| `precomputeAt` | 0.7 | When a summary starts being prepared in the background |
+| `compactAt` | 0.85 | When the conversation is replaced by the summary plus recent turns |
+| `keepTail` | 0.2 | Share of the window kept word for word through a compaction |
+| `handoffAfter` | 3 | Compactions before the session hands off to a fresh one |
+| `summaryModel` | `same` | `small` uses `smallModel` for summaries when the cache is cold |
+
+### `gateway`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `cwd` | home folder | Where chat sessions start |
+| `mode` | `ask` | Permission mode for chat sessions |
+| `model` | the model last used | Model for chat sessions |
+| `approvalTimeout` | 600 | Seconds before an unanswered approval is denied |
+| `folders` | none | Extra folders `/cd` may switch to, besides trusted ones |
+| `webhooks` | none | `port`, `host` (default 127.0.0.1) and `hooks`; see [assistant.md](assistant.md#webhooks) |
+
+## Project settings
+
+A project's `.fry/settings.json` uses the same format for `model`, `mode`, `roles`, `checks` and `permissions`. Until you run `fry trust` in that folder, only the settings that make Fry stricter apply: `deny` and `ask` rules, and `roles`. `exec`, `statusLine`, `theme` and `keybindings` are never read from a project.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `FRY_HOME` | Keep config, keys and data in one folder instead of `~/.config/fry` and `~/.local/share/fry` |
+| `FRY_PROFILE` | Same as `--profile` |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, … | Provider keys; they win over saved ones |
+| `FRY_RG` | Use this ripgrep binary instead of the bundled one |
+| `NO_COLOR` | Use the `plain` theme |
+| `EDITOR`, `VISUAL` | The editor `/memory edit` opens |
+
+## Files
+
+| Path | Holds |
+|---|---|
+| `~/.config/fry/config.json` | Settings |
+| `~/.config/fry/auth.json` | Saved keys (mode 600) |
+| `~/.config/fry/USER.md`, `MEMORY.md`, `SOUL.md`, `memory/` | Memory |
+| `~/.config/fry/themes/`, `keybindings.json` | Themes and keys |
+| `~/.local/share/fry/fry.db` | Every session's log |
+| `~/.local/share/fry/checkpoints/` | Snapshots for `/undo` |
+| `~/.local/share/fry/evals/` | Eval results |
+| `~/.local/share/fry/state.json` | The last model picked, and similar small state |

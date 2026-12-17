@@ -1,0 +1,35 @@
+# Fry user guide
+
+Fry is a coding agent and personal assistant for the terminal. It reads and edits your code, runs commands, and asks before anything risky. It works with about 40 model providers, local Ollama models, or coding agents you already have (Claude Code, opencode, Copilot and anything that speaks ACP). It remembers what you tell it, can be reached from Telegram, and runs jobs on a schedule.
+
+## Install
+
+You need Node.js 24.11 or newer. Then:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh
+```
+
+The installer does not use sudo. It puts Fry in `~/.local/share/fry` and the `fry` command in `~/.local/bin`, after checking the download against its published checksum. If you prefer to build from source, see [getting-started.md](getting-started.md#from-source).
+
+## First session
+
+```bash
+cd your-project
+fry
+```
+
+The first time, Fry shows what it found on your machine: coding agents that are already installed and signed in, providers that already have a key, a local Ollama. Pick one, or add an API key, or try the offline demo. Then type what you want done.
+
+## Where to go next
+
+| Page | Read it to |
+|---|---|
+| [Getting started](getting-started.md) | Install, pick a model, and learn the screen in five minutes |
+| [Permissions and safety](permissions-and-safety.md) | Understand what Fry may do without asking, and how to change that |
+| [Models and agents](models-and-agents.md) | Use other providers, roles, fallbacks, agent backends and manager mode |
+| [Personal assistant](assistant.md) | Memory, search, Telegram, scheduled jobs, webhooks, profiles |
+| [Extending Fry](extending.md) | Skills, commands, agents, hooks, MCP, workflows, themes, keys, status line |
+| [Configuration](configuration.md) | Every setting, with its default |
+| [Evals](evals.md) | Measure Fry against other agents, replay sessions, Terminal-Bench |
+| [Troubleshooting](troubleshooting.md) | `fry doctor`, common problems, where files live |
