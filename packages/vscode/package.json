@@ -1,0 +1,91 @@
+{
+  "name": "fry-vscode",
+  "displayName": "Fry",
+  "description": "Fry, the coding agent, in VS Code's side bar. Talks to `fry acp` (Agent Client Protocol).",
+  "version": "0.1.0",
+  "private": true,
+  "publisher": "fry",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "main": "./out/extension.cjs",
+  "activationEvents": [],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "fry",
+          "title": "Fry",
+          "icon": "media/fry.svg"
+        }
+      ]
+    },
+    "views": {
+      "fry": [
+        {
+          "type": "webview",
+          "id": "fry.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "fry.newSession",
+        "title": "Fry: New Session",
+        "icon": "$(add)"
+      },
+      {
+        "command": "fry.restart",
+        "title": "Fry: Restart the Agent"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "fry.newSession",
+          "when": "view == fry.chat",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Fry",
+      "properties": {
+        "fry.path": {
+          "type": "string",
+          "default": "fry",
+          "description": "The fry program to run (`fry acp` is started in the workspace folder)."
+        },
+        "fry.model": {
+          "type": "string",
+          "default": "",
+          "description": "Model for new sessions, e.g. sonnet or agent/claude. Empty: Fry's own default."
+        },
+        "fry.mode": {
+          "type": "string",
+          "enum": ["", "ask", "auto-edit", "auto", "full", "plan"],
+          "default": "",
+          "description": "Permission mode for every session. Empty: the folder's configured mode (ask by default)."
+        }
+      }
+    }
+  },
+  "files": [
+    "out",
+    "media"
+  ],
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.15.0"
+  },
+  "devDependencies": {
+    "@fry/core": "workspace:*",
+    "@fry/web": "workspace:*"
+  }
+}

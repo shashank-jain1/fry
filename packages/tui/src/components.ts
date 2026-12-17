@@ -556,6 +556,8 @@ export interface StatusInfo {
   cacheHitRate: number;
   cost: number;
   session: string;
+  /** /remote is on: "remote: 1 viewer". */
+  remote?: string;
 }
 
 /** The bottom line: model, effort and permission mode on the left; context, cache and cost on the right. */
@@ -594,9 +596,10 @@ export class StatusBar extends Cached {
     const cost = t.fg("muted", formatCost(i.cost));
     const sep = t.fg("faint", "  ");
 
-    const full = [ctx, cache, cost, t.fg("faint", i.session)].join(sep);
-    const compact = [ctx, cost].join(sep);
-    for (const right of [full, compact, cost]) {
+    const remote = i.remote ? t.fg("link", i.remote) : "";
+    const full = [...(remote ? [remote] : []), ctx, cache, cost, t.fg("faint", i.session)].join(sep);
+    const compact = [...(remote ? [remote] : []), ctx, cost].join(sep);
+    for (const right of [full, compact, ...(remote ? [[remote, cost].join(sep)] : []), cost]) {
       const gap = width - visibleWidth(left) - visibleWidth(right) - 1;
       if (gap >= 2) return [`${left}${" ".repeat(gap)}${right}`];
     }

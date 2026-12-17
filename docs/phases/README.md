@@ -11,7 +11,7 @@
 | 4. Models and agents | Built, real-model check pending; 4b items listed | [phase-4-models-and-agents.md](phase-4-models-and-agents.md) |
 | 5. Personal assistant | Built; real Telegram check pending; 5b items listed | [phase-5-assistant.md](phase-5-assistant.md) |
 | 6. Hardening | Built; first release, CI run and API-model check pending; 6b items listed | [phase-6-hardening.md](phase-6-hardening.md) |
-| 7. GUI | Planned | [phase-7-gui.md](phase-7-gui.md) |
+| 7. GUI | Built; real-model, desktop-window, VS Code and phone checks pending; 7b items listed | [phase-7-gui.md](phase-7-gui.md) |
 | 8. Live computer control | Planned, detailed | [phase-8-live-control.md](phase-8-live-control.md) |
 
 Phase 8 is written in full detail. The others are checklists for now: each gains the same level of design detail when its turn comes, and a result section like Phase 0's when it ends.

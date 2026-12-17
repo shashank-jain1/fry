@@ -36,7 +36,7 @@ export interface Job {
   silent: boolean;
   enabled: boolean;
   createdAt: number;
-  createdBy: "cli" | "chat" | "tui" | "tool";
+  createdBy: "cli" | "chat" | "tui" | "gui" | "tool";
   nextRun: number;
   lastRun?: number;
   lastStatus?: "delivered" | "silent" | "failed" | "skipped";

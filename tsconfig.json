@@ -4,6 +4,9 @@
     { "path": "packages/core" },
     { "path": "packages/providers" },
     { "path": "packages/tui" },
-    { "path": "packages/cli" }
+    { "path": "packages/web" },
+    { "path": "packages/cli" },
+    { "path": "packages/vscode" },
+    { "path": "packages/vscode/tsconfig.webview.json" }
   ]
 }

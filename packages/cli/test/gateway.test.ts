@@ -93,7 +93,14 @@ async function setup(opts: { approvalTimeoutMs?: number } = {}) {
       };
       const session = req.resumeId ? Session.resume(req.resumeId, options) : Session.create(options);
       opened.push({ req, session });
-      return { session, dispose: async () => session.close() };
+      const { model: _model, ...base } = options;
+      return {
+        session,
+        cwd: req.cwd,
+        extensions: { commands: [], skills: [], report: () => "" },
+        workflow: { base, cwd: req.cwd, configDir: dir, trusted: true, agents: [] },
+        dispose: async () => session.close(),
+      };
     },
     findSession: (id) => log.findSession(id),
     listSessions: (d, limit = 20) => topLevel(log, d, limit),

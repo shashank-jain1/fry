@@ -1,0 +1,642 @@
+import type { LoggedEvent, PermissionRequest, TransientEvent } from "@fry/core";
+import { api, type CommandResult, openStream } from "./api.js";
+import { type CardOptions, renderItem } from "./cards.js";
+import { clear, diffView, h, icon, shortPath, terminal } from "./dom.js";
+import { formatCost, formatTokens, type SessionState, TranscriptModel } from "./model.js";
+import { closeLayer, layerOpen, menu, toast } from "./sheets.js";
+
+/** What the chat view needs from the app around it. */
+export interface ChatHost {
+  info: { approvalDelayMs: number; modes: string[]; home: string; kind: string };
+  showThinking: boolean;
+  toggleThinking(): void;
+  /** Act on a command's answer: show text, open a view. */
+  handleResult(result: CommandResult, chat: ChatView): void;
+  openModelPicker(chat: ChatView): void;
+  openSession(id: string, opts?: { readOnly?: boolean }): void;
+  openRun(id: string): void;
+  /** The session's id changed (a handoff): update the address. */
+  switched(to: string): void;
+  sessionsChanged(): void;
+  setTitle(text: string): void;
+}
+
+type Approval = PermissionRequest & { runId?: string; runName?: string };
+
+const EFFORTS = ["off", "low", "medium", "high", "max"];
+
+export class ChatView {
+  readonly el: HTMLElement;
+  readonly side: HTMLElement;
+  readonly model = new TranscriptModel();
+  state: SessionState | undefined;
+  private sessionId: string;
+  private closeStream: (() => void) | undefined;
+  private readonly transcript = h("div", { class: "transcript", role: "log", "aria-live": "polite" });
+  private readonly scroller = h("div", { class: "scroller" });
+  private readonly header = h("header", { class: "chat-head" });
+  private readonly banner = h("div", { class: "banner hidden" });
+  private readonly approvalsEl = h("div", { class: "approvals" });
+  private readonly queuedEl = h("div", { class: "queued" });
+  private readonly input = h("textarea", { class: "composer-input", rows: 1, placeholder: "Message Fry…  (/ for commands, ! to run a command, @ to attach a file)", "aria-label": "Message", spellcheck: "true" });
+  private readonly sendButton = h("button", { class: "send", type: "button", title: "Send (Enter)" }, icon("send"));
+  private readonly status = h("div", { class: "status-bar" });
+  private readonly suggest = h("div", { class: "suggest hidden", role: "listbox" });
+  private readonly working = h("div", { class: "working hidden" });
+  private readonly elements = new Map<string, HTMLElement>();
+  private renderQueued = false;
+  private stick = true;
+  private connected = false;
+  private approvalShownAt = new Map<string, number>();
+  private history: string[] = [];
+  private historyAt = -1;
+  private commands: { name: string; description: string; argumentHint?: string; kind: string }[] = [];
+  private suggestIndex = 0;
+  private disposed = false;
+  private feedbackFor: string | undefined;
+
+  constructor(
+    private readonly host: ChatHost,
+    sessionId: string,
+  ) {
+    this.sessionId = sessionId;
+    this.side = h("aside", { class: "side-panel", "aria-label": "Session details" });
+    this.scroller.appendChild(this.transcript);
+    this.scroller.addEventListener("scroll", () => {
+      this.stick = this.scroller.scrollHeight - this.scroller.scrollTop - this.scroller.clientHeight < 80;
+    });
+    const composer = h("div", { class: "composer" }, this.suggest, h("div", { class: "composer-box" }, this.input, this.sendButton));
+    this.el = h("section", { class: "chat" }, this.header, this.banner, this.scroller, this.working, this.queuedEl, this.approvalsEl, composer, this.status);
+    this.sendButton.addEventListener("click", () => (this.state?.busy && !this.input.value.trim() ? this.interrupt() : this.send()));
+    this.input.addEventListener("input", () => {
+      this.autosize();
+      this.updateSuggest();
+    });
+    this.input.addEventListener("keydown", (e) => this.onKey(e));
+    try {
+      this.history = JSON.parse(localStorage.getItem("fry.history") ?? "[]") as string[];
+    } catch {
+      this.history = [];
+    }
+  }
+
+  get id(): string {
+    return this.sessionId;
+  }
+
+  async start(): Promise<void> {
+    this.model.reset(this.sessionId);
+    this.connect(0);
+    void api
+      .get<typeof this.commands>(`sessions/${this.sessionId}/commands`)
+      .then((c) => (this.commands = c))
+      .catch(() => {});
+  }
+
+  private connect(after: number): void {
+    this.closeStream?.();
+    this.closeStream = openStream(
+      this.sessionId,
+      after,
+      {
+        logged: (data) => {
+          this.model.applyLogged(data as LoggedEvent);
+          this.schedule();
+        },
+        live: (data) => {
+          const e = data as TransientEvent;
+          this.model.applyLive(e);
+          if (e.type === "permission.requested") this.approvalShownAt.set(e.request.callId, Date.now());
+          if (e.type === "todo.updated" && this.state) this.state = { ...this.state, todos: e.todos };
+          this.schedule();
+        },
+        delta: (data) => {
+          const d = data as { kind: "text" | "thinking"; text: string };
+          this.model.applyDelta(d.kind, d.text);
+          this.schedule();
+        },
+        state: (data) => {
+          const first = this.state === undefined;
+          this.state = data as SessionState;
+          this.model.applySnapshot(this.state);
+          for (const a of this.allApprovals()) if (!this.approvalShownAt.has(a.callId)) this.approvalShownAt.set(a.callId, Date.now());
+          if (first) this.stick = true;
+          this.schedule();
+        },
+        notice: (data) => {
+          const n = data as { level: "info" | "warning" | "error" | "success"; text: string };
+          toast(n.level, n.text);
+        },
+        run: () => this.schedule(),
+        switched: (data) => {
+          const { to } = data as { to: string };
+          this.sessionId = to;
+          this.state = undefined;
+          this.model.reset(to);
+          this.elements.clear();
+          clear(this.transcript);
+          this.host.switched(to);
+          this.connect(0);
+        },
+        closed: () => {
+          this.connected = false;
+          this.closeStream?.();
+          this.showBanner("This session was closed on the server.", "Open it again", () => this.host.openSession(this.sessionId));
+        },
+      },
+      (open) => {
+        this.connected = open;
+        this.schedule();
+      },
+    );
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.closeStream?.();
+    void api.post(`sessions/${this.sessionId}/close`).catch(() => {});
+  }
+
+  focus(): void {
+    this.input.focus();
+  }
+
+  private cardOptions(): CardOptions {
+    return {
+      showThinking: this.host.showThinking,
+      openSession: (id) => this.host.openSession(id, { readOnly: true }),
+      openRun: (id) => this.host.openRun(id),
+    };
+  }
+
+  /** Redraw on the next frame; several events in one frame draw once. */
+  schedule(): void {
+    if (this.renderQueued || this.disposed) return;
+    this.renderQueued = true;
+    requestAnimationFrame(() => {
+      this.renderQueued = false;
+      this.render();
+    });
+  }
+
+  rerenderAll(): void {
+    this.elements.clear();
+    clear(this.transcript);
+    this.render(true);
+  }
+
+  private render(all = false): void {
+    const changes = this.model.takeChanges();
+    const opts = this.cardOptions();
+    if (all || changes.has("*")) {
+      const keep = new Map(this.elements);
+      this.elements.clear();
+      clear(this.transcript);
+      for (const item of this.model.items) {
+        if (item.hiddenBy !== undefined) continue;
+        const el = keep.has(item.key) && !changes.has(item.key) && !all ? keep.get(item.key)! : renderItem(item, opts);
+        this.elements.set(item.key, el);
+        this.transcript.appendChild(el);
+      }
+    } else {
+      for (const key of changes) {
+        const item = this.model.get(key);
+        if (!item) continue;
+        const old = this.elements.get(key);
+        if (item.hiddenBy !== undefined) {
+          old?.remove();
+          this.elements.delete(key);
+          continue;
+        }
+        const el = renderItem(item, opts);
+        if (old) old.replaceWith(el);
+        else this.transcript.appendChild(el);
+        this.elements.set(key, el);
+      }
+    }
+    this.renderHeader();
+    this.renderApprovals();
+    this.renderQueuedList();
+    this.renderStatus();
+    this.renderSide();
+    this.renderWorking();
+    if (this.stick) this.scroller.scrollTop = this.scroller.scrollHeight;
+  }
+
+  private renderHeader(): void {
+    const s = this.state;
+    clear(this.header);
+    const title = s?.title ?? "New session";
+    const panel = h("button", { type: "button", class: "icon-button not-narrow", title: "Show or hide the details panel" }, icon("panel"));
+    panel.addEventListener("click", toggleSidePanel);
+    this.header.append(h("div", { class: "head-title" }, h("h1", { text: title, title }), h("span", { class: "cwd", text: s ? shortPath(s.cwd, this.host.info.home) : "", title: s?.cwd ?? "" }), panel));
+    this.host.setTitle(`${this.allApprovals().length > 0 ? "● " : ""}${title} · Fry`);
+    if (s && !s.writable) {
+      this.showBanner(s.holder ? `Open in another Fry (pid ${s.holder.pid}${s.holder.host ? ` on ${s.holder.host}` : ""}). Watching only.` : "The other Fry has let go of this session.", s.holder ? undefined : "Take over", s.holder ? undefined : () => void this.takeOver());
+    } else if (this.banner.dataset.kind === "follower") this.hideBanner();
+    const readOnly = !!s && !s.writable;
+    if (this.input.disabled !== readOnly) {
+      this.input.disabled = readOnly;
+      this.input.placeholder = readOnly ? "Watching only: the session is open in another Fry." : "Message Fry…  (/ for commands, ! to run a command, @ to attach a file)";
+    }
+  }
+
+  private async takeOver(): Promise<void> {
+    try {
+      const r = await api.post<{ sessionId: string; writable: boolean }>(`sessions/${this.sessionId}/open`, { takeover: true });
+      if (r.writable) {
+        this.hideBanner();
+        this.state = undefined;
+        this.model.reset(this.sessionId);
+        this.rerenderAll();
+        this.connect(0);
+      }
+    } catch (error) {
+      toast("warning", (error as Error).message);
+    }
+  }
+
+  private showBanner(text: string, action?: string, onAction?: () => void): void {
+    clear(this.banner);
+    this.banner.dataset.kind = "follower";
+    this.banner.classList.remove("hidden");
+    this.banner.append(h("span", { text }));
+    if (action && onAction) this.banner.append(h("button", { type: "button", class: "small", text: action, onclick: onAction }));
+  }
+
+  private hideBanner(): void {
+    this.banner.classList.add("hidden");
+    delete this.banner.dataset.kind;
+  }
+
+  private allApprovals(): Approval[] {
+    return [...(this.state?.approvals ?? []), ...(this.state?.runApprovals ?? [])];
+  }
+
+  private renderApprovals(): void {
+    clear(this.approvalsEl);
+    const list = this.allApprovals();
+    if (list.length === 0) return;
+    const req = list[0]!;
+    const shown = this.approvalShownAt.get(req.callId) ?? Date.now();
+    const wait = Math.max(0, this.host.info.approvalDelayMs - (Date.now() - shown));
+    const button = (label: string, key: string, cls: string, act: () => void) => {
+      const b = h("button", { type: "button", class: cls, title: `${label} (${key})` }, h("span", { text: label }), h("kbd", { text: key }));
+      b.addEventListener("click", act);
+      if (wait > 0) {
+        b.disabled = true;
+        setTimeout(() => (b.disabled = false), wait);
+      }
+      return b;
+    };
+    const card = h("div", { class: "approval", role: "alertdialog", "aria-label": "Fry asks for permission" });
+    const who = req.runName ? `The run “${req.runName}” asks to:` : req.agent ? `${req.agent.id} asks to:` : "Fry asks to:";
+    card.append(h("div", { class: "approval-head" }, icon("lock"), h("span", { text: who }), list.length > 1 ? h("span", { class: "count", text: `1 of ${list.length}` }) : null));
+    card.append(h("div", { class: "approval-title" }, h("span", { class: "tool-name", text: req.tool }), h("code", { text: req.title })));
+    if (req.detail) {
+      const looksDiff = /^[-+ @]/m.test(req.detail) && /^\+/m.test(req.detail);
+      card.append(looksDiff ? diffFromText(req.detail) : h("pre", { class: "approval-detail", text: req.detail }));
+    }
+    if (req.review) card.append(h("div", { class: "approval-review", text: `Guardian: ${req.review}` }));
+    if (this.feedbackFor === req.callId) {
+      const fb = h("input", { type: "text", class: "feedback", placeholder: "Tell Fry what to do instead, then Enter" });
+      fb.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") void this.respond(req, "deny", fb.value.trim());
+        if (e.key === "Escape") {
+          this.feedbackFor = undefined;
+          this.schedule();
+        }
+      });
+      card.append(fb);
+      requestAnimationFrame(() => fb.focus());
+    }
+    const buttons = h("div", { class: "approval-buttons" });
+    if (req.agent) {
+      for (const o of req.agent.options) {
+        const decision = o.kind === "allow_once" ? "allow-once" : o.kind === "allow_always" ? "allow-session" : "deny";
+        buttons.append(button(o.name, o.kind === "allow_once" ? "y" : o.kind === "allow_always" ? "a" : "n", o.kind.startsWith("allow") ? "primary" : "", () => void this.respond(req, decision)));
+      }
+    } else {
+      buttons.append(button("Allow", "y", "primary", () => void this.respond(req, "allow-once")));
+      if (!req.runId || req.tool !== "workflow-gate") buttons.append(button(`Allow for this session`, "a", "", () => void this.respond(req, "allow-session")));
+      buttons.append(button("Deny", "n", "danger", () => void this.respond(req, "deny")));
+      buttons.append(
+        button("Deny and say why", "f", "", () => {
+          this.feedbackFor = req.callId;
+          this.schedule();
+        }),
+      );
+    }
+    if (!req.agent && req.suggestedRule && !(req.runId && req.tool === "workflow-gate")) buttons.append(h("span", { class: "rule", text: `“Allow for this session” adds ${req.suggestedRule}` }));
+    card.append(buttons);
+    this.approvalsEl.append(card);
+  }
+
+  private async respond(req: Approval, decision: string, feedback?: string): Promise<void> {
+    const shown = this.approvalShownAt.get(req.callId) ?? 0;
+    if (Date.now() - shown < this.host.info.approvalDelayMs) return;
+    this.feedbackFor = undefined;
+    try {
+      await api.post(`sessions/${this.sessionId}/respond`, { callId: req.callId, decision, ...(feedback ? { feedback } : {}) });
+    } catch (error) {
+      toast("warning", (error as Error).message);
+    }
+    this.input.focus();
+  }
+
+  private renderQueuedList(): void {
+    clear(this.queuedEl);
+    for (const q of this.state?.queued ?? []) this.queuedEl.append(h("div", { class: "queued-item", title: "Sent at the next step" }, h("span", { class: "label", text: "queued" }), h("span", { text: q })));
+  }
+
+  private renderWorking(): void {
+    const s = this.state;
+    const what = s?.working ? (s.working === "compacting" ? "Summarising older messages…" : "Handing off to a fresh session…") : s?.shellRunning ? "Running your command…" : s?.busy ? (this.allApprovals().length > 0 ? "Waiting for you" : "Working…") : s?.run ? `Workflow ${s.run.name} is running…` : "";
+    this.working.classList.toggle("hidden", !what);
+    clear(this.working);
+    if (what) this.working.append(h("span", { class: "spinner" }), h("span", { text: what }), ...(s?.busy ? [h("span", { class: "hint", text: "Esc to interrupt" })] : []));
+    this.sendButton.replaceChildren(icon(s?.busy && !this.input.value.trim() ? "stop" : "send"));
+    this.sendButton.title = s?.busy && !this.input.value.trim() ? "Interrupt (Esc)" : "Send (Enter)";
+  }
+
+  private renderStatus(): void {
+    const s = this.state;
+    clear(this.status);
+    if (!s) {
+      this.status.append(h("span", { class: "muted", text: this.connected ? "Loading…" : "Connecting…" }));
+      return;
+    }
+    const mode = h("button", { type: "button", class: `pill mode-${s.mode}`, title: "Permission mode (Shift+Tab)", text: s.mode, disabled: !s.writable });
+    mode.addEventListener("click", () => menu(mode, this.host.info.modes.map((m) => ({ label: m, detail: MODE_HELP[m], checked: m === s.mode, onClick: () => void this.settings({ mode: m }) }))));
+    const model = h("button", { type: "button", class: "pill", title: "Model", text: s.agentModel ? `${s.model} · ${s.agentModel}` : s.model, disabled: !s.writable });
+    model.addEventListener("click", () => this.host.openModelPicker(this));
+    this.status.append(mode, model);
+    if (s.reasoning) {
+      const effort = h("button", { type: "button", class: "pill", title: "Reasoning effort", text: s.effort ?? "default effort", disabled: !s.writable });
+      effort.addEventListener("click", () => menu(effort, EFFORTS.map((e) => ({ label: e, checked: e === s.effort, onClick: () => void this.settings({ effort: e }) }))));
+      this.status.append(effort);
+    }
+    const st = s.stats;
+    if (s.contextWindow > 0) {
+      const share = st.contextTokens / s.contextWindow;
+      this.status.append(h("span", { class: `stat${share > 0.8 ? " warn" : ""}`, title: "Tokens in the context window", text: `${formatTokens(st.contextTokens)} ctx · ${Math.round(share * 100)}%` }));
+    }
+    if (st.cacheRead + st.input > 0) this.status.append(h("span", { class: "stat", title: "Share of prompt tokens served from cache", text: `cache ${Math.round(st.cacheHitRate * 100)}%` }));
+    this.status.append(h("span", { class: "stat", title: "Cost so far", text: formatCost(st.cost) }));
+    if (s.budget?.usd) this.status.append(h("span", { class: "stat", title: "Budget", text: `of ${formatCost(s.budget.usd)}` }));
+    if (s.sandbox) this.status.append(h("span", { class: "stat ok", title: "Shell commands run in the sandbox", text: "sandboxed" }));
+    if (!this.connected) this.status.append(h("span", { class: "stat warn", text: "reconnecting…" }));
+  }
+
+  private renderSide(): void {
+    clear(this.side);
+    const s = this.state;
+    const todos = s?.todos ?? [];
+    const section = (title: string, body: Node) => h("section", null, h("h3", { text: title }), body);
+    if (todos.length > 0) {
+      const done = todos.filter((t) => t.status === "completed").length;
+      this.side.append(
+        section(
+          `Tasks · ${done}/${todos.length}`,
+          h(
+            "ul",
+            { class: "todos" },
+            todos.map((t) => h("li", { class: t.status }, h("span", { class: "mark", text: t.status === "completed" ? "✓" : t.status === "in_progress" ? "◐" : "○" }), h("span", { text: t.status === "in_progress" && t.activeForm ? t.activeForm : t.content }))),
+          ),
+        ),
+      );
+    }
+    const subs = this.model.subagents();
+    if (subs.length > 0) {
+      this.side.append(
+        section(
+          "Subagents",
+          h(
+            "ul",
+            { class: "tree" },
+            subs.map((a) => {
+              const li = h("li", { class: a.status }, h("span", { class: `dot ${a.status === "done" ? "done" : a.status === "error" ? "error" : "running"}` }), h("span", { class: "agent", text: a.agent }), h("span", { class: "desc", text: a.description }));
+              if (a.childId) {
+                li.classList.add("clickable");
+                li.title = "Open its session";
+                li.addEventListener("click", () => this.host.openSession(a.childId!, { readOnly: true }));
+              }
+              if (a.status === "running" && a.progress) li.append(h("div", { class: "progress", text: a.progress }));
+              return li;
+            }),
+          ),
+        ),
+      );
+    }
+    if (s?.run) {
+      const open = h("button", { type: "button", class: "link", text: `${s.run.name} is running · open` });
+      open.addEventListener("click", () => this.host.openRun(s.run!.id));
+      this.side.append(section("Workflow", open));
+    }
+    if (s) {
+      const st = s.stats;
+      const rows: [string, string][] = [
+        ["Model", s.modelName || s.model],
+        ["Turns", String(st.turns)],
+        ["Context", s.contextWindow ? `${formatTokens(st.contextTokens)} of ${formatTokens(s.contextWindow)}` : "—"],
+        ["Cache hits", `${Math.round(st.cacheHitRate * 100)}%`],
+        ["Input", `${formatTokens(st.input)} new · ${formatTokens(st.cacheRead)} cached`],
+        ["Output", formatTokens(st.output)],
+        ["Cost", formatCost(st.cost)],
+      ];
+      if (s.allowed.length > 0) rows.push(["Allowed", s.allowed.join(", ")]);
+      this.side.append(section("Session", h("dl", { class: "facts" }, rows.flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { text: v })]))));
+    }
+  }
+
+  // ── input ──────────────────────────────────────────────────────
+
+  private autosize(): void {
+    this.input.style.height = "auto";
+    this.input.style.height = `${Math.min(this.input.scrollHeight, window.innerHeight * 0.4)}px`;
+    this.renderWorking();
+  }
+
+  private onKey(e: KeyboardEvent): void {
+    if (!this.suggest.classList.contains("hidden")) {
+      const items = this.suggestItems();
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        this.suggestIndex = (this.suggestIndex + (e.key === "ArrowDown" ? 1 : -1) + items.length) % Math.max(1, items.length);
+        this.renderSuggest(items);
+        return;
+      }
+      if ((e.key === "Tab" || e.key === "Enter") && items[this.suggestIndex]) {
+        const c = items[this.suggestIndex]!;
+        const complete = `/${c.name} `;
+        if (e.key === "Tab" || this.input.value.trim() !== `/${c.name}`) {
+          e.preventDefault();
+          this.input.value = complete;
+          this.updateSuggest();
+          return;
+        }
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        this.suggest.classList.add("hidden");
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.isComposing) {
+      e.preventDefault();
+      this.send();
+      return;
+    }
+    if (e.key === "Escape") {
+      if (this.state?.busy || this.state?.shellRunning) {
+        e.preventDefault();
+        this.interrupt();
+      }
+      return;
+    }
+    const atStart = this.input.selectionStart === 0 && this.input.selectionEnd === 0;
+    const atEnd = this.input.selectionStart === this.input.value.length;
+    if ((e.key === "ArrowUp" && atStart) || (e.ctrlKey && e.key === "p")) {
+      if (this.history.length === 0) return;
+      e.preventDefault();
+      this.historyAt = this.historyAt < 0 ? this.history.length - 1 : Math.max(0, this.historyAt - 1);
+      this.input.value = this.history[this.historyAt] ?? "";
+      this.autosize();
+    } else if ((e.key === "ArrowDown" && atEnd && this.historyAt >= 0) || (e.ctrlKey && e.key === "n")) {
+      e.preventDefault();
+      this.historyAt = this.historyAt + 1;
+      if (this.historyAt >= this.history.length) {
+        this.historyAt = -1;
+        this.input.value = "";
+      } else this.input.value = this.history[this.historyAt] ?? "";
+      this.autosize();
+    }
+  }
+
+  /** Keys that work anywhere in the chat (the app passes them on). Returns true if handled. */
+  globalKey(e: KeyboardEvent): boolean {
+    if (e.key === "Tab" && e.shiftKey && this.state?.writable) {
+      e.preventDefault();
+      const modes = this.host.info.modes;
+      const next = modes[(modes.indexOf(this.state.mode) + 1) % modes.length]!;
+      void this.settings({ mode: next });
+      return true;
+    }
+    const typing = document.activeElement === this.input && this.input.value !== "";
+    const inField = document.activeElement instanceof HTMLInputElement || (document.activeElement instanceof HTMLTextAreaElement && document.activeElement !== this.input);
+    const req = this.allApprovals()[0];
+    if (req && !typing && !inField && !e.ctrlKey && !e.metaKey && !e.altKey && this.feedbackFor === undefined) {
+      const k = e.key.toLowerCase();
+      const option = (kind: string) => req.agent?.options.find((o) => o.kind === kind);
+      if (k === "y") void this.respond(req, "allow-once");
+      else if (k === "a" && (!req.agent || option("allow_always"))) void this.respond(req, "allow-session");
+      else if (k === "n") void this.respond(req, "deny");
+      else if (k === "f" && !req.agent) {
+        this.feedbackFor = req.callId;
+        this.schedule();
+      } else return false;
+      e.preventDefault();
+      return true;
+    }
+    if (e.key === "Escape" && !layerOpen() && (this.state?.busy || this.state?.shellRunning)) {
+      this.interrupt();
+      return true;
+    }
+    return false;
+  }
+
+  private suggestItems() {
+    const v = this.input.value;
+    if (!v.startsWith("/") || v.includes(" ") || v.includes("\n")) return [];
+    const q = v.slice(1).toLowerCase();
+    return this.commands.filter((c) => c.name.toLowerCase().startsWith(q)).slice(0, 12);
+  }
+
+  private updateSuggest(): void {
+    const items = this.suggestItems();
+    this.suggestIndex = 0;
+    this.renderSuggest(items);
+  }
+
+  private renderSuggest(items: ReturnType<ChatView["suggestItems"]>): void {
+    clear(this.suggest);
+    this.suggest.classList.toggle("hidden", items.length === 0);
+    items.forEach((c, i) => {
+      const row = h("div", { class: `suggest-item${i === this.suggestIndex ? " active" : ""}`, role: "option" }, h("span", { class: "name", text: `/${c.name}` }), c.argumentHint ? h("span", { class: "hint", text: c.argumentHint }) : null, h("span", { class: "desc", text: `${c.kind === "skill" ? "skill · " : ""}${c.description}` }));
+      row.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        this.input.value = `/${c.name} `;
+        this.updateSuggest();
+        this.input.focus();
+      });
+      this.suggest.append(row);
+    });
+  }
+
+  send(textArg?: string): void {
+    const text = (textArg ?? this.input.value).trim();
+    if (!text || (this.state && !this.state.writable)) return;
+    if (textArg === undefined) {
+      this.input.value = "";
+      this.autosize();
+      this.suggest.classList.add("hidden");
+      if (this.history.at(-1) !== text) this.history.push(text);
+      this.history = this.history.slice(-200);
+      this.historyAt = -1;
+      try {
+        localStorage.setItem("fry.history", JSON.stringify(this.history));
+      } catch {
+        // Storage may be full or blocked; history is a convenience.
+      }
+    }
+    this.stick = true;
+    void api
+      .post<CommandResult>(`sessions/${this.sessionId}/prompt`, { text })
+      .then((r) => this.host.handleResult(r, this))
+      .catch((error: Error) => toast("warning", error.message));
+    this.host.sessionsChanged();
+  }
+
+  /** Run a command line and act on its answer. */
+  async command(line: string): Promise<CommandResult> {
+    const r = await api.post<CommandResult>(`sessions/${this.sessionId}/command`, { line });
+    this.host.handleResult(r, this);
+    return r;
+  }
+
+  interrupt(): void {
+    void api.post(`sessions/${this.sessionId}/abort`).catch(() => {});
+  }
+
+  async settings(body: Record<string, string>): Promise<void> {
+    try {
+      const r = await api.post<CommandResult>(`sessions/${this.sessionId}/settings`, body);
+      if (r.text) toast(r.level ?? "info", r.text);
+    } catch (error) {
+      toast("warning", (error as Error).message);
+    }
+    closeLayer();
+  }
+}
+
+/** The details panel: hidden or shown beside the chat when there is room, over it when not. */
+export function toggleSidePanel(): void {
+  const narrow = window.matchMedia("(max-width: 1100px)").matches;
+  document.body.classList.remove("show-sidebar");
+  document.body.classList.toggle(narrow ? "show-side" : "hide-side");
+}
+
+const MODE_HELP: Record<string, string> = {
+  ask: "asks before edits and commands",
+  "auto-edit": "edits freely, asks before commands",
+  auto: "a guardian model decides what to ask you",
+  full: "never asks (hard limits still apply)",
+  plan: "reads and plans, changes nothing",
+};
+
+/** An approval's detail that is a unified diff, drawn as one. */
+function diffFromText(text: string): HTMLElement {
+  const lines = text.split("\n").filter((l) => !l.startsWith("---") && !l.startsWith("+++") && !l.startsWith("@@"));
+  if (lines.length === 0) return terminal(text);
+  return diffView({ hunks: [lines.map((l) => ({ kind: l.startsWith("+") ? ("add" as const) : l.startsWith("-") ? ("del" as const) : ("context" as const), text: l.slice(1) }))] }, 60);
+}

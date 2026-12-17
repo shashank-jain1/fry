@@ -52,6 +52,7 @@ export {
   MAX_LOOP,
   type ParallelStep,
   parseWorkflow,
+  locateProblems,
   type PromptStep,
   type RunStep,
   SHORTHAND_KINDS,

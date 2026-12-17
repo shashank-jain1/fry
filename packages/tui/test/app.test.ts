@@ -761,6 +761,55 @@ describe("ChatApp with tools", () => {
     app.stop();
   });
 
+  it("/remote starts remote control, shows the link and viewers, and stops", async () => {
+    const calls: string[] = [];
+    let on = false;
+    let viewers = 0;
+    const { app, terminal } = setupScripted({
+      app: {
+        remote: {
+          start: async (opts) => {
+            calls.push(`start ${opts.host ?? "default"}`);
+            on = true;
+            return { url: "http://192.168.1.9:4000/#k=secret", host: opts.host ?? "127.0.0.1" };
+          },
+          stop: async () => {
+            calls.push("stop");
+            on = false;
+          },
+          running: () => on,
+          viewers: () => viewers,
+          switched: (from) => void calls.push(`switched from ${from}`),
+          url: () => (on ? "http://192.168.1.9:4000/#k=secret" : undefined),
+        },
+      },
+    });
+    void app.run();
+    app.submit("/remote --host 0.0.0.0");
+    await settle(terminal);
+    let text = plain(terminal.lines()).join("\n");
+    expect(calls).toEqual(["start 0.0.0.0"]);
+    expect(text).toContain("http://192.168.1.9:4000/#k=secret");
+    expect(text).toContain("Listening on the network");
+    // The QR code is drawn with half blocks.
+    expect(text).toContain("▀▀▀▀▀▀▀");
+    expect(text).toContain("remote: 0 viewers");
+    viewers = 1;
+    await new Promise((r) => setTimeout(r, 1100));
+    await settle(terminal);
+    expect(plain(terminal.lines()).join("\n")).toContain("remote: 1 viewer");
+    app.submit("/new");
+    await settle(terminal);
+    expect(calls.some((c) => c.startsWith("switched from ses_"))).toBe(true);
+    app.submit("/remote off");
+    await settle(terminal);
+    text = plain(terminal.lines()).join("\n");
+    expect(calls.at(-1)).toBe("stop");
+    expect(text).toContain("Remote control is off.");
+    expect(text).not.toContain("remote: 1 viewer");
+    app.stop();
+  });
+
   it("ctrl+c closes a picker, then quits as usual", async () => {
     const { app, terminal } = setupScripted({ app: { agents: () => [{ id: "claude", name: "Claude Agent", command: "claude", args: [], source: "known", status: "ready" }] } });
     const done = app.run();

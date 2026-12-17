@@ -2,7 +2,7 @@
 
 A coding agent and personal assistant for the terminal. Fry reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky (or lets a guardian model decide in auto mode), and logs every step so a session can be resumed, replayed and measured. It works with about 40 model providers, local Ollama models, and coding agents already on your machine (Claude Code, opencode, Copilot and anything that speaks ACP). As a personal assistant it remembers what you tell it, can be reached from Telegram, and runs jobs on a schedule or when a webhook arrives.
 
-**The user guide is in [docs/user](docs/user/README.md).** The design is in [PLAN.md](PLAN.md), and each phase's design doc is in [docs/phases](docs/phases/). Fry is at **Phase 6** (hardening).
+**The user guide is in [docs/user](docs/user/README.md).** The design is in [PLAN.md](PLAN.md), and each phase's design doc is in [docs/phases](docs/phases/). Fry is at **Phase 7** (GUI).
 
 ## Install
 
@@ -35,6 +35,8 @@ ln -s "$PWD/packages/cli/dist/main.js" ~/.local/bin/fry
 | `fry auth set\|add\|list\|remove` | Manage saved API keys; `add --label name` adds another key to a provider's pool |
 | `fry agents` | Coding agents Fry can drive (`--refresh` downloads the ACP registry); `fry agents install <id>` and `fry agents login <id>` set one up |
 | `fry delegate <goal>` | Manager mode: split a goal into tasks for agents in git worktrees, verify each, merge what passes |
+| `fry gui [folder]` | Open Fry in its own window; starts `fry serve` in the background if needed. See [the GUI](docs/user/gui.md) |
+| `fry serve` | Serve the GUI on 127.0.0.1 and print its sign-in link (`--port`, `--host`; `fry serve stop`) |
 | `fry acp` / `fry mcp` | Run Fry as an ACP agent (for Zed, JetBrains or another manager) or as an MCP server |
 | `fry export [id]` | Write a session as Markdown (`--format json` for raw events, `-o file`) |
 | `fry extensions` | Skills, commands, agents, hooks and MCP servers found for this folder |
@@ -53,7 +55,7 @@ Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, an
 
 Fry uses the whole terminal window: the conversation scrolls in its own area and the input box stays at the bottom. When you quit, the conversation is printed to your normal terminal. `--inline`, or `"fullscreen": false` in the config, draws below your prompt instead, in the terminal's own scrollback.
 
-Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/memory`, `/remember`, `/gateway`, `/delegate`, `/goal`, `/review`, `/security-review`, `/theme`, `/keys`, `/doctor`, `/exit`, plus your own commands and skills as `/name`.
+Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/memory`, `/remember`, `/gateway`, `/delegate`, `/goal`, `/review`, `/security-review`, `/theme`, `/keys`, `/doctor`, `/remote`, `/exit`, plus your own commands and skills as `/name`.
 
 - **Esc** interrupts the model and any running tools; work so far is kept.
 - **Mouse wheel, PageUp/PageDown, Home/End** scroll the conversation; **Ctrl+Shift+F** searches it. Dragging selects text and copies it to the clipboard.
@@ -151,6 +153,10 @@ Any provider pi-ai supports works with its usual API key: Anthropic, Google, Ope
 
 **Manager mode.** `fry delegate "add retries; add a --verbose flag" --agents opencode,claude --check "pnpm test" --review` asks the planner to split the goal, gives each task to an agent in its own git worktree, then verifies each one itself: the diff, your checks, and optionally a second model's review. Tasks that pass are merged one at a time with the checks re-run after each; failed ones stay on their `fry/…` branch. In ask mode every merge waits for your approval. `/delegate` does the same in the TUI with a live task board.
 
+## GUI
+
+`fry gui [folder]` opens Fry in a window of its own. It has the conversation with streaming Markdown, tool cards and diffs, approval cards, the todo panel, the status bar and every slash command, on the same sessions as the terminal. It also has a task board for manager runs and a workflow viewer and editor. `fry serve` serves the same client to any browser on 127.0.0.1 behind a sign-in link. `/remote` inside `fry` shares the terminal's session with a browser or, with a QR code, a phone. Only one Fry writes to a session at a time; the others watch it read-only and can take over when it is free. A VS Code extension in `packages/vscode` puts the chat in the side bar over `fry acp`. See [the GUI](docs/user/gui.md).
+
 ## Personal assistant
 
 **Memory.** Fry keeps what it should remember in plain Markdown files you can read and edit: `USER.md` (about you), `MEMORY.md` (notes and facts; long facts get their own file under `memory/`), and a memory per project folder kept in Fry's data folder. Each new session gets them as a snapshot; the model saves to them with its `memory` tool, and you can with `/remember <text>` (which also works with agent backends and in chat). Entries that look like instructions or secrets are refused. `/memory` shows them and `/memory edit user` opens one in your editor. `SOUL.md` sets Fry's personality. Anything never saved can still be found: `fry search` and the `session_search` tool look through every past session.
@@ -182,7 +188,9 @@ The gateway's settings go under `"gateway"`: `cwd` (where chat sessions start, d
 | `packages/core` | Event log (SQLite), agent loop, tools, scheduler, permission engine, conversation projection, provider interface. No vendor SDKs |
 | `packages/providers` | Model access through [pi-ai](https://github.com/earendil-works/pi): about 40 providers, custom endpoints, Ollama, key pools, plus the demo model |
 | `packages/tui` | Terminal UI on [pi-tui](https://github.com/earendil-works/pi): streaming Markdown, tool cards with live output and diffs, todo panel, approval panel, status line, pickers |
-| `packages/cli` | The `fry` command |
+| `packages/cli` | The `fry` command, and the GUI server (`src/serve`) |
+| `packages/web` | The GUI client: plain TypeScript and DOM, no framework or bundler, served by `fry serve` |
+| `packages/vscode` | The VS Code extension: a side bar view over `fry acp`. `node scripts/package-vscode.mjs` builds the `.vsix` |
 
 How a turn works: the user message is appended to the log. Each step rebuilds the conversation from the log and streams the model's reply. A tool call starts as soon as its arguments are complete, often before the reply ends; results are logged in the order the model asked, and the model is called again until it answers without tools. The system prompt and tool list never change during a session. Volatile facts such as the date, working directory and permission mode travel in a user-role `<environment>` note that is re-sent only when they change, so the prompt cache prefix stays byte-identical across turns.
 

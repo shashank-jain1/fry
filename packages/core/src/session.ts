@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { agentParts } from "./models/resolve.js";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +7,7 @@ import { environmentSnapshot, snapshotsEqual } from "./environment.js";
 import type { LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent, TurnEndReason } from "./events.js";
 import { type InstructionFile, loadInstructions } from "./instructions.js";
 import type { MemoryStore } from "./memory/store.js";
-import type { EventLog } from "./log.js";
+import { type EventLog, SessionBusyError } from "./log.js";
 import { AGENT_TOOL, checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "./permissions.js";
 import { flaggedBecause, Guardian, GUARDIAN_MAX_BLOCKS, type GuardianContext } from "./guardian.js";
 import { isInside } from "./tools/files.js";
@@ -191,6 +191,9 @@ const HALT_AT = 6;
  */
 export class Session {
   private currentId: string;
+  /** This object's lease holder id, and the sessions it holds (Phase 7 §4). */
+  private readonly leaseHolder = randomUUID();
+  private readonly leased = new Set<string>();
   private readonly opts: SessionOptions;
   private modelInfo: ModelInfo;
   private listeners = new Set<Listener>();
@@ -304,12 +307,16 @@ export class Session {
       opts.log.append(id, { type: "context.fork", parentId, uptoSeq: opts.subagent.forkUpto });
     }
     const session = new Session(id, opts, opts.mode ?? "ask");
+    session.lease(id);
     if (session.permissionMode !== "ask") session.record({ type: "mode.changed", mode: session.permissionMode });
     return session;
   }
 
   static resume(id: string, opts: SessionOptions): Session {
     if (!opts.log.getSession(id)) throw new Error(`No session ${id}`);
+    // Refuse before building anything when another process is writing this session.
+    const busy = opts.log.leaseHolder(id);
+    if (busy && busy.pid !== process.pid) throw new SessionBusyError(id, busy);
     const events = opts.log.events(id);
     let mode: PermissionMode = "ask";
     let todos: TodoItem[] = [];
@@ -318,6 +325,7 @@ export class Session {
       if (e.type === "tool.result" && e.name === "todo" && Array.isArray(e.details?.todos)) todos = e.details.todos as TodoItem[];
     }
     const session = new Session(id, opts, mode);
+    session.lease(id);
     session.state.todos = todos;
     if (sessionStats(events).model !== modelRef(opts.model)) {
       session.record({ type: "model.changed", model: modelRef(opts.model) });
@@ -1287,6 +1295,7 @@ export class Session {
     if (title) log.setTitle(childId, title.endsWith("(cont.)") ? title : `${title} (cont.)`);
     this.record({ type: "session.handoff", childId, reason });
     this.currentId = childId;
+    this.lease(childId);
     this.opts.provider.closeSession?.(parentId);
     for (const f of restored.files) this.state.files.mark(resolvePathIn(cwd, f.path));
     this.emit({ type: "session.switched", sessionId: childId, from: parentId, to: childId });
@@ -1301,6 +1310,7 @@ export class Session {
     if (start?.type !== "context.handoff") return undefined;
     const from = this.id;
     this.currentId = start.parentId;
+    this.lease(start.parentId);
     this.emit({ type: "session.switched", sessionId: this.id, from, to: this.id });
     this.record({ type: "notice", level: "info", text: `Returned from ${from} to this session.` });
     return this.id;
@@ -1788,7 +1798,14 @@ export class Session {
     });
   }
 
+  private lease(id: string): void {
+    this.opts.log.acquireLease(id, this.leaseHolder);
+    this.leased.add(id);
+  }
+
   close(): void {
+    for (const id of this.leased) this.opts.log.releaseLease(id, this.leaseHolder);
+    this.leased.clear();
     void this.agentBridge?.close();
     this.agentBridge = undefined;
     if (this.hooks.has("SessionEnd")) void this.hooks.run("SessionEnd", this.hookPayload({ source: "other" })).catch(() => {});

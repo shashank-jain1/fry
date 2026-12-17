@@ -16,6 +16,7 @@
     "@fry/core": "workspace:*",
     "@fry/providers": "workspace:*",
     "@fry/tui": "workspace:*",
+    "@fry/web": "workspace:*",
     "@modelcontextprotocol/sdk": "1.32.2"
   }
 }

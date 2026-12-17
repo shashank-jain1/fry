@@ -1,5 +1,4 @@
-import { closeSync, openSync, readSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import {
   type CommandInfo,
   type Effort,
@@ -25,6 +24,7 @@ import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan,
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { CONTEXT_COMMANDS, runContextCommand } from "./context-commands.js";
+import { COMMANDS, INIT_PROMPT, withAttachments } from "./shared.js";
 import {
   CombinedAutocompleteProvider,
   type Component,
@@ -42,12 +42,13 @@ import {
 import { type ApprovalAnswer, ApprovalPanel } from "./approval.js";
 import { Banner } from "./banner.js";
 import { copyToClipboard } from "./clipboard.js";
-import { attachmentBlock, MODE_DESCRIPTIONS, modeBadge, type NoticeLevel, NoticeView, StatusBar, splitAttachments, WorkingIndicator } from "./components.js";
+import { MODE_DESCRIPTIONS, modeBadge, type NoticeLevel, NoticeView, StatusBar, splitAttachments, WorkingIndicator } from "./components.js";
 import { Picker, SecretPrompt } from "./picker.js";
 import { formatCost, formatPercent, formatTokens, modelLabel, prettyModel, relativeTime, shortenPath } from "./format.js";
 import { Theme, type ThemeColors } from "./theme.js";
 import { type ThemeInfo, loadThemes, pickTheme } from "./themes.js";
 import { ACTIONS, type AppAction, type KeybindingsConfig, KeyMap, loadKeybindings, resolveKeybindings } from "./keybindings.js";
+import { qrLines } from "./qr.js";
 import { StatusArea, type StatusLineConfig, type StatusLineInput, StatusLineRunner } from "./status-line.js";
 import { TodoPanel, todoLine } from "./todos.js";
 import { TranscriptBuilder } from "./transcript.js";
@@ -63,6 +64,20 @@ export interface GatewayControl {
   hasToken(): boolean;
   /** Check a Telegram bot token with Telegram and save it; resolves with the bot's username. */
   connect(token: string): Promise<string>;
+}
+
+/** What /remote needs from the CLI (Phase 7 §9): a GUI server on this terminal's session. */
+export interface RemoteControl {
+  /** Start serving; resolves with the link to open and the address it listens on. */
+  start(opts: { host?: string }): Promise<{ url: string; host: string }>;
+  stop(): Promise<void>;
+  running(): boolean;
+  /** Browser streams attached now. */
+  viewers(): number;
+  /** The terminal moved to another session; browsers follow. */
+  switched(previousId: string, session: Session): void;
+  /** The link, while running. */
+  url(): string | undefined;
 }
 
 export interface ChatAppOptions {
@@ -124,6 +139,8 @@ export interface ChatAppOptions {
   memory?: MemoryStore;
   /** The gateway's setup and pairing, for /gateway (Phase 5 §6). */
   gateway?: GatewayControl;
+  /** /remote: drive this session from a browser (Phase 7 §9). */
+  remote?: RemoteControl;
   /**
    * Runs a setup command (an install, an agent's own login) with the terminal handed over to
    * it. Tests pass their own; by default the command is spawned with inherited stdio.
@@ -159,36 +176,7 @@ export interface WorkflowLauncher {
   start(target: string, inputs: Record<string, unknown>, opts: { resume: boolean; session: Session }): Promise<{ run: WorkflowRun; name: string }>;
 }
 
-/** What /init asks the model to do. */
-const INIT_PROMPT = `Look through this project and write an AGENTS.md file at its root for future coding agents. Cover: what the project is, how it is laid out, how to build, test and lint it (the exact commands), code style and conventions you can see, and anything surprising. Keep it short and factual, under about 80 lines; do not invent anything you cannot confirm from the files. If an AGENTS.md or CLAUDE.md already exists, read it and improve it instead of starting over.`;
-
 const EFFORTS: Effort[] = ["off", "low", "medium", "high", "max"];
-
-const COMMANDS = [
-  { name: "help", description: "Show commands and keys" },
-  { name: "model", description: "Pick a model, or /model <name>", argumentHint: "<name>" },
-  { name: "effort", description: "Reasoning effort: off, low, medium, high, max", argumentHint: "<level>" },
-  { name: "new", description: "Start a new session" },
-  { name: "sessions", description: "Open a recent session" },
-  { name: "usage", description: "Tokens, cache and cost for this session" },
-  { name: "mode", description: "Permission mode: ask, auto-edit, auto, full, plan", argumentHint: "<mode>" },
-  { name: "todos", description: "Show the task list" },
-  { name: "init", description: "Write an AGENTS.md describing this project" },
-  { name: "thinking", description: "Show or hide the model's thinking" },
-  { name: "extensions", description: "Skills, commands, agents, hooks and MCP servers that were loaded" },
-  { name: "workflow", description: "Run a workflow: /workflow <name> key=value …, or list them", argumentHint: "<name> [key=value …]" },
-  { name: "delegate", description: "Hand a goal to agents in git worktrees; verify, then merge what passes", argumentHint: "<goal> [--agents a,b] [--check cmd]" },
-  { name: "goal", description: "Keep working until a goal is met: /goal <condition> [--check cmd] [--max n]", argumentHint: "<condition>" },
-  { name: "agents", description: "Set up coding agents: install, sign in, choose one as the model" },
-  { name: "memory", description: "What Fry remembers; /memory edit [user|memory|project|soul] opens a file" },
-  { name: "remember", description: "Save something for future sessions: /remember <text>" },
-  { name: "doctor", description: "Check what works and what does not, with fixes" },
-  { name: "gateway", description: "Chat with Fry from Telegram: connect a bot, approve people" },
-  { name: "theme", description: "Pick a colour theme, previewed as you move; /theme <name> sets one", argumentHint: "<name>" },
-  { name: "keys", description: "Every key binding, and where to change them" },
-  { name: "exit", description: "Quit Fry" },
-  ...CONTEXT_COMMANDS,
-];
 
 /** The interactive chat screen. All state comes from session events; the UI only draws them. */
 export class ChatApp {
@@ -370,6 +358,8 @@ export class ChatApp {
   }
 
   stop(): void {
+    if (this.remoteTimer) clearInterval(this.remoteTimer);
+    if (this.opts.remote?.running()) void this.opts.remote.stop();
     this.workflow?.run.abort();
     this.statusRunner?.stop();
     this.stopTicker();
@@ -381,6 +371,67 @@ export class ChatApp {
     this.exit?.();
   }
 
+  // ── /remote (Phase 7 §9) ───────────────────────────────────────
+
+  private remoteTimer: ReturnType<typeof setInterval> | undefined;
+  private remoteViewers = -1;
+
+  private async remoteCommand(arg: string): Promise<void> {
+    const remote = this.opts.remote;
+    if (!remote) return this.notice("info", "Remote control is not available here. `fry gui` opens Fry in a window.");
+    const words = arg.trim().split(/\s+/).filter(Boolean);
+    if (words[0] === "off" || words[0] === "stop") {
+      if (!remote.running()) return this.notice("info", "Remote control is not on.");
+      await remote.stop();
+      if (this.remoteTimer) clearInterval(this.remoteTimer);
+      this.remoteTimer = undefined;
+      this.refreshStatus();
+      return this.notice("success", "Remote control is off. The link no longer works.");
+    }
+    const hostAt = words.indexOf("--host");
+    const host = hostAt >= 0 ? words[hostAt + 1] : undefined;
+    if (hostAt >= 0 && !host) return this.notice("warning", "Usage: /remote [--host <address>] | /remote off");
+    if (remote.running()) {
+      if (host) return this.notice("info", "Remote control is already on. /remote off first to listen elsewhere.");
+      return this.showRemote(remote.url() ?? "", false);
+    }
+    let started: { url: string; host: string };
+    try {
+      started = await remote.start(host ? { host } : {});
+    } catch (error) {
+      return this.notice("warning", `Could not start remote control: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    this.remoteViewers = -1;
+    this.remoteTimer = setInterval(() => {
+      const n = remote.running() ? remote.viewers() : 0;
+      if (n !== this.remoteViewers) {
+        this.remoteViewers = n;
+        this.refreshStatus();
+        this.tui.requestRender();
+      }
+    }, 1000);
+    this.remoteTimer.unref?.();
+    this.refreshStatus();
+    this.showRemote(started.url, !["127.0.0.1", "localhost", "::1"].includes(started.host));
+  }
+
+  private showRemote(url: string, network: boolean): void {
+    const t = this.theme;
+    const lines = [
+      network
+        ? t.fg("warning", "Listening on the network: anyone who has this link can drive this session, which can run commands here. The connection is not encrypted; use a network you trust.")
+        : "Open this link in a browser on this computer, or through an SSH tunnel:",
+      "",
+      `  ${url}`,
+      "",
+      ...(network ? qrLines(url).map((l) => `  ${l}`) : []),
+      ...(network ? [""] : []),
+      network ? "Scan it with a phone on the same network." : t.fg("muted", "For a phone on the same network: /remote off, then /remote --host 0.0.0.0."),
+      t.fg("muted", "The browser and this terminal drive the same session. /remote off stops it."),
+    ];
+    this.notice("info", lines.join("\n"));
+  }
+
   // ── session wiring ─────────────────────────────────────────────
 
   private newBuilder(): TranscriptBuilder {
@@ -389,6 +440,8 @@ export class ChatApp {
 
   private attach(session: Session): void {
     this.unsubscribe?.();
+    // Browsers on /remote follow the terminal to its new session.
+    if (this.session && this.session !== session && this.opts.remote?.running()) this.opts.remote.switched(this.session.id, session);
     this.session = session;
     this.agentReported = undefined;
     this.transcript.clear();
@@ -579,6 +632,7 @@ export class ChatApp {
       cacheHitRate: stats.cacheHitRate,
       cost: stats.total.cost,
       session: shortId(this.session.id),
+      ...(this.opts.remote?.running() ? { remote: remoteText(this.opts.remote.viewers()) } : {}),
     });
     // Throttled: the command runs at most every 300 ms however often this is called.
     this.statusRunner?.request();
@@ -756,26 +810,7 @@ export class ChatApp {
 
   /** Append the files named by "@path" mentions. The transcript still shows the message as typed. */
   private withAttachments(text: string): { text: string; read: string[] } {
-    const blocks: string[] = [];
-    const read: string[] = [];
-    const seen = new Set<string>();
-    for (const m of text.matchAll(/(?:^|\s)@(?:"([^"]+)"|(\S+))/g)) {
-      const token = m[1] ?? m[2] ?? "";
-      const candidates = m[1] ? [token] : [token, token.replace(/[.,;:!?)\]}'"]+$/, "")];
-      for (const candidate of candidates) {
-        if (!candidate) continue;
-        const file = readAttachment(this.opts.cwd, candidate);
-        if (!file) continue;
-        if (!seen.has(file.path)) {
-          seen.add(file.path);
-          blocks.push(file.block);
-          // A file attached whole counts as read, so the model can edit it straight away.
-          if (file.complete) read.push(file.abs);
-        }
-        break;
-      }
-    }
-    return { text: blocks.length > 0 ? `${text}\n\n${blocks.join("\n\n")}` : text, read };
+    return withAttachments(this.opts.cwd, text);
   }
 
   private cycleMode(): void {
@@ -1064,6 +1099,8 @@ export class ChatApp {
       }
       case "gateway":
         return this.gatewayHub();
+      case "remote":
+        return void this.remoteCommand(arg);
       default: {
         if (CONTEXT_COMMANDS.some((c) => c.name === name)) {
           const out = await runContextCommand(this.session, name, arg, this.theme);
@@ -1549,8 +1586,15 @@ export class ChatApp {
     this.showPicker(items, "Open a session", (id) => {
       if (id === this.session.id) return;
       if (this.session.busy) return this.notice("warning", "Wait for the current reply, or press esc first.");
+      // Opened before the current one closes: a session open in another Fry (or GUI) is refused.
+      let next: Session;
+      try {
+        next = this.opts.openSession(id, this.session.model);
+      } catch (error) {
+        return this.notice("warning", error instanceof Error ? error.message : String(error));
+      }
       this.session.close();
-      this.attach(this.opts.openSession(id, this.session.model));
+      this.attach(next);
       this.notice("success", "Session resumed.");
     });
   }
@@ -1637,41 +1681,6 @@ function isLogged(event: SessionEvent): event is LoggedEvent {
   return "seq" in event;
 }
 
-/** Files larger than this are cut when attached with "@". */
-const MAX_ATTACHMENT_BYTES = 100 * 1024;
-
-/** Read a file named by an "@" mention: it must be a text file inside `cwd`. */
-function readAttachment(cwd: string, token: string): { path: string; abs: string; block: string; complete: boolean } | undefined {
-  const abs = resolve(cwd, token);
-  const rel = relative(cwd, abs);
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
-  let size: number;
-  try {
-    const stat = statSync(abs);
-    if (!stat.isFile()) return undefined;
-    size = stat.size;
-  } catch {
-    return undefined;
-  }
-  let bytes: Buffer;
-  try {
-    const fd = openSync(abs, "r");
-    try {
-      const buffer = Buffer.alloc(Math.min(size, MAX_ATTACHMENT_BYTES));
-      bytes = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0));
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return undefined;
-  }
-  if (bytes.subarray(0, 8192).includes(0)) return undefined;
-  let text = bytes.toString("utf8");
-  if (size > MAX_ATTACHMENT_BYTES) {
-    const cut = text.lastIndexOf("\n");
-    if (cut > 0) text = text.slice(0, cut);
-    text += `\n… (cut: the first ${Math.round(MAX_ATTACHMENT_BYTES / 1024)} KB of ${Math.round(size / 1024)} KB)`;
-  }
-  const path = rel.split(sep).join("/");
-  return { path, abs, block: attachmentBlock(path, text), complete: size <= MAX_ATTACHMENT_BYTES };
+function remoteText(viewers: number): string {
+  return `remote: ${viewers} viewer${viewers === 1 ? "" : "s"}`;
 }

@@ -27,6 +27,7 @@ import {
   type PermissionMode,
   Redactor,
   Session,
+  SessionBusyError,
   type SessionOptions,
   shortId,
   Checkpoints,
@@ -60,6 +61,8 @@ import { loadConfig, updateUserConfig, withProjectSettings } from "./config.js";
 import { extensionsReport, loadExtensions, projectRoot } from "./extensions.js";
 import { type WorkflowContext, workflowCommand, workflowLauncher } from "./workflows.js";
 import { desktopNotifier, watchForNotifications } from "./notify.js";
+import { createServeHost, guiCommand, runServe, stopServe } from "./serve/command.js";
+import { remoteControl } from "./serve/remote.js";
 
 const USAGE = `fry ${FRY_VERSION} — coding agent and personal assistant
 
@@ -87,6 +90,8 @@ Usage
   fry delegate <goal>       Split a goal into tasks for agents in git worktrees; verify, then merge what passes
                             (--agents claude,opencode  --check "pnpm test"  --review  --clean)
   fry agents                Coding agents Fry can drive (--all, --refresh for the ACP registry)
+  fry gui [folder]          Open Fry in its own window (starts \`fry serve\` in the background if needed)
+  fry serve                 Serve the GUI on 127.0.0.1 and print its link (--port, --host; \`fry serve stop\`)
   fry acp                   Run Fry as an ACP agent on stdio, for Zed, JetBrains or another manager
   fry mcp [--mode plan]     Run Fry as an MCP server on stdio (fry_run, fry_sessions, fry_workflow)
   fry trust [path]          Trust a folder: its .fry/settings.json may then allow tools and set the mode
@@ -147,6 +152,8 @@ async function main(): Promise<number> {
       repeat: { type: "string" },
       keep: { type: "boolean" },
       exec: { type: "string" },
+      port: { type: "string" },
+      host: { type: "string" },
       compare: { type: "string", multiple: true },
       in: { type: "string" },
       help: { type: "boolean", short: "h" },
@@ -180,6 +187,12 @@ async function main(): Promise<number> {
     print(["default", ...names].map((n) => `${n === (paths.profile ?? "default") ? "*" : " "} ${n}`).join("\n"));
     return print("Use one with `fry --profile <name>` (or FRY_PROFILE). A new name creates the profile on first use.");
   }
+  if (command === "serve" && rest[0] === "stop") return stopServe(paths.data, (l) => void print(l));
+  if (command === "gui") {
+    const passOn = [...(values.port ? ["--port", values.port] : []), ...(values.host ? ["--host", values.host] : []), ...(values.model ? ["--model", values.model] : [])];
+    return await guiCommand({ dataDir: paths.data, ...(rest[0] ? { folder: rest[0] } : {}), argv: passOn, print: (l) => void print(l) });
+  }
+  if (command === "serve" && rest.length > 0) return fail("Usage: fry serve [--port N] [--host ADDRESS] | fry serve stop");
   const auth = new AuthStore(paths.config);
   if (command === "auth") {
     const { pi } = await buildProvider(loadConfig(paths.config), { version: FRY_VERSION, auth, dataDir: paths.data, ollama: false });
@@ -372,6 +385,55 @@ async function main(): Promise<number> {
       return await runMcpServer(host, { mode: (values.mode as PermissionMode | undefined) ?? "plan" });
     }
 
+    if (command === "serve") {
+      if (chosen.notice) process.stderr.write(`fry: ${chosen.notice}\n`);
+      for (const n of built.notices) process.stderr.write(`fry: ${n}\n`);
+      const port = values.port !== undefined ? Number(values.port) : undefined;
+      if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) return fail("--port must be a number from 0 to 65535.");
+      const worker = createWorkerHost({
+        paths,
+        auth,
+        provider,
+        log,
+        model,
+        defaultCwd: cwd,
+        version: FRY_VERSION,
+        agentBackends: agentHost,
+        resolveModel: built.resolve,
+        ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
+        ...(built.roles.guardian ? { guardianModel: built.roles.guardian } : {}),
+        ...(values.effort ? { effort: values.effort as Effort } : {}),
+        ...(values.mode ? { mode: values.mode as PermissionMode } : {}),
+      });
+      const access = new AccessStore(paths.data);
+      const host = createServeHost({
+        worker,
+        log,
+        provider,
+        version: FRY_VERSION,
+        dataDir: paths.data,
+        configDir: paths.config,
+        ...(config.checks ? { checks: config.checks } : {}),
+        agents: () => agentHost.list(),
+        agentsReport: () => agentsReportText(agentHost.list()),
+        agentModels: async (agentId, dir) => (await agentHost.models?.(agentId, dir)) ?? [],
+        doctor: async () => formatChecks(await runDoctor(doctorContext())),
+        gateway: gatewayControl(paths.data, auth, config.gateway ?? {}),
+        ...(config.theme ? { theme: config.theme } : {}),
+        saveTheme: (name) => void updateUserConfig(paths.config, { theme: name }),
+        saveKey: (providerId, key) => {
+          auth.set(providerId === "gemini" ? "google" : providerId, key);
+          return auth.path;
+        },
+        onModelChange: (ref) => {
+          if (!ref.startsWith("demo")) writeState(statePath, { ...readState(statePath), lastModel: ref });
+        },
+        ownerChat: () => access.ownerChat(),
+        gatewayRunning: () => gatewayStatus(paths.data) !== undefined,
+      });
+      return await runServe(host, { dataDir: paths.data, ...(port !== undefined ? { port } : {}), ...(values.host ? { host: values.host } : {}), print: (l) => void print(l) });
+    }
+
     const smallModel = config.smallModel ? provider.resolveModel(config.smallModel) : undefined;
     let checkpoints: Checkpoints | undefined;
     if (config.checkpoints !== false) {
@@ -473,8 +535,10 @@ async function main(): Promise<number> {
       }
       return session;
     };
-    const newSession = (m: ModelInfo) => watched(Session.create({ ...base, model: m }));
-    const openSession = (id: string, m: ModelInfo) => watched(Session.resume(id, { ...base, model: m }));
+    // The session the terminal shows now, for /remote.
+    let current: Session | undefined;
+    const newSession = (m: ModelInfo) => (current = watched(Session.create({ ...base, model: m })));
+    const openSession = (id: string, m: ModelInfo) => (current = watched(Session.resume(id, { ...base, model: m })));
 
     let session: Session;
     if (values.resume) {
@@ -495,6 +559,34 @@ async function main(): Promise<number> {
       return await headless(session, text, values.json ?? false);
     }
 
+    const memoryStore = new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd });
+    const workflows = workflowLauncher(wfContext);
+    const delegate = delegateLauncher(wfContext, { dataDir: paths.data, ...(config.checks ? { checks: config.checks } : {}) });
+    const remote = remoteControl(
+      {
+        version: FRY_VERSION,
+        defaultCwd: cwd,
+        log,
+        provider,
+        agents: () => agentHost.list(),
+        agentsReport: () => agentsReportText(agentHost.list()),
+        agentModels: async (agentId, dir) => (await agentHost.models?.(agentId, dir)) ?? [],
+        doctor: async () => formatChecks(await runDoctor(doctorContext())),
+        gateway: gatewayControl(paths.data, auth, config.gateway ?? {}),
+        ...(config.theme ? { theme: config.theme } : {}),
+        saveTheme: (name) => void updateUserConfig(paths.config, { theme: name }),
+        saveKey: (providerId, key) => {
+          auth.set(providerId === "gemini" ? "google" : providerId, key);
+          return auth.path;
+        },
+        onModelChange: (ref) => {
+          if (!ref.startsWith("demo")) writeState(statePath, { ...readState(statePath), lastModel: ref });
+        },
+        memory: () => memoryStore,
+      },
+      () => current ?? session,
+      (s) => ({ session: s, cwd, commands: ext.commands, skills: ext.skills, extensionsReport: () => extensionsReport(ext), workflows, delegate, workflowContext: wfContext, memory: memoryStore }),
+    );
     const app = new ChatApp({
       terminal: new ProcessTerminal(),
       session,
@@ -508,18 +600,14 @@ async function main(): Promise<number> {
       commands: ext.commands,
       skills: ext.skills,
       extensionsReport: () => extensionsReport(ext),
-      workflows: workflowLauncher(wfContext),
-      delegate: delegateLauncher(wfContext, { dataDir: paths.data, ...(config.checks ? { checks: config.checks } : {}) }),
-      agentsReport: () => {
-        const list = agentHost.list();
-        const ready = list.filter((a) => a.status === "ready").map((a) => `  ✓ ${a.id.padEnd(10)} ${a.name} · /model agent/${a.id}`);
-        const rest = list.filter((a) => a.status === "installable").map((a) => `  · ${a.id.padEnd(10)} ${a.name} · ${a.installHint ?? ""}`);
-        return [ready.length ? "Ready:" : "No agents are installed.", ...ready, ...(rest.length ? ["Not installed:", ...rest] : []), "", AGENTS_SAFETY_NOTE].join("\n");
-      },
+      workflows,
+      delegate,
+      remote,
+      agentsReport: () => agentsReportText(agentHost.list()),
       agents: () => agentHost.list(),
       agentModels: async (agentId) => (await agentHost.models?.(agentId, cwd)) ?? [],
       refreshAgents: () => agentHost.refresh?.(),
-      memory: new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd }),
+      memory: memoryStore,
       gateway: gatewayControl(paths.data, auth, config.gateway ?? {}),
       ...(hint ? { hint } : {}),
       onModelChange: (ref) => {
@@ -750,6 +838,12 @@ function exportSession(log: EventLog, cwd: string, id: string | undefined, forma
 }
 
 /** /gateway in the TUI: status, pairing and the Telegram token (Phase 5 §6). */
+function agentsReportText(list: readonly { id: string; name: string; status: string; installHint?: string }[]): string {
+  const ready = list.filter((a) => a.status === "ready").map((a) => `  ✓ ${a.id.padEnd(10)} ${a.name} · /model agent/${a.id}`);
+  const rest = list.filter((a) => a.status === "installable").map((a) => `  · ${a.id.padEnd(10)} ${a.name} · ${a.installHint ?? ""}`);
+  return [ready.length ? "Ready:" : "No agents are installed.", ...ready, ...(rest.length ? ["Not installed:", ...rest] : []), "", AGENTS_SAFETY_NOTE].join("\n");
+}
+
 function gatewayControl(dataDir: string, auth: AuthStore, gateway: GatewayConfig): GatewayControl {
   const access = new AccessStore(dataDir);
   return {
@@ -801,7 +895,9 @@ function fail(message: string): number {
 main().then(
   (code) => process.exit(code),
   (error: unknown) => {
-    process.stderr.write(`fry: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+    // Errors Fry expects (a session open elsewhere) are said plainly; others keep their stack.
+    const plain = error instanceof SessionBusyError;
+    process.stderr.write(`fry: ${error instanceof Error ? (plain ? error.message : (error.stack ?? error.message)) : String(error)}\n`);
     process.exit(1);
   },
 );

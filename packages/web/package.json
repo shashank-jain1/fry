@@ -1,0 +1,17 @@
+{
+  "name": "@fry/web",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Fry's GUI: a web client for fry serve (Phase 7). Plain DOM, compiled with tsc, no bundler.",
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "public"
+  ],
+  "devDependencies": {
+    "@fry/core": "workspace:*"
+  }
+}

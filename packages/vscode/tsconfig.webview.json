@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "outDir": "media/out",
+    "declarationDir": "build/webview-types",
+    "tsBuildInfoFile": "build/webview.tsbuildinfo",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": [],
+    "module": "ES2022",
+    "moduleResolution": "Bundler",
+    "sourceMap": false,
+    "declarationMap": false
+  },
+  "include": ["src/webview", "src/state.ts", "../web/src/md.ts", "../web/src/ansi.ts", "../web/src/dom.ts"]
+}

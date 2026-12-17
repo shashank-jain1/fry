@@ -679,3 +679,29 @@ function memberIds(models: string[]): string[] {
     return n === 1 ? base : `${base}-${n}`;
   });
 }
+
+/**
+ * Where in the YAML each problem is, for an editor (Phase 7 §8): a problem's path
+ * ("steps[2].prompt") is looked up in the document; YAML errors carry their own position.
+ * Lines are 1-based; a problem whose path cannot be found has none.
+ */
+export function locateProblems(text: string, problems: readonly string[]): { text: string; line?: number }[] {
+  const doc = parseDocument(text, { prettyErrors: false, keepSourceTokens: false });
+  const lineOf = (offset: number) => text.slice(0, offset).split("\n").length;
+  const yamlErrors = doc.errors.map((e) => ({ text: `YAML: ${e.message.split("\n")[0]}`, line: lineOf(e.pos[0]) }));
+  return problems.map((problem) => {
+    const fromYaml = yamlErrors.find((e) => e.text === problem);
+    if (fromYaml) return fromYaml;
+    const colon = problem.indexOf(": ");
+    const path = colon > 0 ? problem.slice(0, colon) : "";
+    if (!path || /\s/.test(path)) return { text: problem };
+    const keys: (string | number)[] = [];
+    for (const m of path.matchAll(/([^.[\]]+)|\[(\d+)\]/g)) keys.push(m[2] !== undefined ? Number(m[2]) : m[1]!);
+    // The deepest node that exists along the path.
+    for (let n = keys.length; n > 0; n--) {
+      const node = doc.getIn(keys.slice(0, n), true) as { range?: [number, number, number] } | undefined;
+      if (node && typeof node === "object" && node.range) return { text: problem, line: lineOf(node.range[0]) };
+    }
+    return { text: problem };
+  });
+}

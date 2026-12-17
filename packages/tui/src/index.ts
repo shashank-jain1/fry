@@ -1,4 +1,5 @@
-export { ChatApp, type ChatAppOptions, type GatewayControl, type WorkflowLauncher } from "./app.js";
+export { ChatApp, type ChatAppOptions, type GatewayControl, type RemoteControl, type WorkflowLauncher } from "./app.js";
+export { qrLines, qrMatrix } from "./qr.js";
 export { WorkflowPanel } from "./workflow.js";
 export { type ApprovalAnswer, ApprovalPanel, type ApprovalPanelOptions } from "./approval.js";
 export { Banner, type BannerInfo } from "./banner.js";
@@ -12,3 +13,5 @@ export { TodoPanel, todoLine } from "./todos.js";
 export { renderDiff, ToolCardView, type ToolResultInfo } from "./tools.js";
 export { renderTranscript, TranscriptBuilder, type TranscriptOptions, viewsForEvents } from "./transcript.js";
 export { ProcessTerminal, type Terminal } from "@earendil-works/pi-tui";
+export { COMMANDS, INIT_PROMPT, readAttachment, withAttachments } from "./shared.js";
+export { CONTEXT_COMMANDS, type CommandOutput, runContextCommand } from "./context-commands.js";

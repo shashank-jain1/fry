@@ -1,4 +1,5 @@
 import { mkdirSync } from "node:fs";
+import { hostname } from "node:os";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { LoggedEvent, LoggedEventData } from "./events.js";
@@ -29,7 +30,40 @@ export interface SearchHit {
   model: string;
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
+
+/** A lease with no heartbeat for this long is free to take. */
+export const LEASE_STALE_MS = 30_000;
+const LEASE_HEARTBEAT_MS = 10_000;
+
+/** Who holds a session open for writing. */
+export interface LeaseHolder {
+  holder: string;
+  pid: number;
+  host: string;
+  heartbeatAt: number;
+}
+
+/** A session is open for writing in another Fry process (Phase 7 §4). */
+export class SessionBusyError extends Error {
+  constructor(
+    readonly sessionId: string,
+    readonly holder: LeaseHolder,
+  ) {
+    super(`Session ${sessionId} is open in another Fry (pid ${holder.pid}${holder.host === hostname() ? "" : ` on ${holder.host}`}). Close it there first.`);
+    this.name = "SessionBusyError";
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to someone else.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
 const INDEXED_TOOL_CHARS = 2_000;
 
 /** The text of an event that the search index keeps, or undefined for events it skips. */
@@ -72,7 +106,9 @@ export class EventLog {
     this.path = path;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+    // Several Fry processes share the log (the TUI, fry serve, the gateway): wait for a writer
+    // instead of failing at once.
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
     this.migrate();
     this.insertEvent = this.db.prepare(
       "INSERT INTO events (session_id, seq, ts, type, data) VALUES (?, ?, ?, ?, ?)",
@@ -86,6 +122,7 @@ export class EventLog {
     if (row.user_version >= SCHEMA_VERSION) return;
     if (row.user_version < 1) this.createTables();
     if (row.user_version < 2) this.createSearch();
+    if (row.user_version < 3) this.createLeases();
     this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   }
 
@@ -109,6 +146,18 @@ export class EventLog {
         PRIMARY KEY (session_id, seq)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
+    `);
+  }
+
+  private createLeases(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS session_leases (
+        session_id   TEXT PRIMARY KEY,
+        holder       TEXT NOT NULL,
+        pid          INTEGER NOT NULL,
+        host         TEXT NOT NULL,
+        heartbeat_at INTEGER NOT NULL
+      ) WITHOUT ROWID;
     `);
   }
 
@@ -226,7 +275,83 @@ export class EventLog {
       .map((r) => ({ sessionId: r.session_id, seq: r.seq, ts: r.ts, role: r.role, snippet: r.snippet, title: r.title, cwd: r.cwd, parentId: r.parent_id, model: r.model }));
   }
 
+  /** Events after a sequence number, for followers and reconnecting clients. */
+  eventsAfter(sessionId: string, seq: number): LoggedEvent[] {
+    const rows = this.db.prepare("SELECT seq, ts, data FROM events WHERE session_id = ? AND seq > ? ORDER BY seq").all(sessionId, seq) as { seq: number; ts: number; data: string }[];
+    return rows.map((r) => ({ ...(JSON.parse(r.data) as LoggedEventData), sessionId, seq: r.seq, ts: r.ts }) as LoggedEvent);
+  }
+
+  // ── leases: one writer per session (Phase 7 §4) ──
+
+  private readonly held = new Map<string, string>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+
+  /** The live holder of a session's lease, if any. A stale or dead holder counts as none. */
+  leaseHolder(sessionId: string, now = Date.now()): LeaseHolder | undefined {
+    const row = this.db.prepare("SELECT holder, pid, host, heartbeat_at FROM session_leases WHERE session_id = ?").get(sessionId) as
+      | { holder: string; pid: number; host: string; heartbeat_at: number }
+      | undefined;
+    if (!row) return undefined;
+    if (now - row.heartbeat_at > LEASE_STALE_MS) return undefined;
+    if (row.host === hostname() && row.pid !== process.pid && !pidAlive(row.pid)) return undefined;
+    return { holder: row.holder, pid: row.pid, host: row.host, heartbeatAt: row.heartbeat_at };
+  }
+
+  /**
+   * Take a session's lease for `holder`. Throws SessionBusyError when another process holds it.
+   * Within one process the newer holder takes over: the code there decides which object writes.
+   */
+  acquireLease(sessionId: string, holder: string, now = Date.now()): void {
+    const current = this.leaseHolder(sessionId, now);
+    if (current && current.holder !== holder && current.pid !== process.pid) throw new SessionBusyError(sessionId, current);
+    this.db
+      .prepare("INSERT INTO session_leases (session_id, holder, pid, host, heartbeat_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET holder = excluded.holder, pid = excluded.pid, host = excluded.host, heartbeat_at = excluded.heartbeat_at")
+      .run(sessionId, holder, process.pid, hostname(), now);
+    this.held.set(sessionId, holder);
+    if (!this.heartbeatTimer && this.path !== ":memory:") {
+      this.heartbeatTimer = setInterval(() => this.heartbeat(), LEASE_HEARTBEAT_MS);
+      this.heartbeatTimer.unref();
+    }
+  }
+
+  /** Give a lease back, if `holder` still has it. */
+  releaseLease(sessionId: string, holder: string): void {
+    if (this.held.get(sessionId) === holder) this.held.delete(sessionId);
+    try {
+      this.db.prepare("DELETE FROM session_leases WHERE session_id = ? AND holder = ?").run(sessionId, holder);
+    } catch {
+      // The database may already be closed at exit.
+    }
+    if (this.held.size === 0 && this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
+
+  /** Refresh every lease this log holds. Runs on a timer; exported for tests. */
+  heartbeat(now = Date.now()): void {
+    const stmt = this.db.prepare("UPDATE session_leases SET heartbeat_at = ? WHERE session_id = ? AND holder = ?");
+    for (const [sessionId, holder] of this.held) {
+      try {
+        stmt.run(now, sessionId, holder);
+      } catch {
+        return;
+      }
+    }
+  }
+
   close(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
+    const release = this.db.prepare("DELETE FROM session_leases WHERE session_id = ? AND holder = ?");
+    for (const [sessionId, holder] of this.held) {
+      try {
+        release.run(sessionId, holder);
+      } catch {
+        break;
+      }
+    }
+    this.held.clear();
     this.db.close();
   }
 }

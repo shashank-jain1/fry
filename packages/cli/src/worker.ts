@@ -4,6 +4,8 @@ import { Writable } from "node:stream";
 import {
   ConfigWatch,
   type AgentBackendHost,
+  type CommandInfo,
+  type SkillInfo,
   type ModelProvider,
   builtinTools,
   Checkpoints,
@@ -25,7 +27,7 @@ import {
 } from "@fry/core";
 import type { AuthStore } from "./auth.js";
 import { loadConfig, withProjectSettings } from "./config.js";
-import { loadExtensions, projectRoot } from "./extensions.js";
+import { extensionsReport, loadExtensions, projectRoot } from "./extensions.js";
 import type { WorkflowContext } from "./workflows.js";
 
 /**
@@ -67,6 +69,12 @@ export interface OpenRequest {
 
 export interface WorkerSession {
   session: Session;
+  /** The folder the session runs in. */
+  cwd: string;
+  /** What the folder's extensions add: `/name` commands and skills, and the /extensions report. */
+  extensions: { commands: CommandInfo[]; skills: SkillInfo[]; report(): string };
+  /** What /workflow and /delegate need to start runs from this session. */
+  workflow: WorkflowContext;
   /** Close the session and anything opened for it (MCP servers). */
   dispose(): Promise<void>;
 }
@@ -91,6 +99,8 @@ export interface WorkerHostOptions {
   version: string;
   /** Where notices go. Never stdout: it carries the protocol. Defaults to stderr. */
   notice?: (text: string) => void;
+  /** Resolves `role:`, `agent/` and alias refs for workflow steps (createModelResolver). */
+  resolveModel?: (ref: string) => ModelInfo | undefined;
 }
 
 /**
@@ -154,6 +164,19 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
     return { base, ext, trusted, config };
   }
 
+  function workflowContext(base: Omit<SessionOptions, "model">, cwd: string, trusted: boolean, agents: WorkflowContext["agents"]): WorkflowContext {
+    return {
+      base,
+      cwd,
+      configDir: opts.paths.config,
+      trusted,
+      agents,
+      dataDir: opts.paths.data,
+      ...(opts.agentBackends ? { agentBackends: opts.agentBackends } : {}),
+      ...(opts.resolveModel ? { resolveModel: opts.resolveModel } : {}),
+    };
+  }
+
   function resolveModel(ref: string | undefined): ModelInfo {
     if (!ref) return opts.model;
     const model = opts.provider.resolveModel(ref);
@@ -194,6 +217,9 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       }
       return {
         session,
+        cwd: request.cwd,
+        extensions: { commands: ext.commands, skills: ext.skills, report: () => extensionsReport(ext) },
+        workflow: workflowContext(base, request.cwd, trusted, ext.agents),
         async dispose() {
           session.close();
           await ext.mcp?.close();
@@ -205,7 +231,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
     async workflow(cwd) {
       const { base, ext, trusted } = await prepare(cwd, undefined);
       return {
-        context: { base, cwd, configDir: opts.paths.config, trusted, agents: ext.agents },
+        context: workflowContext(base, cwd, trusted, ext.agents),
         model: opts.model,
         dispose: async () => void (await ext.mcp?.close()),
       };

@@ -110,7 +110,13 @@ function setup(provider: ModelProvider = new ScriptedProvider(), model: ModelInf
       const options: SessionOptions = { ...base(req.cwd), model: m, ...(req.mode ? { mode: req.mode } : {}) };
       const session = req.resumeId ? Session.resume(req.resumeId, options) : Session.create(options);
       opened.push(session);
-      return { session, dispose: async () => session.close() };
+      return {
+        session,
+        cwd: req.cwd,
+        extensions: { commands: [], skills: [], report: () => "" },
+        workflow: { base: base(req.cwd), cwd: req.cwd, configDir: req.cwd, trusted: true, agents: [] },
+        dispose: async () => session.close(),
+      };
     },
     findSession: (id) => log.findSession(id),
     listSessions: (dir, limit = 20) => topLevel(log, dir, limit),
