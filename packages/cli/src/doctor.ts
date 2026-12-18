@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { sandboxAvailable } from "@fry/core";
-import { liveMissing } from "@fry/live";
+import { liveMissing, overlayStatus } from "@fry/live";
 import { type FryConfig, loadConfig, withProjectSettings } from "./config.js";
 
 /**
@@ -193,6 +193,38 @@ export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
           : `not available (optional): needs ${missing.join("; ")}`,
       ...(missing.length === 0 ? {} : { fix: "See docs/user/live.md." }),
     });
+    if (missing.length === 0) {
+      const o = overlayStatus(ctx.env);
+      add({
+        area: "Live overlay",
+        status: "ok",
+        detail: !o.installed ? "not installed (optional): marks on the screen, a status bar and hotkeys" : `installed${o.state ? ` · ${o.state.toLowerCase()}` : ""}`,
+        ...(!o.installed ? { fix: "fry live --install-overlay" } : o.state && !/active|enabled/i.test(o.state) ? { fix: "Log out and in, then: gnome-extensions enable fry-live@fry.dev" } : {}),
+      });
+      // Voice (§14.3): which speech to text `/voice on` would use.
+      const stt = config.live?.voice?.stt ?? {};
+      const keys = ctx.keyProviders();
+      const has = (p: "openai" | "groq") => keys.includes(p) || Boolean(ctx.env[p === "openai" ? "OPENAI_API_KEY" : "GROQ_API_KEY"]);
+      const sttText = stt.command?.length
+        ? `local program ${stt.command[0]}`
+        : stt.baseUrl
+          ? `server at ${stt.baseUrl}`
+          : stt.provider
+            ? has(stt.provider)
+              ? stt.provider
+              : undefined
+            : has("openai")
+              ? "openai"
+              : has("groq")
+                ? "groq"
+                : undefined;
+      add({
+        area: "Live voice",
+        status: "ok",
+        detail: sttText ? `speech to text: ${sttText} · /voice on, or fry live --voice` : "off (optional): needs speech to text",
+        ...(sttText ? {} : { fix: "fry auth set openai (or groq), or set live.voice.stt to a local whisper; see docs/user/live.md" }),
+      });
+    }
   }
 
   // Gateway

@@ -64,6 +64,8 @@ export interface GatewayCommandContext {
   memory?: ConstructorParameters<typeof Gateway>[0]["memory"];
   notify?(title: string, body: string): void;
   fetch?: typeof fetch;
+  /** Fry Live for the owner's chat (Phase 8 §14.5). */
+  live?: ConstructorParameters<typeof Gateway>[0]["live"];
 }
 
 export const GATEWAY_USAGE = `fry gateway                 Run the gateway: chat (Telegram), scheduled jobs and webhooks, until Ctrl+C
@@ -182,6 +184,7 @@ async function runGateway(ctx: GatewayCommandContext, access: AccessStore): Prom
     ...(ctx.isTrusted ? { isTrusted: ctx.isTrusted } : {}),
     ...(ctx.memory ? { memory: ctx.memory } : {}),
     ...(ctx.notify ? { notify: ctx.notify } : {}),
+    ...(ctx.live ? { live: ctx.live } : {}),
     log,
   });
   let bot: string | undefined;

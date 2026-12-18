@@ -691,6 +691,40 @@ steps:
     }
   });
 
+  it("gives a live: step the screen only after the user agrees, and takes it back after (Phase 8 §14.5)", async () => {
+    const def = parseWorkflow(`name: l\nsteps:\n  - id: fill\n    prompt: Fill the form.\n    live: { apps: [firefox, files] }\n`, "/w/l.yaml");
+    expect(def.kind === "yaml" && def.steps[0]).toMatchObject({ kind: "prompt", live: { apps: ["firefox", "files"] } });
+    expect(() => parseWorkflow(`name: l\nsteps:\n  - id: fill\n    prompt: x\n    live: { app: firefox }\n`, "/w/l.yaml")).toThrow(/live.*app|apps/);
+    for (const decision of ["allow-once", "deny"] as const) {
+      const calls: string[] = [];
+      const { host } = setup(() => ({ text: "filled" }), {
+        live: {
+          async start(apps, session) {
+            calls.push(`start ${JSON.stringify(apps)} ${session.busy ? "busy" : "idle"}`);
+            return async () => void calls.push("stop");
+          },
+        },
+      });
+      const run = startWorkflow(def, host, { inputs: {} });
+      run.subscribe((e) => {
+        if (e.type === "permission.requested") {
+          expect(e.request).toMatchObject({ tool: GATE_TOOL, title: "Let step fill see and use firefox, files on the screen?", gate: "live control" });
+          run.respond(e.request.callId, { decision });
+        }
+      });
+      const result = await run.done;
+      if (decision === "deny") {
+        expect(result).toMatchObject({ status: "failed", error: "fill: live control not allowed" });
+        expect(calls).toEqual([]);
+      } else {
+        expect(result.status).toBe("done");
+        expect(calls).toEqual(['start ["firefox","files"] idle', "stop"]);
+      }
+    }
+    const none = setup(() => ({ text: "x" }));
+    expect(await startWorkflow(def, none.host, { inputs: {} }).done).toMatchObject({ status: "failed", error: expect.stringMatching(/live control is not available here/) });
+  });
+
   it("asks before a tool step the mode does not allow", async () => {
     const { cwd, host } = setup(() => ({ text: "" }), { mode: "ask" });
     const def = parseWorkflow(`name: t\nsteps:\n  - id: w\n    run: { tool: write, args: { path: out.txt, content: hi } }\n`, join(cwd, "t.yaml"));

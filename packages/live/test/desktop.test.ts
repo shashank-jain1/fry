@@ -4,7 +4,7 @@ import { EventLog, Session } from "@fry/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
 import { LiveController } from "../src/controller.js";
-import { type HelperApi, startHelper } from "../src/helper.js";
+import { type HelperApi, overlayExtensionPath, startHelper } from "../src/helper.js";
 import { type PrivateSession, privateSessionMissing, startPrivateSession } from "../src/private-session.js";
 import { liveTools } from "../src/tools.js";
 
@@ -49,11 +49,10 @@ describe.skipIf(skip)("Fry Live in a private GNOME session", () => {
   };
 
   beforeAll(async () => {
-    session = await startPrivateSession();
+    session = await startPrivateSession({ extensions: [overlayExtensionPath()] });
     helper = await startHelper({ env: session.env });
-    // GNOME starts in the overview; leave it before any app can get the key.
+    // The private session starts on the desktop, not the overview (start-in-overview=false).
     await helper.startInput();
-    await helper.keys({ combo: "Escape" });
     launch("gtk3", "python3", [join(FIXTURES, "gtk3_form.py")]);
     launch("gtk4", "python3", [join(FIXTURES, "gtk4_form.py")]);
     launch("zenity", "zenity", ["--forms", "--title=Fry zenity form", "--add-entry=Email", "--add-entry=Team"]);
@@ -243,6 +242,52 @@ describe.skipIf(skip)("Fry Live in a private GNOME session", () => {
       await asDesktop.stop();
     }
   }, 60_000);
+
+  it("shows the next step on the screen, the bar, hotkeys, and an approval answered in the bar (stage C)", async () => {
+    const app = await appFor("Fry GTK4 form");
+    const answers: string[] = [];
+    const controller = new LiveController(helper, { apps: [app], previewMs: 600, onAnswer: (id, d) => answers.push(`${id}:${d}`) });
+    expect(await controller.init()).toEqual({ overlay: true, takeover: true });
+    await controller.focusApp(app);
+    const text = (await controller.look(app)).text;
+    const city = /(e\d+) text "City"/.exec(text)![1]!;
+    const marks = async () => JSON.parse((await helper.shell("Marks")).result as string) as { marks: { kind: string; x: number; y: number; w: number; h: number; text?: string }[]; bar: string | null; asks: { id: string; allow: number[]; deny: number[] }[] };
+    const win = (await helper.shell("Windows")).windows.find((w) => w.title === "Fry GTK4 form")!;
+    const batch = controller.act(app, [{ do: "set", ref: city, text: "Porto" }]);
+    await new Promise((r) => setTimeout(r, 300));
+    const during = await marks();
+    // The outline around the window, a box on the City field inside it, and the step's label.
+    expect(during.marks.find((m) => m.text)?.text).toBe('set "City" to "Porto"');
+    const box = during.marks.filter((m) => m.kind === "mark")[1]!;
+    const [fx, fy, fw, fh] = win.frame;
+    expect(box.x).toBeGreaterThanOrEqual(fx - 4);
+    expect(box.y).toBeGreaterThan(fy + 20);
+    expect(box.x + box.w).toBeLessThanOrEqual(fx + fw + 4);
+    expect(box.y + box.h).toBeLessThan(fy + fh);
+    expect(during.bar).toBe(`Fry · live · ${app} · 0`);
+    expect((await batch).ok).toBe(true);
+    expect((await marks()).marks).toEqual([]);
+
+    // Super+Alt+P from the extension's own keybinding pauses; again resumes.
+    await controller.ensureInput();
+    await helper.keys({ combo: "super+alt+p" });
+    await waitFor(() => controller.state.state === "paused", 3000);
+    expect(controller.state.reason).toBe("paused from the bar");
+    expect((await marks()).bar).toBe(`Fry · paused · ${app} · 1`);
+    await helper.keys({ combo: "super+alt+p" });
+    await waitFor(() => controller.state.state === "live", 3000);
+
+    // An approval in the bar, answered with the pointer.
+    controller.ask("call-42", `${app}: press "Submit"`);
+    let asks: Awaited<ReturnType<typeof marks>>["asks"] = [];
+    await waitFor(async () => (asks = (await marks()).asks).length === 1, 3000);
+    const [ax, ay, aw, ah] = asks[0]!.allow as [number, number, number, number];
+    await controller.ensureInput();
+    await helper.pointer({ x: ax + aw / 2, y: ay + ah / 2, button: "left" });
+    await waitFor(() => answers.length === 1, 3000);
+    expect(answers).toEqual(["call-42:allow"]);
+    expect((await marks()).asks).toEqual([]);
+  }, 30_000);
 
   it("takes a frame of the private screen", async () => {
     const app = await appFor("Fry GTK4 form");

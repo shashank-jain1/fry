@@ -1,10 +1,13 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AnyTool } from "@fry/core";
 import { LiveController, type LiveStatus } from "./controller.js";
 import { blackout } from "./gates.js";
-import { type HelperApi, startHelper } from "./helper.js";
-import { type PrivateSession, pythonHasBindings, startPrivateSession } from "./private-session.js";
+import { type HelperApi, overlayExtensionPath, startHelper } from "./helper.js";
+import type { VoiceConfig } from "./voice.js";
+import { compileSchemas, type PrivateSession, pythonHasBindings, startPrivateSession } from "./private-session.js";
 import { liveTools } from "./tools.js";
 
 /** The user's `live` settings (user config only: a project cannot widen them). */
@@ -15,6 +18,10 @@ export interface LiveConfig {
   blackout?: { apps?: string[]; titles?: string[] };
   /** Most actions in one live session; 300 when unset. */
   maxActions?: number;
+  /** How long the overlay shows each step before it happens, in ms (§14.2); 150 when unset. */
+  previewMs?: number;
+  /** Voice (§14.3): mode, wake word, speech to text, spoken replies. */
+  voice?: VoiceConfig;
 }
 
 export interface StartLiveOptions {
@@ -30,16 +37,27 @@ export interface StartLiveOptions {
   onPause?(reason: string): void;
   /** A helper already running (tests). */
   helper?: HelperApi;
+  /** "talk" from the overlay. */
+  onCommand?(command: string): void;
+  /** An approval answered in the overlay's bar: the id is the tool call's. */
+  onAnswer?(id: string, decision: "allow" | "deny"): void;
+  extraStatus?(): { cost?: string; voice?: string };
 }
 
 /** A running live session: the controller, its tools and how to stop it. */
 export interface FryLive {
   readonly controller: LiveController;
+  /** The helper process: voice listens through it. */
+  readonly helper: HelperApi;
   readonly tools: AnyTool[];
   /** The system prompt section for a session with the live tools. */
   readonly prompt: string;
   /** Set with --test-session. */
   readonly privateSession?: PrivateSession;
+  /** The overlay extension is running (§14.2). */
+  readonly overlay: boolean;
+  /** Taking over with the mouse or keyboard is noticed on this desktop. */
+  readonly takeover: boolean;
   /** One line for the status bar. */
   statusText(): string;
   /** /live pause | resume | stop | apps <a,b|all> | status. Returns what to tell the user. */
@@ -90,6 +108,45 @@ export function forgetLive(dataDir: string): boolean {
   return true;
 }
 
+const OVERLAY_UUID = "fry-live@fry.dev";
+
+function extensionsDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(env.XDG_DATA_HOME || join(homedir(), ".local/share"), "gnome-shell/extensions");
+}
+
+/** Whether the overlay extension is installed for this user, and whether GNOME has it running. */
+export function overlayStatus(env: NodeJS.ProcessEnv = process.env): { installed: boolean; state?: string } {
+  const installed = existsSync(join(extensionsDir(env), OVERLAY_UUID, "metadata.json"));
+  if (!installed) return { installed };
+  try {
+    const out = execFileSync("gnome-extensions", ["info", OVERLAY_UUID], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], env });
+    const state = /State:\s*(\S+)/.exec(out)?.[1];
+    return { installed, ...(state ? { state } : {}) };
+  } catch {
+    return { installed };
+  }
+}
+
+/**
+ * Copy the overlay extension into the user's GNOME extensions folder (§14.2). It changes the
+ * user's desktop, so only `fry live --install-overlay` calls it; enabling is left to the user.
+ */
+export function installOverlay(env: NodeJS.ProcessEnv = process.env): string {
+  const dest = join(extensionsDir(env), OVERLAY_UUID);
+  mkdirSync(dirname(dest), { recursive: true });
+  rmSync(dest, { recursive: true, force: true });
+  cpSync(overlayExtensionPath(), dest, { recursive: true });
+  compileSchemas(dest);
+  return dest;
+}
+
+export function removeOverlay(env: NodeJS.ProcessEnv = process.env): boolean {
+  const dest = join(extensionsDir(env), OVERLAY_UUID);
+  if (!existsSync(dest)) return false;
+  rmSync(dest, { recursive: true, force: true });
+  return true;
+}
+
 /** Why live control cannot run on this desktop, or an empty list. */
 export function liveMissing(env: NodeJS.ProcessEnv = process.env): string[] {
   if (process.platform !== "linux") return ["Fry Live runs on Linux (GNOME on Wayland) for now"];
@@ -120,7 +177,7 @@ export async function startLive(opts: StartLiveOptions): Promise<FryLive> {
   if (opts.helper) {
     helper = opts.helper;
   } else if (opts.testSession) {
-    privateSession = await startPrivateSession();
+    privateSession = await startPrivateSession({ extensions: [overlayExtensionPath()] });
     try {
       helper = await startHelper({ env: privateSession.env });
     } catch (error) {
@@ -148,7 +205,19 @@ export async function startLive(opts: StartLiveOptions): Promise<FryLive> {
     ...(opts.testSession ? {} : { onRestoreToken: (t: string) => saveToken(opts.dataDir, t) }),
     ...(opts.onStatus ? { onStatus: opts.onStatus } : {}),
     ...(opts.onPause ? { onPause: opts.onPause } : {}),
+    ...(opts.config?.previewMs !== undefined ? { previewMs: opts.config.previewMs } : {}),
+    ...(opts.onCommand ? { onCommand: opts.onCommand } : {}),
+    ...(opts.onAnswer ? { onAnswer: opts.onAnswer } : {}),
+    ...(opts.extraStatus ? { extraStatus: opts.extraStatus } : {}),
   });
+  let desk: { overlay: boolean; takeover: boolean };
+  try {
+    desk = await controller.init(privateSession ? { waitForOverlayMs: 5000 } : {});
+  } catch (error) {
+    await helper.stop();
+    await privateSession?.stop();
+    throw error;
+  }
   const tools = liveTools(controller, { imagesAllowed: opts.imagesAllowed });
   let closed = false;
   const close = async () => {
@@ -160,9 +229,12 @@ export async function startLive(opts: StartLiveOptions): Promise<FryLive> {
   const appsText = (apps: string[] | "all") => (apps === "all" ? "all apps" : apps.join(", "));
   return {
     controller,
+    helper,
     tools,
     prompt: LIVE_PROMPT,
     ...(privateSession ? { privateSession } : {}),
+    overlay: desk.overlay,
+    takeover: desk.takeover,
     statusText: () => statusLine(controller.state),
     async command(arg: string) {
       const [sub = "status", ...rest] = arg.trim().split(/\s+/);

@@ -7,6 +7,8 @@ export const KEY_PROVIDERS: Record<string, string> = {
   google: "GEMINI_API_KEY",
   openai: "OPENAI_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
+  /** Speech to text for Fry Live's voice only (Phase 8 §14.3). */
+  groq: "GROQ_API_KEY",
 };
 
 /** One saved key. Only the label and the last four characters are ever shown. */

@@ -372,6 +372,7 @@ export class ChatView {
     const model = h("button", { type: "button", class: "pill", title: "Model", text: s.agentModel ? `${s.model} · ${s.agentModel}` : s.model, disabled: !s.writable });
     model.addEventListener("click", () => this.host.openModelPicker(this));
     this.status.append(mode, model);
+    if (s.live) this.status.append(h("span", { class: "pill live", title: "Fry Live: /live pause, /live stop", text: `◉ ${s.live}` }));
     if (s.reasoning) {
       const effort = h("button", { type: "button", class: "pill", title: "Reasoning effort", text: s.effort ?? "default effort", disabled: !s.writable });
       effort.addEventListener("click", () => menu(effort, EFFORTS.map((e) => ({ label: e, checked: e === s.effort, onClick: () => void this.settings({ effort: e }) }))));

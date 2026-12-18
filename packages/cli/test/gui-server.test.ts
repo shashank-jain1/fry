@@ -6,7 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 import { EventLog, Session, type SessionOptions } from "@fry/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
+import { FakeHelper, mailApp } from "../../live/test/fake-helper.js";
 import type { GuiHost } from "../src/serve/host.js";
+import { liveControl } from "../src/live-command.js";
 import { remoteControl } from "../src/serve/remote.js";
 import { GuiServer } from "../src/serve/server.js";
 
@@ -21,7 +23,7 @@ afterEach(async () => {
   for (const f of cleanup.splice(0).reverse()) await f();
 });
 
-function setup(kind: "serve" | "remote" = "serve") {
+function setup(kind: "serve" | "remote" = "serve", extra: Partial<GuiHost> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fry-gui-"));
   const cwd = join(dir, "work");
   mkdirSync(cwd);
@@ -49,6 +51,7 @@ function setup(kind: "serve" | "remote" = "serve") {
           },
         }
       : { fixed: () => handle(fixed!, cwd) }),
+    ...extra,
   };
   const server = new GuiServer(host, { staticDir, token: "t".repeat(43) });
   cleanup.push(async () => {
@@ -235,6 +238,25 @@ describe("GUI server: sessions and the event stream (§2)", () => {
     expect((await cmd("/nonsense")).text).toMatch(/Unknown command/);
     const list = (await api(`sessions/${id}/commands`)).body as { name: string }[];
     expect(list.map((c) => c.name)).toEqual(expect.arrayContaining(["help", "model", "rewind", "compact", "delegate"]));
+  });
+
+  it("starts live control from the GUI and shows it in that session's status bar (Phase 8 §14.5)", async () => {
+    const helper = new FakeHelper([mailApp()]);
+    const liveDir = mkdtempSync(join(tmpdir(), "fry-gui-live-"));
+    const live = liveControl({ dataDir: liveDir, helper });
+    const s = setup("serve", { live });
+    const { api } = await started(s);
+    const id = (await api("sessions", { cwd: s.cwd })).body.sessionId as string;
+    const other = (await api("sessions", { cwd: s.cwd })).body.sessionId as string;
+    const cmd = async (sid: string, line: string) => (await api(`sessions/${sid}/prompt`, { text: line })).body;
+    expect((await cmd(id, "/live geary")).text).toMatch(/^Fry Live is on for geary/);
+    expect((await api(`sessions/${id}/state`)).body.live).toBe("live · geary · 0 actions");
+    expect((await api(`sessions/${other}/state`)).body.live).toBeUndefined();
+    expect((await cmd(other, "/live files")).text).toBe("Live control is on in another session. /live stop there, or here, first.");
+    expect((await cmd(id, "/voice")).text).toMatch(/Voice is off/);
+    expect((await cmd(other, "/live stop")).text).toMatch(/stopped/);
+    expect((await api(`sessions/${id}/state`)).body.live).toBeUndefined();
+    expect((await api(`sessions/${id}/commands`)).body.map((c: { name: string }) => c.name)).toEqual(expect.arrayContaining(["live", "voice"]));
   });
 
   it("refuses to open sessions from the TUI's /remote window, and drives the TUI's own", async () => {

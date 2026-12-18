@@ -15,7 +15,8 @@
   },
   "files": [
     "dist",
-    "helper"
+    "helper",
+    "shell-extension"
   ],
   "dependencies": {
     "@fry/core": "workspace:*"

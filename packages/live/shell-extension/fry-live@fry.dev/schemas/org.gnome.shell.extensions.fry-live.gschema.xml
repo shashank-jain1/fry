@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.fry-live" path="/org/gnome/shell/extensions/fry-live/">
+    <key name="pause-key" type="as">
+      <default><![CDATA[['<Super><Alt>p']]]></default>
+      <summary>Pause or resume Fry Live</summary>
+    </key>
+    <key name="stop-key" type="as">
+      <default><![CDATA[['<Super><Alt>Escape']]]></default>
+      <summary>Stop Fry Live</summary>
+    </key>
+    <key name="talk-key" type="as">
+      <default><![CDATA[['<Super><Alt>space']]]></default>
+      <summary>Talk to Fry (the next thing you say is sent)</summary>
+    </key>
+  </schema>
+</schemalist>

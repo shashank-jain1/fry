@@ -65,10 +65,22 @@ export interface GatewayOptions {
   notify?: (title: string, body: string) => void;
   log?: (line: string) => void;
   now?: () => number;
+  /**
+   * Fry Live from the owner's chat (Phase 8 §14.5): made on first use, with where to say things.
+   * Absent: /live says it is not available.
+   */
+  live?: (notice: (text: string) => void) => GatewayLive;
   /** Overrides for tests. */
   approvalTimeoutMs?: number;
   editGapMs?: number;
   typingEveryMs?: number;
+}
+
+/** What the gateway needs of live control: the terminal's /live, for one chat's session. */
+export interface GatewayLive {
+  command(arg: string, session: Session): Promise<{ text: string }>;
+  running(): boolean;
+  close(): Promise<void>;
 }
 
 interface ChatRecord {
@@ -164,10 +176,14 @@ const HELP = [
   "/jobs — scheduled jobs for this chat (/jobs rm <id>)",
   "/approve, /deny — answer the oldest approval",
   "/resume <id> — continue a session started elsewhere",
+  "/live <apps> — let Fry use apps on your computer's screen (owner only); /live stop",
   "Anything else is sent to Fry.",
 ].join("\n");
 
 export class Gateway {
+  private live: GatewayLive | undefined;
+  /** The chat whose session has live control: one desktop, one chat at a time. */
+  private liveChat: string | undefined;
   private readonly chats = new Map<string, Chat>();
   private readonly approvals = new Map<string, Approval>();
   private readonly adapters = new Map<string, ChatAdapter>();
@@ -197,6 +213,8 @@ export class Gateway {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    await this.live?.close().catch(() => {});
+    this.liveChat = undefined;
     for (const a of this.approvals.values()) {
       if (a.timer) clearTimeout(a.timer);
       a.respond({ decision: "deny", feedback: "The gateway stopped." });
@@ -334,6 +352,10 @@ export class Gateway {
   }
 
   private async closeSession(chat: Chat): Promise<void> {
+    if (this.liveChat === chat.key) {
+      this.liveChat = undefined;
+      await this.live?.close().catch(() => {});
+    }
     chat.unsubscribe?.();
     chat.unsubscribe = undefined;
     this.stopTyping(chat);
@@ -647,6 +669,26 @@ export class Gateway {
         if (open.length === 0) return say("Nothing is waiting for approval.");
         await this.decide(open[0]!, name === "approve" ? "allow-once" : "deny", m.userName);
         return true;
+      }
+      case "live": {
+        // The owner's own computer screen: only the owner, only in their private chat.
+        if (!this.opts.live) return say("Live control is not available on this computer.");
+        if (!this.opts.access.isOwner(chat.adapter.platform, m.userId) || chat.chatId !== m.userId) return say("Only the owner can use live control, in their private chat with me.");
+        if (this.liveChat && this.liveChat !== chat.key && this.live?.running()) return say("Live control is on for another chat. /live stop there first.");
+        const live = (this.live ??= this.opts.live((t) => void chat.adapter.send(chat.chatId, t).catch(() => {})));
+        let session: Session;
+        try {
+          session = await this.session(chat);
+        } catch (error) {
+          return say(`⚠ ${errorText(error)}`);
+        }
+        try {
+          const out = await live.command(arg || "status", session);
+          this.liveChat = live.running() ? chat.key : undefined;
+          return say(out.text);
+        } catch (error) {
+          return say(`⚠ ${errorText(error)}`);
+        }
       }
       case "resume": {
         // A session holds everything said in it, so only the owner may open one by id, only by

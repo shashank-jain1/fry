@@ -12,6 +12,7 @@ Backends for input and frames:
 """
 
 import base64
+import io
 import json
 import os
 import subprocess
@@ -25,7 +26,18 @@ gi.require_version("Atspi", "2.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Atspi, GdkPixbuf, Gio, GLib  # noqa: E402
 
-VERSION = 1
+try:
+    import cairo  # drawing on frames: blackout painting and the grid (§14.5)
+except ImportError:  # pragma: no cover - frames are then plain
+    cairo = None
+
+VERSION = 2
+SHELL_NAME = "dev.fry.Live.Shell"
+SHELL_PATH = "/dev/fry/Live/Shell"
+# Argument signatures of the overlay extension's methods (§14.2).
+SHELL_METHODS = {"Version": ("()", "(s)"), "Windows": ("()", "(s)"), "Activate": ("(u)", "(b)"), "Show": ("(s)", None), "Status": ("(s)", None), "Ask": ("(ss)", None), "Answered": ("(s)", None), "Hide": ("(b)", None), "Clear": ("()", None), "Marks": ("()", "(s)"), "State": ("()", "(s)")}
+# A cached tree is used at most this long after it was read, even with no events (§14.5).
+TREE_CACHE_S = 3.0
 MAX_NODES = 2000
 MAX_DEPTH = 40
 TEXT_CHARS = 200
@@ -438,6 +450,138 @@ def char_keysym(ch):
     return cp if 0x20 <= cp <= 0xFF else 0x01000000 + cp
 
 
+# ── voice (§14.3) ──────────────────────────────────────────────────
+
+RATE = 16000
+
+
+class Voice:
+    """Listens: audio to 16 kHz mono, voice detection by webrtcdsp, cut into utterances.
+    An utterance starts at the first voiced frame, keeps preRollMs from before it, and ends after
+    endSilenceMs without voice. Audio stays in memory and goes to Fry once, as a WAV."""
+
+    def __init__(self, p):
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+
+        self.Gst = Gst
+        Gst.init(None)
+        source = p.get("source") or "default"
+        if source == "default":
+            src = "autoaudiosrc"
+        elif source.startswith("file:"):
+            # Played in real time, so a file stands in for a microphone.
+            src = f"filesrc name=file ! wavparse ! audioconvert ! audioresample ! audio/x-raw,rate={RATE},channels=1,format=S16LE ! identity sync=true"
+        else:
+            raise Fail(f"Unknown audio source {source}.")
+        likelihood = p.get("likelihood", "low")
+        desc = (
+            f"{src} ! audioconvert ! audioresample ! audio/x-raw,rate={RATE},channels=1,format=S16LE ! "
+            f"webrtcdsp name=dsp echo-cancel=false noise-suppression=false gain-control=false high-pass-filter=true voice-detection=true voice-detection-likelihood={likelihood} ! "
+            "appsink name=sink emit-signals=true sync=false max-buffers=50 drop=true"
+        )
+        self.pipeline = Gst.parse_launch(desc)
+        if source.startswith("file:"):
+            # A property, not part of the description: no quoting rules for the path.
+            self.pipeline.get_by_name("file").set_property("location", source[5:])
+        self.preroll_ms = int(p.get("preRollMs", 300))
+        self.preroll = int(RATE * 2 * self.preroll_ms / 1000)
+        self.end_ms = int(p.get("endSilenceMs", 600))
+        self.min_ms = int(p.get("minMs", 250))
+        self.max_ms = int(p.get("maxMs", 30000))
+        self.lock = threading.Lock()
+        self.ring = bytearray()
+        self.utterance = None
+        self.started_at = 0.0
+        self.end_timer = None
+        self.muted = False
+        self.pipeline.get_by_name("sink").connect("new-sample", self._sample)
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self._message)
+        if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise Fail("The microphone could not be opened.")
+
+    def _sample(self, sink):
+        sample = sink.emit("pull-sample")
+        buf = sample.get_buffer()
+        ok, info = buf.map(self.Gst.MapFlags.READ)
+        if not ok:
+            return self.Gst.FlowReturn.OK
+        data = bytes(info.data)
+        buf.unmap(info)
+        with self.lock:
+            if self.muted:
+                return self.Gst.FlowReturn.OK
+            self.ring += data
+            if len(self.ring) > self.preroll:
+                del self.ring[: len(self.ring) - self.preroll]
+            if self.utterance is not None:
+                self.utterance += data
+                if len(self.utterance) > RATE * 2 * self.max_ms / 1000:
+                    GLib.idle_add(self._finish)
+        return self.Gst.FlowReturn.OK
+
+    def _message(self, _bus, msg):
+        Gst = self.Gst
+        if msg.type == Gst.MessageType.ELEMENT:
+            st = msg.get_structure()
+            if st and st.get_name() == "voice-activity" and not self.muted:
+                if st.get_value("stream-has-voice"):
+                    self._voice()
+                elif self.utterance is not None and self.end_timer is None:
+                    self.end_timer = GLib.timeout_add(self.end_ms, self._finish)
+        elif msg.type == Gst.MessageType.EOS:
+            self._finish()
+            send({"event": "listen-ended"})
+        elif msg.type == Gst.MessageType.ERROR:
+            err, _ = msg.parse_error()
+            send({"event": "listen-ended", "error": err.message})
+
+    def _voice(self):
+        if self.end_timer is not None:
+            GLib.source_remove(self.end_timer)
+            self.end_timer = None
+        with self.lock:
+            if self.utterance is None:
+                self.utterance = bytearray(self.ring)
+                self.started_at = time.monotonic()
+                send({"event": "speech-start"})
+
+    def _finish(self):
+        if self.end_timer is not None:
+            GLib.source_remove(self.end_timer)
+            self.end_timer = None
+        with self.lock:
+            data, self.utterance = self.utterance, None
+        if data is None:
+            return False
+        ms = len(data) * 1000 // (RATE * 2)
+        if ms - self.end_ms - self.preroll_ms < self.min_ms:
+            send({"event": "speech-dropped", "ms": ms})
+            return False
+        out = io.BytesIO()
+        import wave
+
+        with wave.open(out, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(bytes(data))
+        send({"event": "speech-end", "ms": ms, "wav": base64.b64encode(out.getvalue()).decode()})
+        return False
+
+    def mute(self, on):
+        with self.lock:
+            self.muted = on
+            self.ring.clear()
+            if on:
+                self.utterance = None
+
+    def stop(self):
+        self.pipeline.set_state(self.Gst.State.NULL)
+
+
 # ── the helper ──────────────────────────────────────────────────────
 
 
@@ -452,6 +596,31 @@ class Helper:
         self.listener = None
         self.watching = False
         self.last_idle = None
+        self.trees = {}
+        self.voice = None
+        # Commands and answers from the overlay extension, whenever it is there.
+        for signal in ("Command", "Answer"):
+            self.bus.signal_subscribe(SHELL_NAME, SHELL_NAME, signal, SHELL_PATH, None, Gio.DBusSignalFlags.NONE, self._on_shell, None)
+
+    def _on_shell(self, _conn, _sender, _path, _iface, signal, params, *_):
+        args = params.unpack()
+        if signal == "Command":
+            send({"event": "shell-command", "command": args[0]})
+        elif signal == "Answer":
+            send({"event": "shell-answer", "id": args[0], "decision": args[1]})
+
+    def shell_present(self):
+        try:
+            res = self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", (SHELL_NAME,)), GLib.VariantType("(b)"), 0, 1000, None)
+            return res.unpack()[0]
+        except GLib.Error:
+            return False
+
+    def shell_call(self, method, args=()):
+        sig, ret = SHELL_METHODS[method]
+        params = GLib.Variant(sig, tuple(args)) if sig != "()" else None
+        res = self.bus.call_sync(SHELL_NAME, SHELL_PATH, SHELL_NAME, method, params, GLib.VariantType(ret) if ret else None, 0, 3000, None)
+        return res.unpack()[0] if ret else None
 
     # The quiet time of an app: the last accessibility event from it.
     def _on_event(self, event):
@@ -469,7 +638,7 @@ class Helper:
     def ensure_listener(self):
         if self.listener is None:
             self.listener = Atspi.EventListener.new(self._on_event)
-            for kind in ("object:children-changed", "object:state-changed", "object:text-changed", "object:property-change:accessible-name", "object:bounds-changed", "window:activate", "window:create"):
+            for kind in ("object:children-changed", "object:state-changed", "object:text-changed", "object:property-change:accessible-name", "object:property-change:accessible-value", "object:property-change:accessible-description", "object:value-changed", "object:selection-changed", "object:bounds-changed", "window:activate", "window:create", "window:destroy"):
                 self.listener.register(kind)
 
     def handle(self, method, p):
@@ -480,7 +649,46 @@ class Helper:
 
     def m_hello(self, _p):
         self.ensure_listener()
-        return {"version": VERSION, "backend": self.backend, "apps": len(desktop_apps())}
+        shell = None
+        if self.shell_present():
+            try:
+                shell = self.shell_call("Version")
+            except GLib.Error:
+                shell = None
+        return {"version": VERSION, "backend": self.backend, "apps": len(desktop_apps()), **({"shell": shell} if shell else {})}
+
+    def m_shell(self, p):
+        """Call the overlay extension: {method, args}. Fails when it is not there."""
+        method = p.get("method")
+        if method not in SHELL_METHODS:
+            raise Fail(f"Unknown overlay method {method}.")
+        if not self.shell_present():
+            raise Fail("The overlay extension is not running.")
+        result = self.shell_call(method, p.get("args") or [])
+        if method == "Windows":
+            return {"windows": json.loads(result)}
+        return {"result": result}
+
+    def m_bounds(self, p):
+        """Where an element is, relative to its window (Wayland gives no more), and its window."""
+        acc = resolve(p["app"], p["path"], p.get("role"), p.get("name"))
+        comp = acc.get_component_iface()
+        if comp is None:
+            return {"bounds": None}
+        r = Atspi.Component.get_extents(acc, Atspi.CoordType.WINDOW)
+        # The top-level window's own size says what the coordinates are relative to: GTK 3
+        # counts from the surface with its shadow, GTK 4 from the visible frame.
+        top = acc
+        while True:
+            parent = top.get_parent()
+            if parent is None or parent.get_role_name() == "application":
+                break
+            top = parent
+        tw = None
+        if top.get_component_iface() is not None:
+            t = Atspi.Component.get_extents(top, Atspi.CoordType.WINDOW)
+            tw = [t.width, t.height]
+        return {"bounds": [r.x, r.y, r.width, r.height], **({"window": tw} if tw else {})}
 
     def m_apps(self, _p):
         out = []
@@ -495,10 +703,20 @@ class Helper:
         return out
 
     def m_tree(self, p):
+        self.ensure_listener()
         app = find_app(p["app"])
+        key = (app.get_name() or "").lower()
+        count = self.events.get(key, (0, 0))[1]
+        cached = self.trees.get(key)
+        # No accessibility event from the app since the last read, and that read is recent: the
+        # tree is the same, so it is not walked again.
+        if p.get("cache", True) and cached and cached[0] == count and time.monotonic() - cached[1] < TREE_CACHE_S and cached[2].get("maxNodes") == p.get("maxNodes"):
+            return {**cached[2]["tree"], "cached": True}
         budget = [int(p.get("maxNodes", MAX_NODES))]
         root = node(app, [], budget, 0)
-        return {"app": app.get_name(), "pid": app.get_process_id(), "root": root, "truncated": budget[0] <= 0}
+        tree = {"app": app.get_name(), "pid": app.get_process_id(), "root": root, "truncated": budget[0] <= 0}
+        self.trees[key] = (count, time.monotonic(), {"tree": tree, "maxNodes": p.get("maxNodes")})
+        return tree
 
     def m_act(self, p):
         acc = resolve(p["app"], p["path"], p.get("role"), p.get("name"))
@@ -592,11 +810,20 @@ class Helper:
 
     def m_pointer(self, p):
         inp = self.need_input()
+        # Pointer barriers (GNOME's hot corner) clamp a move that crosses them to one axis; the
+        # second move starts past them and lands.
+        inp.motion(p["x"], p["y"])
         inp.motion(p["x"], p["y"])
         if p.get("button"):
             code = BTN.get(p["button"], BTN["left"])
-            for _ in range(2 if p.get("double") else 1):
+            # Short gaps, as a hand makes: the compositor picks the surface under the pointer
+            # first, and toolkits see a press and a release, not one instant.
+            time.sleep(0.03)
+            for i in range(2 if p.get("double") else 1):
+                if i:
+                    time.sleep(0.06)
                 inp.button(code, True)
+                time.sleep(0.03)
                 inp.button(code, False)
         if p.get("scroll"):
             inp.axis(0, int(p["scroll"]))
@@ -610,9 +837,29 @@ class Helper:
             args.insert(3, f"fd={inp.fd}")
             fds = (inp.fd,)
         args += ["!", "videoconvert", "!", "pngenc", "!", "fdsink", "fd=1"]
-        r = subprocess.run(args, capture_output=True, timeout=10, pass_fds=fds)
+        # Fry's own marks are not part of what the model should see.
+        shell = self.shell_present() and not p.get("keepOverlay")
+        if shell:
+            try:
+                self.shell_call("Hide", (True,))
+                time.sleep(0.05)
+            except GLib.Error:
+                shell = False
+        try:
+            r = subprocess.run(args, capture_output=True, timeout=10, pass_fds=fds)
+        finally:
+            if shell:
+                try:
+                    self.shell_call("Hide", (False,))
+                except GLib.Error:
+                    pass
         if r.returncode != 0 or not r.stdout:
             raise Fail(f"No frame: {r.stderr.decode(errors='replace')[-300:] or 'the screen cast gave nothing'}")
+        paint = p.get("paint") or []
+        if paint or p.get("grid"):
+            if cairo is None:
+                raise Fail("Painting frames needs pycairo (python3-cairo).")
+            return self._drawn_frame(r.stdout, paint, bool(p.get("grid")), int(p.get("maxWidth", 1280)))
         loader = GdkPixbuf.PixbufLoader.new_with_type("png")
         loader.write(r.stdout)
         loader.close()
@@ -624,6 +871,56 @@ class Helper:
             pix = pix.scale_simple(max_w, nh, GdkPixbuf.InterpType.BILINEAR)
         ok, buf = pix.save_to_bufferv("png", [], [])
         return {"png": base64.b64encode(buf).decode(), "width": pix.get_width(), "height": pix.get_height(), "screenWidth": w, "screenHeight": h}
+
+    def _drawn_frame(self, png, paint, grid, max_w):
+        """Paint rectangles out (blacked-out windows, in screen pixels), scale, and draw a grid."""
+        src = cairo.ImageSurface.create_from_png(io.BytesIO(png))
+        w, h = src.get_width(), src.get_height()
+        ctx = cairo.Context(src)
+        for x, y, rw, rh in paint:
+            ctx.set_source_rgb(0.08, 0.08, 0.08)
+            ctx.rectangle(x, y, rw, rh)
+            ctx.fill()
+            ctx.set_source_rgb(0.9, 0.9, 0.9)
+            ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            ctx.set_font_size(16)
+            ctx.move_to(x + 12, y + 28)
+            ctx.show_text("hidden by Fry (blackout)")
+        scale = min(1.0, max_w / w)
+        nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+        dst = cairo.ImageSurface(cairo.FORMAT_RGB24, nw, nh)
+        c = cairo.Context(dst)
+        c.scale(scale, scale)
+        c.set_source_surface(src, 0, 0)
+        c.get_source().set_filter(cairo.FILTER_GOOD)
+        c.paint()
+        if grid:
+            c = cairo.Context(dst)
+            c.set_line_width(1)
+            c.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            c.set_font_size(11)
+            for gx in range(0, nw, 100):
+                c.set_source_rgba(1, 0.37, 0.12, 0.55)
+                c.move_to(gx + 0.5, 0)
+                c.line_to(gx + 0.5, nh)
+                c.stroke()
+            for gy in range(0, nh, 100):
+                c.set_source_rgba(1, 0.37, 0.12, 0.55)
+                c.move_to(0, gy + 0.5)
+                c.line_to(nw, gy + 0.5)
+                c.stroke()
+            for gx in range(0, nw, 100):
+                for gy in range(0, nh, 100):
+                    label = f"{gx},{gy}"
+                    c.set_source_rgba(0, 0, 0, 0.7)
+                    c.rectangle(gx + 2, gy + 2, 7 * len(label) + 4, 14)
+                    c.fill()
+                    c.set_source_rgb(1, 0.8, 0.6)
+                    c.move_to(gx + 4, gy + 13)
+                    c.show_text(label)
+        out = io.BytesIO()
+        dst.write_to_png(out)
+        return {"png": base64.b64encode(out.getvalue()).decode(), "width": nw, "height": nh, "screenWidth": w, "screenHeight": h, **({"grid": 100} if grid else {})}
 
     def m_open_app(self, p):
         want = p["name"].lower()
@@ -653,7 +950,26 @@ class Helper:
         self.last_idle = None
         return {"ok": True}
 
+    def m_listen(self, p):
+        if self.voice is not None:
+            self.voice.stop()
+        self.voice = Voice(p)
+        return {"ok": True}
+
+    def m_unlisten(self, _p):
+        if self.voice is not None:
+            self.voice.stop()
+            self.voice = None
+        return {"ok": True}
+
+    def m_mute(self, p):
+        if self.voice is not None:
+            self.voice.mute(bool(p.get("on", True)))
+        return {"ok": True}
+
     def m_stop(self, _p):
+        if self.voice is not None:
+            self.voice.stop()
         if self.input:
             self.input.stop()
         GLib.idle_add(lambda: loop.quit())
@@ -682,15 +998,30 @@ class Helper:
 
         GLib.timeout_add(20, check)
 
+    def _idle_ms(self):
+        """Milliseconds since the last input: GNOME's idle monitor, else the freedesktop screen
+        saver's session idle time (KDE and others, §14.5). None when neither answers."""
+        try:
+            return self.bus.call_sync("org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core", "org.gnome.Mutter.IdleMonitor", "GetIdletime", None, GLib.VariantType("(t)"), 0, 1000, None).unpack()[0]
+        except GLib.Error:
+            pass
+        try:
+            return self.bus.call_sync("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "GetSessionIdleTime", None, GLib.VariantType("(u)"), 0, 1000, None).unpack()[0]
+        except GLib.Error:
+            return None
+
+    def m_takeover(self, _p):
+        """Whether takeover can be noticed on this desktop."""
+        return {"available": self._idle_ms() is not None}
+
     def _poll_idle(self):
         """Takeover (Phase 8 §10): idle time reset by someone other than Fry means the user moved."""
         if self.input is None or not self.input.started:
             return False
         if not self.watching:
             return True
-        try:
-            idle = self.bus.call_sync("org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core", "org.gnome.Mutter.IdleMonitor", "GetIdletime", None, GLib.VariantType("(t)"), 0, 1000, None).unpack()[0]
-        except GLib.Error:
+        idle = self._idle_ms()
+        if idle is None:
             return True
         prev = self.last_idle
         self.last_idle = idle

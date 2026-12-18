@@ -1,5 +1,5 @@
 import { appBlackedOut, type Blackout, blackout as defaultBlackout, gateForElement, gateForKeys, titleBlackedOut } from "./gates.js";
-import type { AppInfo, HelperApi } from "./helper.js";
+import type { AppInfo, HelperApi, ShellWindow } from "./helper.js";
 import { diffLines, type Element, formatTree, RefTable } from "./tree.js";
 
 /** One step of a batch (Phase 8 §7.2). */
@@ -52,8 +52,16 @@ export interface ControllerOptions {
   onStatus?(status: LiveStatus): void;
   /** The user took over: the caller interrupts the model call in flight. */
   onPause?(reason: string): void;
-  /** Waits between overview steps; shortened in tests. */
+  /** Waits between focus tries; shortened in tests. */
   focusDelayMs?: number;
+  /** How long the overlay shows the next step before it happens (§14.2); 150 ms by default. */
+  previewMs?: number;
+  /** "talk" from the overlay's menu or hotkey (§14.3). */
+  onCommand?(command: string): void;
+  /** An approval answered in the overlay's bar. */
+  onAnswer?(id: string, decision: "allow" | "deny"): void;
+  /** Extra status for the overlay's bar, such as the session's cost. */
+  extraStatus?(): { cost?: string; voice?: string };
 }
 
 export interface LookResult {
@@ -69,6 +77,8 @@ export interface BatchResult {
 }
 
 const DEFAULT_MAX_ACTIONS = 300;
+/** The longest a voice hold keeps the next action waiting (§14.3). */
+const HOLD_MAX_MS = 15_000;
 const MAX_WAIT_MS = 5000;
 /** How long an expectation may take to come true. */
 const EXPECT_WAIT_MS = 1500;
@@ -96,6 +106,11 @@ export class LiveController {
   private inputStarted = false;
   private lastFrame: { width: number; height: number; screenWidth: number; screenHeight: number } | undefined;
   private readonly off: () => void;
+  /** The overlay extension's version, when it is running (§14.2). */
+  private shellVersion: string | undefined;
+  private next: string[] = [];
+  /** Takeover can be noticed on this desktop (§14.5); unknown until init. */
+  takeoverAvailable = true;
 
   constructor(
     private readonly helper: HelperApi,
@@ -108,7 +123,88 @@ export class LiveController {
       else if (e.event === "input-ended") this.stop("screen sharing was stopped from the desktop");
       else if (e.event === "screen-locked") this.pause("the screen locked");
       else if (e.event === "exit") this.stop("the helper stopped");
+      else if (e.event === "shell-command") {
+        if (e.command === "pause") this.pause("paused from the bar");
+        else if (e.command === "resume") void this.resume().catch(() => {});
+        else if (e.command === "stop") this.stop("stopped from the bar");
+        else this.opts.onCommand?.(e.command);
+      } else if (e.event === "shell-answer") this.opts.onAnswer?.(e.id, e.decision);
     });
+  }
+
+  /** Ask the helper what this desktop offers: the overlay, takeover. */
+  async init(opts: { waitForOverlayMs?: number } = {}): Promise<{ overlay: boolean; takeover: boolean }> {
+    let hello = await this.helper.hello();
+    // A session that has just started may not have loaded the extension yet.
+    const until = Date.now() + (opts.waitForOverlayMs ?? 0);
+    while (!hello.shell && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 100));
+      hello = await this.helper.hello();
+    }
+    this.shellVersion = hello.shell;
+    this.takeoverAvailable = (await this.helper.takeover().catch(() => ({ available: true }))).available;
+    this.pushStatus();
+    return { overlay: this.shellVersion !== undefined, takeover: this.takeoverAvailable };
+  }
+
+  get overlay(): boolean {
+    return this.shellVersion !== undefined;
+  }
+
+  /** Show an approval in the overlay's bar (§14.2). */
+  ask(id: string, text: string): void {
+    if (this.overlay) void this.helper.shell("Ask", [id, text]).catch(() => {});
+  }
+
+  answered(id: string): void {
+    if (this.overlay) void this.helper.shell("Answered", [id]).catch(() => {});
+  }
+
+  private pushStatus(): void {
+    if (!this.overlay) return;
+    const s = this.status;
+    const extra = this.opts.extraStatus?.() ?? {};
+    void this.helper.shell("Status", [JSON.stringify({ state: s.state, ...(s.current ? { app: s.current } : {}), actions: s.actions, next: this.next, ...extra })]).catch(() => {});
+  }
+
+  /** Mark the element the next step acts on, and wait a moment so a watcher sees it first. */
+  private async preview(app: string, v: AppView, action: LiveAction, rest: string[]): Promise<void> {
+    if (!this.overlay) return;
+    this.next = rest;
+    this.pushStatus();
+    const marks: unknown[] = [];
+    const ref = "ref" in action ? action.ref : undefined;
+    const el = ref ? v.elements.get(ref) : undefined;
+    const win = el ? await this.windowOf(app, el.window) : undefined;
+    if (win) marks.push({ kind: "outline", window: win.id });
+    if (el && win) {
+      const r = await this.helper.bounds({ app, path: el.path, role: el.role, name: el.name }).catch(() => ({ bounds: null }) as Awaited<ReturnType<HelperApi["bounds"]>>);
+      const b = r.bounds;
+      if (b && b[2] > 0 && b[3] > 0) {
+        const [x, y] = screenOrigin(win, r.window);
+        marks.push({ kind: "box", x: x + b[0], y: y + b[1], w: b[2], h: b[3], text: rest[0] ?? "" });
+      }
+    } else if (action.do === "click_at" && this.lastFrame) {
+      const scale = this.lastFrame.screenWidth / this.lastFrame.width;
+      marks.push({ kind: "ring", x: action.x * scale, y: action.y * scale, text: rest[0] ?? "" });
+    }
+    await this.helper.shell("Show", [JSON.stringify(marks)]).catch(() => {});
+    const ms = this.opts.previewMs ?? 150;
+    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+  }
+
+  private windowCache: { at: number; windows: ShellWindow[]; pids: Map<string, number> } | undefined;
+
+  /** The overlay's window for an app's window title (pids from the accessibility tree). */
+  private async windowOf(app: string, title: string | undefined): Promise<ShellWindow | undefined> {
+    if (!this.overlay) return undefined;
+    if (!this.windowCache || Date.now() - this.windowCache.at > 1000) {
+      const [wins, apps] = await Promise.all([this.helper.shell("Windows").catch(() => ({ windows: [] as ShellWindow[] })), this.helper.apps()]);
+      this.windowCache = { at: Date.now(), windows: wins.windows, pids: new Map(apps.map((a) => [a.name, a.pid])) };
+    }
+    const pid = this.windowCache.pids.get(app);
+    const mine = this.windowCache.windows.filter((w) => w.pid === pid);
+    return mine.find((w) => w.title === title) ?? mine.find((w) => w.focused) ?? mine[0];
   }
 
   get state(): LiveStatus {
@@ -119,6 +215,58 @@ export class LiveController {
     this.status = { ...this.status, ...patch };
     if (patch.state === "live") delete this.status.reason;
     this.opts.onStatus?.(this.state);
+    this.pushStatus();
+  }
+
+  private holds = new Set<symbol>();
+  private held: { promise: Promise<void>; resolve: () => void; timer: NodeJS.Timeout } | undefined;
+
+  /**
+   * Hold the next action, without pausing: voice uses this the moment speech starts, before its
+   * words are known (§14.3). The batch waits between steps until every hold is let go, the turn
+   * is stopped, or HOLD_MAX_MS passes.
+   */
+  hold(): () => void {
+    const key = Symbol("hold");
+    this.holds.add(key);
+    if (!this.held) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => (resolve = r));
+      const timer = setTimeout(() => this.releaseAll(), HOLD_MAX_MS);
+      timer.unref?.();
+      this.held = { promise, resolve, timer };
+    }
+    return () => {
+      if (this.holds.delete(key) && this.holds.size === 0) this.releaseAll();
+    };
+  }
+
+  get isHeld(): boolean {
+    return this.held !== undefined;
+  }
+
+  private releaseAll(): void {
+    this.holds.clear();
+    const h = this.held;
+    this.held = undefined;
+    if (h) {
+      clearTimeout(h.timer);
+      h.resolve();
+    }
+  }
+
+  private async whileHeld(signal?: AbortSignal): Promise<void> {
+    while (this.held && !signal?.aborted) {
+      const h = this.held;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          signal?.removeEventListener("abort", done);
+          resolve();
+        };
+        signal?.addEventListener("abort", done, { once: true });
+        void h.promise.then(done);
+      });
+    }
   }
 
   pause(reason: string): void {
@@ -134,12 +282,14 @@ export class LiveController {
   }
 
   stop(reason = "stopped"): void {
+    this.releaseAll();
     if (this.status.state === "stopped") return;
     this.setStatus({ state: "stopped", reason });
   }
 
   async close(): Promise<void> {
     this.stop();
+    if (this.overlay) await this.helper.shell("Clear").catch(() => {});
     this.off();
     await this.helper.stop();
   }
@@ -215,7 +365,7 @@ export class LiveController {
   }
 
   /** Look at an app: its tree, or what changed since the last look, and optionally a frame. */
-  async look(app: string, opts: { since?: "last"; pixels?: boolean; imagesAllowed?: boolean } = {}): Promise<LookResult> {
+  async look(app: string, opts: { since?: "last"; pixels?: boolean | "grid"; imagesAllowed?: boolean } = {}): Promise<LookResult> {
     this.live();
     const name = await this.resolveApp(app);
     const v = this.view(name);
@@ -230,21 +380,35 @@ export class LiveController {
       text = diff.length === 0 ? `${name}: no change since the last look.` : `${name}, changes since the last look:\n${diff.join("\n")}`;
     } else text = now.lines.join("\n");
     if (!opts.pixels) return { app: name, text };
-    const image = await this.frame(opts.imagesAllowed !== false);
-    return { app: name, text: `${text}\n\nScreen image: ${image.width}×${image.height}; click_at takes coordinates in it.`, image };
+    const image = await this.frame(opts.imagesAllowed !== false, opts.pixels === "grid");
+    const grid = opts.pixels === "grid" ? " A grid is drawn every 100 px, labelled x,y." : "";
+    return { app: name, text: `${text}\n\nScreen image: ${image.width}×${image.height}; click_at takes coordinates in it.${grid}${image.painted ? ` ${image.painted} blacked-out window${image.painted === 1 ? " is" : "s are"} painted out.` : ""}`, image };
   }
 
-  private async frame(imagesAllowed: boolean): Promise<NonNullable<LookResult["image"]>> {
+  private async frame(imagesAllowed: boolean, grid = false): Promise<NonNullable<LookResult["image"]> & { painted: number }> {
     if (!imagesAllowed) throw new LiveError("This model cannot see images. Work from the tree, or switch to a model that reads images.");
+    const paint: number[][] = [];
     if (!this.opts.pixelsDespiteBlackout) {
       const apps = await this.helper.apps();
-      const hidden = apps.find((a) => appBlackedOut(this.rules, a.name) && a.windows.length > 0) ?? apps.find((a) => a.windows.some((w) => titleBlackedOut(this.rules, w.title)));
-      if (hidden) throw new LiveError(`A blacked-out window is open (${appBlackedOut(this.rules, hidden.name) ? hidden.name : "a window matching a blackout rule"}), so Fry takes no screen image. Work from the tree, or ask the user to close it.`);
+      const hidden = apps.filter((a) => (appBlackedOut(this.rules, a.name) && a.windows.length > 0) || a.windows.some((w) => titleBlackedOut(this.rules, w.title)));
+      if (hidden.length > 0) {
+        // With the overlay, Fry knows where those windows are and paints them out (§14.5).
+        const wins = this.overlay ? (await this.helper.shell("Windows").catch(() => ({ windows: [] as ShellWindow[] }))).windows : [];
+        for (const a of hidden) {
+          const whole = appBlackedOut(this.rules, a.name);
+          const theirs = wins.filter((w) => w.pid === a.pid && !w.minimized && (whole || titleBlackedOut(this.rules, w.title)));
+          const expected = whole ? a.windows.length : a.windows.filter((w) => titleBlackedOut(this.rules, w.title)).length;
+          if (theirs.length < expected) {
+            throw new LiveError(`A blacked-out window is open (${whole ? a.name : "a window matching a blackout rule"}), so Fry takes no screen image. Work from the tree, or ask the user to close it.`);
+          }
+          for (const w of theirs) paint.push([...w.buffer]);
+        }
+      }
     }
     await this.ensureInput();
-    const f = await this.helper.frame(1280);
+    const f = await this.helper.frame(1280, { ...(paint.length > 0 ? { paint } : {}), ...(grid ? { grid: true } : {}) });
     this.lastFrame = { width: f.width, height: f.height, screenWidth: f.screenWidth, screenHeight: f.screenHeight };
-    return { data: f.png, mimeType: "image/png", width: f.width, height: f.height };
+    return { data: f.png, mimeType: "image/png", width: f.width, height: f.height, painted: paint.length };
   }
 
   /** The element behind a reference, from the latest look at the app. */
@@ -278,6 +442,8 @@ export class LiveController {
       }
       if (a.do === "click_at") return `${app}: a click at ${a.x},${a.y} in the screen image — Fry cannot tell what is there`;
     }
+    // Without takeover, moving the mouse would not stop Fry: it asks before every batch (§14.5).
+    if (!this.takeoverAvailable && actions.some((a) => a.do !== "wait" && a.do !== "read")) return `${app}: ${actions.length} step${actions.length === 1 ? "" : "s"} — this desktop does not tell Fry when you take over, so it asks before each batch`;
     return undefined;
   }
 
@@ -300,6 +466,7 @@ export class LiveController {
     let ok = true;
     let done = 0;
     for (const [i, action] of actions.entries()) {
+      if (i > 0) await this.whileHeld(signal);
       if (signal?.aborted) {
         log.push(`${i + 1}. not run: interrupted`);
         ok = false;
@@ -311,6 +478,12 @@ export class LiveController {
         break;
       }
       try {
+        await this.preview(name, v, action, actions.slice(i).map((a) => describeAction(a, v.elements)));
+        if (this.status.state !== "live") {
+          log.push(`${i + 1}. not run: paused, ${this.status.reason}`);
+          ok = false;
+          break;
+        }
         const summary = await this.run(name, v, action);
         this.setStatus({ actions: this.status.actions + 1, current: name });
         done++;
@@ -341,6 +514,11 @@ export class LiveController {
       }
     }
     if (done < actions.length && ok) ok = false;
+    if (this.overlay) {
+      this.next = [];
+      this.pushStatus();
+      await this.helper.shell("Show", ["[]"]).catch(() => {});
+    }
     const after = await this.read(name).catch(() => undefined);
     let changes = "";
     if (after) {
@@ -462,6 +640,19 @@ export class LiveController {
     const name = await this.resolveApp(app);
     const isActive = async () => (await this.helper.apps()).find((a) => a.name === name)?.windows.some((w) => w.active) === true;
     if (await isActive()) return `${name} is already in front.`;
+    // With the overlay, the window is raised directly (§14.2).
+    if (this.overlay) {
+      const app$ = (await this.helper.apps()).find((a) => a.name === name);
+      const wins = (await this.helper.shell("Windows").catch(() => ({ windows: [] as ShellWindow[] }))).windows.filter((w) => w.pid === app$?.pid);
+      const win = wins.find((w) => !w.minimized) ?? wins[0];
+      if (win) {
+        await this.helper.shell("Activate", [win.id]).catch(() => {});
+        for (let i = 0; i < 10; i++) {
+          if (await isActive()) return `${name} is in front now.`;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+    }
     await this.ensureInput();
     const running = (await this.helper.apps()).filter((a) => a.name !== "gnome-shell" && a.windows.length > 0).length;
     const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -471,6 +662,51 @@ export class LiveController {
       if (await isActive()) return `${name} is in front now.`;
     }
     return `Could not bring ${name} forward with Alt+Tab. Ask the user to click its window.`;
+  }
+}
+
+/**
+ * Where a window's accessibility coordinates start on screen. Wayland gives apps no screen
+ * positions; GTK 3 counts from its surface (shadow included), GTK 4 from the visible frame. The
+ * size the app reports for its window says which: it matches one of the two rectangles.
+ */
+export function screenOrigin(win: ShellWindow, reported?: [number, number]): [number, number] {
+  if (!reported) return [win.buffer[0], win.buffer[1]];
+  const off = (r: [number, number, number, number]) => Math.abs(r[2] - reported[0]) + Math.abs(r[3] - reported[1]);
+  const r = off(win.frame) <= off(win.buffer) ? win.frame : win.buffer;
+  return [r[0], r[1]];
+}
+
+/** A step in words, for the overlay's "next" list: "click Send", "set Name to Ada". */
+export function describeAction(a: LiveAction, elements: Map<string, Element>): string {
+  const what = (ref: string) => {
+    const el = elements.get(ref);
+    return el ? (el.name ? `"${el.name}"` : el.role) : ref;
+  };
+  const short = (t: string) => JSON.stringify(t.length > 24 ? `${t.slice(0, 24)}…` : t);
+  switch (a.do) {
+    case "click":
+      return `click ${what(a.ref)}`;
+    case "set":
+      return `set ${what(a.ref)} to ${short(a.text)}`;
+    case "type":
+      return `type ${short(a.text)}${a.ref ? ` into ${what(a.ref)}` : ""}`;
+    case "key":
+      return `press ${a.keys}`;
+    case "toggle":
+      return `turn ${what(a.ref)} ${a.on === false ? "off" : a.on ? "on" : "over"}`;
+    case "select":
+      return `select ${what(a.ref)}`;
+    case "scroll":
+      return `scroll to ${what(a.ref)}`;
+    case "read":
+      return `read ${what(a.ref)}`;
+    case "focus":
+      return `focus ${what(a.ref)}`;
+    case "click_at":
+      return `click at ${a.x},${a.y}`;
+    case "wait":
+      return `wait ${a.ms} ms`;
   }
 }
 

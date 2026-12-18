@@ -1,4 +1,4 @@
-import type { AppInfo, HelperApi, HelperEvent } from "../src/helper.js";
+import type { AppInfo, HelperApi, HelperEvent, ListenOptions, ShellWindow } from "../src/helper.js";
 import type { RawNode, RawTree } from "../src/tree.js";
 
 /** A control in a fake app. */
@@ -37,6 +37,14 @@ export class FakeHelper implements HelperApi {
   afterAct?: (n: number) => void;
   private acts = 0;
 
+  /** A stand-in overlay extension (§14.2): what it was told, in order. */
+  overlay = false;
+  readonly shellCalls: { method: string; args: unknown[] }[] = [];
+  takeover_ = true;
+  listening: ListenOptions | undefined;
+  muted = false;
+  readonly frames: { paint?: number[][]; grid?: boolean }[] = [];
+
   constructor(public apps_: FakeApp[]) {}
 
   emit(e: HelperEvent): void {
@@ -44,7 +52,46 @@ export class FakeHelper implements HelperApi {
   }
 
   async hello() {
-    return { version: 1, backend: "mutter" as const, apps: this.apps_.length };
+    return { version: 2, backend: "mutter" as const, apps: this.apps_.length, ...(this.overlay ? { shell: "1" } : {}) };
+  }
+
+  windows(): ShellWindow[] {
+    return this.apps_.map((a, i) => ({ id: 1000 + i, title: a.title, pid: 100 + i, app: `${a.name}.desktop`, wmClass: a.name, frame: [100 * i, 50, 400, 300], buffer: [100 * i - 10, 40, 420, 320], focused: a.active === true, minimized: false }));
+  }
+
+  async shell(method: string, args: unknown[] = []): Promise<never> {
+    if (!this.overlay) throw new Error("The overlay extension is not running.");
+    this.shellCalls.push({ method, args });
+    if (method === "Windows") return { windows: this.windows() } as never;
+    if (method === "Activate") {
+      const i = (args[0] as number) - 1000;
+      this.apps_.forEach((a, j) => (a.active = j === i));
+      return { result: true } as never;
+    }
+    return { result: null } as never;
+  }
+
+  async bounds() {
+    return { bounds: [10, 20, 100, 30] as [number, number, number, number] };
+  }
+
+  async takeover() {
+    return { available: this.takeover_ };
+  }
+
+  async listen(opts: ListenOptions) {
+    this.listening = opts;
+    return { ok: true };
+  }
+
+  async unlisten() {
+    this.listening = undefined;
+    return { ok: true };
+  }
+
+  async mute(on: boolean) {
+    this.muted = on;
+    return { ok: true };
   }
 
   async apps(): Promise<AppInfo[]> {
@@ -132,7 +179,8 @@ export class FakeHelper implements HelperApi {
     return { settled: true, events: 1, ms: 1 };
   }
 
-  async frame(maxWidth = 1280) {
+  async frame(maxWidth = 1280, opts: { paint?: number[][]; grid?: boolean } = {}) {
+    this.frames.push(opts);
     return { png: "iVBORw0KGgo=", width: Math.min(maxWidth, 1280), height: 800, screenWidth: 2560, screenHeight: 1600 };
   }
 

@@ -357,28 +357,96 @@ Fry's tool results are text. Live mode needs images in them, but frames must not
 **By hand, on the desktop (with the user's OK)**
 - `fry live` with the portal dialog, on Files and Firefox, on a real model: ten everyday tasks (rename files in the file manager, fill a web form, change a setting, make a chart in a spreadsheet), with takeover and stop, on Claude and on Gemini.
 
-## 14. Later stages
+## 14. Stages C, D and E
 
-**Stage C — Overlay**
-- [ ] Click-through overlay with click rings, field labels and app outline. On GNOME this needs a Shell extension or a layer-shell surface; to be decided with a spike.
-- [ ] Status bar with state, step, cost, pause and stop; global hotkey through the GlobalShortcuts portal
-- [ ] Approval prompts shown in the bar
-- Done when: a person watching can always tell what Fry will do next before it does it.
+Designed 17 Dec 2026 after a second spike on this machine (§14.1). Built in §18.
 
-**Stage D — Voice and streaming**
-- [ ] Voice in with local activity detection and streaming speech-to-text; push-to-talk and wake phrase
-- [ ] Barge-in that cancels the action in flight
-- [ ] Spike: can a realtime model API take screen frames and call functions reliably? Write up the result either way
-- [ ] The stream adapter, if the spike succeeds
-- Done when: a task is completed by voice alone, including one spoken correction mid-task.
+### 14.1 What the second spike showed
 
-**Stage E — Speed, platforms and reach**
-- [ ] Speculative batching; shortcut and shell preference tuned from logged runs
-- [ ] macOS (AX, ScreenCaptureKit, CGEvent) and Windows (UI Automation, Desktop Duplication, SendInput) helpers speaking the same protocol
-- [ ] X11 and other Wayland compositors
-- [ ] Pixel-only mode with a coordinate grid, and painting blackout windows over in frames
-- [ ] Live steps inside workflows (PLAN.md 4.12); a live session from the chat gateway with approvals on the phone
-- Done when: the speed targets below are met on the benchmark set on all three platforms.
+- **A GNOME Shell extension is the overlay.** GNOME has no layer-shell, and Wayland lets no client stay on top or draw over other windows. A Shell extension runs inside the compositor and can. An extension copied into the private session's home and enabled through a key-file settings backend (`GSETTINGS_BACKEND=keyfile`, no dconf) loads in `gnome-shell --headless`. It exports a D-Bus object and draws on `Main.layoutManager.uiGroup`.
+- **The extension knows where windows are.** `global.get_window_actors()` gives each window's id, title, pid and frame rectangle on screen. This is what Wayland hides from clients. It also lets Fry raise a window with `Meta.Window.activate`, put marks at screen positions, and paint blacked-out windows out of frames.
+- **Overlay marks show up in screen-cast frames.** A ring drawn by the extension appears in the frame Fry takes. The overlay hides while Fry takes a frame.
+- **Voice activity detection is in GStreamer.** `webrtcdsp voice-detection=true` posts `voice-activity` messages about every 100 ms. On speech made with libespeak-ng, it reported speech within 0.1 s of its start. A 0.5 s hold-over joins the short gaps inside a sentence.
+- **No speech-to-text engine, text-to-speech program or model API key is on this machine.** `libespeak-ng` is, so tests can make real speech audio. Speech-to-text goes through an API (OpenAI-compatible `/audio/transcriptions`: OpenAI, Groq, a local whisper server) or a local command the user names. Tests use a local stand-in server. The realtime-model spike cannot run without a key (§14.4).
+- **pycairo is available**, for drawing a coordinate grid onto frames.
+
+### 14.2 Stage C: the overlay
+
+**The extension** (`packages/live/shell-extension/fry-live@fry.dev`, GNOME 45+ module format) exports `dev.fry.Live.Shell` at `/dev/fry/Live/Shell` on the session bus:
+
+| Method or signal | What it does |
+|---|---|
+| `Version() → s` | The extension's protocol version, so Fry can tell an old copy |
+| `Windows() → s` | JSON: id, title, pid, app id, frame and buffer rectangles, focused, minimised, for every normal window |
+| `Activate(u id) → b` | Bring a window forward and give it focus |
+| `Show(s json)` | Draw marks, replacing the last ones: rings at points, boxes around elements, an outline around the app's window, short labels. Positions are window-relative (from the accessibility tree) with a window id, or screen positions |
+| `Status(s json)` | The bar's state: `live`, `paused`, `listening`, `stopped`; the app; the step; the next steps; actions; cost |
+| `Ask(s id, s text)` | Show an approval in the bar with Allow and Deny buttons |
+| `Answered(s id)` | Remove an approval answered elsewhere |
+| `Hide(b)` | Hide every mark (while a frame is taken) |
+| `Clear()` | Remove marks, approvals and the bar |
+| signal `Command(s)` | `pause`, `resume`, `stop`, `talk`: from the bar's menu or a hotkey |
+| signal `Answer(s id, s decision)` | `allow` or `deny`, from the bar |
+
+- **Click-through.** Marks are not reactive, so clicks go to the app underneath. Only the bar and its approval box take clicks.
+- **The bar** is a panel indicator: a coloured dot and `Fry · live · Files · 12`. Its menu holds the next steps, Pause or Resume, Stop, Talk, and the cost.
+- **Hotkeys** come from the extension's own settings schema: Super+Alt+P pauses or resumes, Super+Alt+Escape stops, Super+Alt+Space talks. Keybindings in a Shell extension need no portal dialog. The GlobalShortcuts portal is not needed when the extension is present.
+- **Seeing what comes next.** Before each step of a batch the controller sends `Show` with a mark on the element and a label ("click Send"). The bar lists the batch's remaining steps. A short lead (`live.previewMs`, default 150 ms) gives a watcher time to see it before it happens. This is the stage's done check.
+- **Window positions.** With the extension, element positions are known on screen: window-relative accessibility bounds plus the window's buffer rectangle. The helper returns bounds with each action so marks are placed without another call.
+- **Focus.** With the extension, `focusApp` uses `Activate` on the app's window (matched by pid). Without it, Alt+Tab as before.
+- **Approvals in the bar.** While live control is on and a request is pending, the CLI also sends `Ask`. Whichever answer comes first, the terminal's or the bar's, wins. The other is withdrawn.
+- **Installing on a desktop** changes the user's GNOME, so it is a command of its own: `fry live --install-overlay` copies the extension to `~/.local/share/gnome-shell/extensions` and prints how to enable it. On Wayland GNOME finds a new extension only after logging out and in. `fry doctor` reports whether it is installed and enabled. Fry never enables it silently. Without it, Fry Live works as in stage B, with the terminal's status bar.
+- **The private session** installs and enables the extension in its own home, so tests and `--test-session` have the overlay.
+
+### 14.3 Stage D: voice
+
+**Listening** is in the helper, so the same process captures audio:
+- `listen {source}` starts a GStreamer pipeline: `autoaudiosrc` (the default microphone, through PipeWire or PulseAudio) or, for tests, a WAV file played in real time. It is resampled to 16 kHz mono, then goes through `webrtcdsp` with voice detection, then into a ring buffer.
+- An utterance starts at the first voiced frame and ends after 600 ms without voice (`voice.endSilenceMs`). It keeps 300 ms from before its start.
+- Events: `speech-start` (for barge-in) and `speech-end` with the utterance as a base64 WAV. Utterances shorter than 250 ms are dropped as clicks and coughs.
+- `unlisten` stops. Audio is never written to disk or the log.
+
+**Speech to text** (`packages/live/src/voice.ts`) has two backends:
+- `api`: an OpenAI-compatible `POST /audio/transcriptions` (multipart, `file` and `model`). The default is OpenAI `gpt-4o-mini-transcribe` with the OpenAI key from `fry auth`, or Groq `whisper-large-v3-turbo` with the Groq key. `voice.stt.baseUrl` points it at a local whisper server.
+- `command`: a program the user names, such as whisper.cpp. `{file}` in its arguments is replaced by a temporary WAV, which is removed afterwards. The program's standard output is the text.
+
+**The voice loop** (`VoiceControl`):
+- **Barge-in.** `speech-start` while Fry is working *holds* its next action at once (`controller.hold()`): the batch waits between steps. When the words are in, speech meant for Fry stops the turn (`session.abort()`) and becomes the next message; speech that was not (no wake word, a click, a cough) lets go of the hold and the batch carries on. A hold lasts at most 15 s. Stopping the turn on every sound would lose work whenever someone in the room talks.
+- **Modes.** `wake` (the default) acts only on utterances that start with "Fry" and drops the wake word. `open` acts on everything heard. `talk` acts on the next utterance after the Talk hotkey or `/voice talk`.
+- **Speaking to an approval.** While a request is pending, "yes", "allow" or "go ahead" answer allow-once, and "no", "stop" or "deny" answer deny, with or without the wake word (a bare answer while asked is plainly for Fry). "Stop" while asked is a denial, not the end of live control. Anything else addressed to Fry is a new message that denies the request and goes to the model as feedback, as typing does.
+- **Commands by voice.** "pause", "resume" and "stop" (after the wake word) act on live control directly, without the model.
+- **What was heard** is shown in the terminal as the user's message, marked as spoken.
+- **Spoken replies** are off by default. `voice.speak: true` reads the final text of each reply aloud through `spd-say`. Listening is muted while it speaks, so Fry does not hear itself.
+- `/voice on|off|talk|status` in the TUI; `fry live --voice`.
+
+**Done check (automated, private session):** a WAV made with libespeak-ng holds three utterances: an instruction, a spoken correction while the first batch is running, and "yes" to the Send gate. A stand-in transcription server and a scripted model run it, with no keyboard input. The form ends up sent with the corrected value. The test measures the barge-in delay.
+
+### 14.4 The realtime spike
+
+The plan asked whether a realtime model API can take screen frames and call functions reliably, and how quickly. It cannot be run here: no model key is set up, and a realtime session costs money per minute. Instead:
+- §18 records that it was not run, and why.
+- The turn adapter stays the only adapter. The stream adapter is not built without the spike's answer.
+- `fry live` takes `--model` like any session, so a fast driver model is used when one is set.
+
+### 14.5 Stage E: speed, reach and platforms
+
+**Speed.**
+- *Cached looks.* The helper counts accessibility events per app. A look with no events since the last read returns the last tree without walking it again. Stage B's "no change since the last look" then costs one round trip.
+- *Lead time.* The preview lead (§14.2) is the only added wait and can be set to 0.
+- *Logged runs.* `fry live stats` reads the live tool calls in the session log: batches, actions per batch, actions per minute, the share of steps from the tree against pixels, failed expectations, gates, takeovers. This is the data for tuning; the tuning itself waits for real runs.
+
+**Frames.**
+- *Blackout painting.* With the extension, blacked-out windows are painted black in frames, using their rectangles. A look with pixels is then allowed while one is open. Without the extension it is refused, as before.
+- *Pixel-only mode.* `live_look {pixels: "grid"}` draws a labelled coordinate grid (every 100 px of the frame) onto the frame, for apps with no accessibility tree. `click_at` takes those coordinates; it is always gated.
+
+**Reach.**
+- *Workflows.* A prompt step may say `live: {apps: [...]}`. The step's session gets the live tools for those apps, and the run stops the live session after the step. A workflow cannot widen the apps: the run asks before a live step starts, as a gate.
+- *The chat gateway.* `/live <apps>` in a Telegram chat with the owner starts live control on the owner's computer for that chat's session. Approvals arrive on the phone as cards. "Allow for this session" is never offered for gates. Only the owner may start it. `/live stop` ends it.
+- *The GUI.* `/live` in `fry gui` and `fry serve` works as in the terminal, with the live state in the GUI's status bar.
+
+**Platforms.**
+- *Other compositors.* Takeover falls back from Mutter's idle monitor to `org.freedesktop.ScreenSaver.GetSessionIdleTime` (KDE). Input goes through the portal on any desktop that implements `RemoteDesktop`. Without either, Fry says that takeover is not available and asks before each batch. This cannot be tested here.
+- *macOS and Windows helpers* (AX, ScreenCaptureKit and CGEvent; UI Automation, Desktop Duplication and SendInput) speaking the same JSON-lines protocol are not built in this phase. They cannot be built or tested on this machine, and an untested input driver for someone's desktop is not something to ship. The protocol (§8) is the contract for them.
 
 **Speed targets** (to be measured, not promised; from the original plan):
 
@@ -389,6 +457,8 @@ Fry's tool results are text. Live mode needs images in them, but frames must not
 | Pause after the user touches mouse or keyboard | under 100 ms | under 100 ms |
 | Full stop | under 500 ms | under 500 ms |
 | Share of steps handled from the UI tree alone | 70% or more in ordinary apps | — |
+
+Speed targets are measured in §18 where they can be.
 
 ## 15. Build order
 
@@ -445,6 +515,46 @@ Stages A and B are built: `packages/live` (the Python helper, about 750 lines; t
 - By hand on the real desktop with a real model (§13): it needs the user's OK, because it drives the desktop in use.
 - `fry serve` and the GUI have no live control yet; the terminal has it.
 - Blackout windows cannot be painted out of frames; frames are refused while one is open.
+
+## 18. Result, stages C, D and E (17 Dec 2026)
+
+Everything in §14 is built except the realtime spike and the macOS and Windows helpers (§14.4, §14.5), for the reasons given there. Two items §17 left open are done: the GUI has `/live`, and blacked-out windows are painted out of frames when the overlay is there.
+
+**Built.**
+- *Overlay (stage C):* the `fry-live@fry.dev` GNOME Shell extension (GNOME 45–51) with the D-Bus API of §14.2: window list, Activate, marks, the bar and its menu, approvals with Allow once and Deny, hotkeys, and `Marks()` for tests. The controller previews each step (outline, box, label, `live.previewMs`), keeps the bar current, focuses windows through it, and sends approvals both ways. `fry live --install-overlay` and `--remove-overlay`; a `fry doctor` line.
+- *Voice (stage D):* `listen`, `unlisten` and `mute` in the helper; `packages/live/src/voice.ts` with the two speech-to-text backends, the meaning of an utterance (`interpretSpeech`), and `VoiceControl`; `controller.hold()`; `/voice` in the terminal and the GUI; `fry live --voice`; the overlay's Talk; `spd-say` replies muted while speaking; `live.voice` settings; a Groq key slot in `fry auth`; a `fry doctor` line.
+- *Stage E:* cached looks; blackout painting and the `grid` look; `fry live stats`; the `live:` workflow step, asked before it starts; `/live` from the owner's private chat in the gateway; `/live` and `/voice` in the GUI, with a status pill; the ScreenSaver idle fallback; asking before every batch where takeover cannot be noticed.
+
+**Checks that pass.**
+- Node: 22 tests in `packages/live/test/live.test.ts` (stage C: marks and the next list, Activate focus, paint and grid, bar commands and answers, step wording, mark positions for GTK 3 and GTK 4, the no-takeover gate), 13 in `packages/live/test/voice.test.ts` (wake word, approvals, commands, modes; the API backend against a local HTTP server; the command backend and its temporary file; barge-in holding and letting go; speech-to-text failure; muting while speaking; holding a batch between steps and stopping it), 3 more in `packages/cli/test/live.test.ts` (`/voice` with a real Session answering a gate by voice; choosing speech to text; `fry live stats`), and one each for the workflow step, the gateway and the GUI.
+- The private GNOME session, now started with the overlay:
+  - **Stage C:** during a batch on the GTK 4 form, `Marks()` shows the outline, a box inside the window's frame, and the label `set "City" to "Porto"`; the bar reads `Fry · live · gtk4_form.py · 0`; marks clear after the batch. Super+Alt+P, sent as real keys, pauses through the extension's own keybinding and again resumes. An approval box appears, and a real pointer click on its Allow button answers it.
+  - **The stage D done check** (`packages/cli/test/voice-desktop.test.ts`): a WAV made with libespeak-ng holds "Fry, put Lisbon in the name and send the form.", then at 4.8 s "Fry, sorry, the name is Porto.", then at 10.5 s "Yes." It plays into the helper's voice detection in real time; a stand-in server answers speech to text; a scripted model drives the GTK 3 form through `/voice` and `/live` on a real Session. The form prints `Sent: Porto agree=False`: the correction arrived during the batch's wait step, so the step after it (ticking "I agree") never ran, the batch ended `not run: interrupted`, the corrected batch asked at the Send gate, and the spoken "yes" allowed it. No keyboard input was used.
+
+**Measured** (this machine, private session):
+
+| What | Time |
+|---|---|
+| Speech detected, against where it starts in the audio | −43 to +15 ms |
+| Words back after the speaker stops (600 ms of end silence, stand-in speech to text) | 635–725 ms |
+| Takeover noticed | 7–48 ms (target: under 100 ms) |
+| 9 actions in 3 apps with the overlay's 150 ms preview | about 3.1–3.4 s, about 160 actions a minute |
+| Private session ready, with the overlay | about 0.6 s |
+
+The targets that need a real model (time from the end of an instruction to the first action; actions a minute on a real task) are not measured: no model key is set up here. `fry live stats` reports both from real runs.
+
+**Found while building.**
+- GNOME 48 replaced `St.BoxLayout`'s `vertical` with `orientation`; the approval box failed until the extension set whichever exists.
+- Wayland apps do not know their screen position. GTK 3 reports accessibility coordinates from its surface, shadow included; GTK 4 from the visible frame. The helper now returns the window size the app reports, and the controller picks the matching rectangle (`screenOrigin`).
+- In a fresh headless shell, the first clicks landed on the overview's window previews: GNOME starts in the overview, and the pointer starts at (0, 0), so the first move set off the hot corner. The private session now sets `start-in-overview=false` and `enable-hot-corners=false`, and waits until the shell reports it has started.
+- A pointer barrier clamps an absolute move that crosses it to one axis; the helper sends the move twice.
+- GStreamer's `parse_launch` keeps single quotes in a path literally; the file source's path is set as a property.
+- In `auto` mode a batch goes to the guardian, which costs a model call; the done check runs in `full` mode, where gates still ask.
+
+**Not done.**
+- By hand on the real desktop with a real model and a real microphone: it needs the user's OK, because it drives the desktop in use, and a key for a model and for speech to text.
+- The realtime spike and the stream adapter (§14.4).
+- macOS and Windows helpers, and testing on KDE (§14.5).
 
 ## Sources
 

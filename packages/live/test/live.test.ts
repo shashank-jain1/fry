@@ -1,7 +1,7 @@
 import { EventLog, Session, type SessionEvent } from "@fry/core";
 import { describe, expect, it } from "vitest";
 import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
-import { LiveController, unmet } from "../src/controller.js";
+import { describeAction, LiveController, screenOrigin, unmet } from "../src/controller.js";
 import { appBlackedOut, blackout, gateForElement, gateForKeys } from "../src/gates.js";
 import { liveTools } from "../src/tools.js";
 import { diffLines, formatTree, type RawTree, RefTable } from "../src/tree.js";
@@ -262,5 +262,98 @@ describe("the live tools in a session", () => {
     const [, look] = liveTools(controller, { imagesAllowed: () => true });
     const out = await look!.execute({ app: "geary" }, { state: {} as never, callId: "c1", signal: new AbortController().signal, progress: () => {} });
     expect(out.content).toMatch(/looks like instructions/);
+  });
+});
+
+describe("the overlay (stage C)", () => {
+  const setup = () => {
+    const helper = new FakeHelper([mailApp(), { name: "keepassxc", title: "Passwords", controls: [] }, { name: "files", title: "Home", controls: [] }]);
+    helper.overlay = true;
+    const commands: string[] = [];
+    const answers: string[] = [];
+    const controller = new LiveController(helper, { apps: ["geary", "files"], previewMs: 0, focusDelayMs: 1, onCommand: (c) => commands.push(c), onAnswer: (id, d) => answers.push(`${id}:${d}`) });
+    return { helper, controller, commands, answers };
+  };
+
+  it("marks each step before it happens and lists what comes next in the bar", async () => {
+    const { helper, controller } = setup();
+    expect(await controller.init()).toEqual({ overlay: true, takeover: true });
+    await controller.look("geary");
+    helper.shellCalls.length = 0;
+    await controller.act("geary", [{ do: "set", ref: "e1", text: "ada@example.com" }, { do: "click", ref: "e4" }]);
+    const shows = helper.shellCalls.filter((c) => c.method === "Show").map((c) => JSON.parse(c.args[0] as string));
+    // The fake reports no window size: positions count from the buffer, at (-10, 40).
+    expect(shows[0]).toEqual([{ kind: "outline", window: 1000 }, { kind: "box", x: 0, y: 60, w: 100, h: 30, text: 'set "To" to "ada@example.com"' }]);
+    expect(shows[1][1].text).toBe('click "Send"');
+    expect(shows.at(-1)).toEqual([]);
+    const statuses = helper.shellCalls.filter((c) => c.method === "Status").map((c) => JSON.parse(c.args[0] as string));
+    expect(statuses.some((s) => JSON.stringify(s.next) === JSON.stringify(['set "To" to "ada@example.com"', 'click "Send"']))).toBe(true);
+    expect(statuses.at(-1)).toMatchObject({ state: "live", app: "geary", actions: 2, next: [] });
+  });
+
+  it("raises a window through the overlay, not Alt+Tab", async () => {
+    const { helper, controller } = setup();
+    await controller.init();
+    helper.apps_[0]!.active = false;
+    expect(await controller.focusApp("files")).toBe("files is in front now.");
+    expect(helper.shellCalls.filter((c) => c.method === "Activate")).toEqual([{ method: "Activate", args: [1002] }]);
+    expect(helper.keys_).toEqual([]);
+  });
+
+  it("paints blacked-out windows out of frames instead of refusing, and draws a grid on request", async () => {
+    const { helper, controller } = setup();
+    await controller.init();
+    const look = await controller.look("geary", { pixels: "grid" });
+    expect(helper.frames.at(-1)).toEqual({ paint: [[90, 40, 420, 320]], grid: true });
+    expect(look.text).toContain("A grid is drawn every 100 px");
+    expect(look.text).toContain("1 blacked-out window is painted out");
+    // Without the overlay, positions are unknown: still refused.
+    helper.overlay = false;
+    const plain = new LiveController(helper, { apps: ["geary"] });
+    await plain.init();
+    await expect(plain.look("geary", { pixels: true })).rejects.toThrow(/blacked-out window is open/);
+  });
+
+  it("takes pause, resume, stop, talk and approvals from the bar", async () => {
+    const { helper, controller, commands, answers } = setup();
+    await controller.init();
+    helper.emit({ event: "shell-command", command: "pause" });
+    expect(controller.state).toMatchObject({ state: "paused", reason: "paused from the bar" });
+    helper.emit({ event: "shell-command", command: "resume" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(controller.state.state).toBe("live");
+    helper.emit({ event: "shell-command", command: "talk" });
+    expect(commands).toEqual(["talk"]);
+    controller.ask("call-1", "geary: press Send");
+    helper.emit({ event: "shell-answer", id: "call-1", decision: "allow" });
+    expect(answers).toEqual(["call-1:allow"]);
+    expect(helper.shellCalls.find((c) => c.method === "Ask")?.args).toEqual(["call-1", "geary: press Send"]);
+    helper.emit({ event: "shell-command", command: "stop" });
+    expect(controller.state).toMatchObject({ state: "stopped", reason: "stopped from the bar" });
+  });
+
+  it("asks before every batch where the desktop cannot report a takeover", async () => {
+    const helper = new FakeHelper([mailApp()]);
+    helper.takeover_ = false;
+    const controller = new LiveController(helper, { apps: ["geary"] });
+    expect(await controller.init()).toEqual({ overlay: false, takeover: false });
+    await controller.look("geary");
+    expect(controller.gate("geary", [{ do: "set", ref: "e1", text: "a" }, { do: "set", ref: "e2", text: "b" }])).toBe("geary: 2 steps — this desktop does not tell Fry when you take over, so it asks before each batch");
+    expect(controller.gate("geary", [{ do: "read", ref: "e5" }])).toBeUndefined();
+    expect(controller.gate("geary", [{ do: "click", ref: "e4" }])).toMatch(/Send" — it sends/);
+  });
+
+  it("places marks from the right window origin for GTK 3 and GTK 4", () => {
+    const win = { id: 1, title: "t", pid: 1, app: "", wmClass: "", frame: [529, 331, 222, 171], buffer: [515, 319, 250, 200], focused: true, minimized: false } as const;
+    expect(screenOrigin({ ...win, frame: [...win.frame], buffer: [...win.buffer] }, [222, 171])).toEqual([529, 331]);
+    expect(screenOrigin({ ...win, frame: [...win.frame], buffer: [...win.buffer] }, [250, 200])).toEqual([515, 319]);
+  });
+
+  it("describes steps in plain words", () => {
+    const els = formatTree(raw(), new RefTable()).elements;
+    expect(describeAction({ do: "click", ref: "e1" }, els)).toBe('click "Back"');
+    expect(describeAction({ do: "set", ref: "e2", text: "a very long path that goes on and on" }, els)).toBe('set "Location" to "a very long path that go…"');
+    expect(describeAction({ do: "toggle", ref: "e9", on: false }, els)).toBe("turn e9 off");
+    expect(describeAction({ do: "key", keys: "ctrl+s" }, els)).toBe("press ctrl+s");
   });
 });

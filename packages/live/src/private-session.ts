@@ -1,7 +1,7 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 /**
  * A private, headless GNOME session (Phase 8 §9): its own D-Bus bus, home and runtime folder,
@@ -44,13 +44,37 @@ function onPath(program: string): boolean {
   return (process.env.PATH ?? "").split(":").some((dir) => dir && existsSync(join(dir, program)));
 }
 
-export async function startPrivateSession(opts: { width?: number; height?: number; root?: string } = {}): Promise<PrivateSession> {
+export interface PrivateSessionOptions {
+  width?: number;
+  height?: number;
+  root?: string;
+  /** Shell extensions (their folders) installed and enabled in the private home, e.g. Fry's overlay. */
+  extensions?: string[];
+  /** With Fry's overlay: wait until the shell shows the desktop (default true). */
+  waitForDesktop?: boolean;
+}
+
+export async function startPrivateSession(opts: PrivateSessionOptions = {}): Promise<PrivateSession> {
   const root = opts.root ?? mkdtempSync(join(tmpdir(), "fry-live-session-"));
   const home = join(root, "home");
   const run = join(root, "run");
   mkdirSync(home, { recursive: true });
   mkdirSync(run, { recursive: true });
   chmodSync(run, 0o700);
+  // Settings live in a key file in the private home: no dconf service, nothing of the user's.
+  const uuids: string[] = [];
+  for (const dir of opts.extensions ?? []) {
+    const uuid = basename(dir);
+    const dest = join(home, ".local/share/gnome-shell/extensions", uuid);
+    cpSync(dir, dest, { recursive: true });
+    compileSchemas(dest);
+    uuids.push(uuid);
+  }
+  mkdirSync(join(home, ".config/glib-2.0/settings"), { recursive: true });
+  writeFileSync(
+    join(home, ".config/glib-2.0/settings/keyfile"),
+    `[org/gnome/shell]\nenabled-extensions=[${uuids.map((u) => `'${u}'`).join(", ")}]\ndisable-user-extensions=false\nstart-in-overview=false\n\n[org/gnome/desktop/interface]\nenable-animations=false\nenable-hot-corners=false\n`,
+  );
   const base: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
     HOME: home,
@@ -64,10 +88,13 @@ export async function startPrivateSession(opts: { width?: number; height?: numbe
     XDG_CURRENT_DESKTOP: "GNOME",
     XDG_SESSION_DESKTOP: "gnome",
     XDG_SESSION_TYPE: "wayland",
+    GSETTINGS_BACKEND: "keyfile",
   };
   const children: ChildProcess[] = [];
-  const start = (command: string, args: string[], env: NodeJS.ProcessEnv, output = false): ChildProcess => {
-    const child = spawn(command, args, { env, stdio: ["ignore", output ? "pipe" : "ignore", "ignore"], detached: true });
+  const start = (command: string, args: string[], env: NodeJS.ProcessEnv, output = false, log?: string): ChildProcess => {
+    const err = log ? openSync(log, "a") : "ignore";
+    const child = spawn(command, args, { env, stdio: ["ignore", output ? "pipe" : "ignore", err], detached: true });
+    if (typeof err === "number") closeSync(err);
     child.on("error", () => {});
     children.push(child);
     return child;
@@ -120,8 +147,14 @@ export async function startPrivateSession(opts: { width?: number; height?: numbe
     await new Promise((r) => setTimeout(r, 200));
     start("wireplumber", [], env);
     const size = `${opts.width ?? 1280}x${opts.height ?? 800}`;
-    start("gnome-shell", ["--headless", "--wayland", "--no-x11", "--virtual-monitor", size, "--wayland-display", WAYLAND], env);
+    start("gnome-shell", ["--headless", "--wayland", "--no-x11", "--virtual-monitor", size, "--wayland-display", WAYLAND], env, false, join(root, "shell.log"));
     await waitFor(() => existsSync(join(run, WAYLAND)) && busHasName(busAddress, "org.gnome.Mutter.RemoteDesktop"), 20_000, "gnome-shell did not start.");
+    // With Fry's overlay, wait until the shell has finished starting and left the overview, so
+    // the first click lands on a window and not on the overview's preview of it.
+    if (uuids.includes("fry-live@fry.dev") && opts.waitForDesktop !== false) {
+      let calm = 0;
+      await waitFor(() => (calm = shellSettled(busAddress) ? calm + 1 : 0) >= 4, 15_000, "gnome-shell did not finish starting.");
+    }
   } catch (error) {
     await stop();
     throw error;
@@ -134,6 +167,21 @@ export async function startPrivateSession(opts: { width?: number; height?: numbe
     launch: (command, args = [], o = {}) => start(command, args, appEnv, o.output === true),
     stop,
   };
+}
+
+/** Compile an extension's settings schemas in place, as `gnome-extensions install` does. */
+export function compileSchemas(extensionDir: string): void {
+  const schemas = join(extensionDir, "schemas");
+  if (existsSync(schemas)) execFileSync("glib-compile-schemas", [schemas], { stdio: "ignore", timeout: 10_000 });
+}
+
+function shellSettled(address: string): boolean {
+  try {
+    const out = execFileSync("gdbus", ["call", "--address", address, "--dest", "dev.fry.Live.Shell", "--object-path", "/dev/fry/Live/Shell", "--method", "dev.fry.Live.Shell.State"], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] });
+    return out.includes('"startingUp":false') && out.includes('"overview":false');
+  } catch {
+    return false;
+  }
 }
 
 function busHasName(address: string, name: string): boolean {

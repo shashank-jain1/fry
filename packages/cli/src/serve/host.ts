@@ -1,5 +1,6 @@
 import type { AgentSpec, EventLog, MemoryStore, ModelProvider, PermissionMode } from "@fry/core";
 import type { GatewayControl } from "@fry/tui";
+import type { LiveControlHandle } from "../live-command.js";
 import type { GuiSessionHandle } from "./live.js";
 
 /** Where a GUI server gets its sessions (Phase 7 §2.1): `fry serve`, or the TUI for /remote. */
@@ -30,4 +31,6 @@ export interface GuiHost {
   memory?(cwd: string): MemoryStore;
   /** Clicks on approval buttons are ignored this long after the card appears. */
   approvalDelayMs?: number;
+  /** Fry Live for /live and /voice (Phase 8 §14.5): one desktop, so one session at a time. */
+  live?: LiveControlHandle;
 }

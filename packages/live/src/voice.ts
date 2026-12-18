@@ -1,0 +1,404 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { HelperApi, HelperEvent } from "./helper.js";
+
+/**
+ * Voice for Fry Live (Phase 8 §14.3). The helper listens and cuts speech into utterances;
+ * this file turns them into text and decides what each one means: an answer to an approval,
+ * a command for live control, a message for the model, or nothing.
+ */
+
+export type VoiceMode = "wake" | "open" | "talk";
+
+export interface VoiceConfig {
+  /** `wake` (default): only what starts with the wake word. `open`: everything. `talk`: the next utterance after the Talk hotkey. */
+  mode?: VoiceMode;
+  /** The word that addresses Fry in wake mode; "fry" when unset. */
+  wakeWord?: string;
+  /** Read the final text of each reply aloud with spd-say. Off when unset. */
+  speak?: boolean;
+  /** "default" (the default microphone), or "file:<wav>" to play a recording in real time. */
+  source?: string;
+  /** Silence that ends an utterance, in ms; 600 when unset. */
+  endSilenceMs?: number;
+  stt?: SttConfig;
+}
+
+export interface SttConfig {
+  /** `api` (default): an OpenAI-compatible /audio/transcriptions. `command`: a local program. */
+  backend?: "api" | "command";
+  /** api: which service's key and defaults to use when no baseUrl is given. */
+  provider?: "openai" | "groq";
+  /** api: e.g. http://localhost:8080/v1 for a local whisper server. */
+  baseUrl?: string;
+  model?: string;
+  /** api: the language hint, e.g. "en". */
+  language?: string;
+  /** command: the program and its arguments; `{file}` becomes the utterance as a WAV. */
+  command?: string[];
+}
+
+export interface Transcriber {
+  readonly name: string;
+  transcribe(wav: Buffer, signal?: AbortSignal): Promise<string>;
+}
+
+const API_DEFAULTS = {
+  openai: { baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini-transcribe" },
+  groq: { baseUrl: "https://api.groq.com/openai/v1", model: "whisper-large-v3-turbo" },
+} as const;
+
+/** OpenAI's transcription API, or anything that speaks it (Groq, a local whisper server). */
+export function apiTranscriber(opts: { provider?: "openai" | "groq"; baseUrl?: string; model?: string; language?: string; apiKey?: string; fetch?: typeof fetch }): Transcriber {
+  const defaults = API_DEFAULTS[opts.provider ?? "openai"];
+  const base = (opts.baseUrl ?? defaults.baseUrl).replace(/\/+$/, "");
+  const model = opts.model ?? defaults.model;
+  const doFetch = opts.fetch ?? fetch;
+  return {
+    name: `${opts.baseUrl ? base : (opts.provider ?? "openai")} ${model}`,
+    async transcribe(wav, signal) {
+      const form = new FormData();
+      form.append("file", new Blob([new Uint8Array(wav)], { type: "audio/wav" }), "speech.wav");
+      form.append("model", model);
+      form.append("response_format", "json");
+      if (opts.language) form.append("language", opts.language);
+      const res = await doFetch(`${base}/audio/transcriptions`, {
+        method: "POST",
+        body: form,
+        headers: opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {},
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
+      });
+      if (!res.ok) throw new Error(`Speech to text failed: ${res.status} ${(await res.text().catch(() => "")).slice(0, 200)}`);
+      const body = (await res.json()) as { text?: unknown };
+      return typeof body.text === "string" ? body.text.trim() : "";
+    },
+  };
+}
+
+/** A local program such as whisper.cpp: `{file}` in its arguments is the WAV; its output is the text. */
+export function commandTranscriber(argv: string[], opts: { timeoutMs?: number } = {}): Transcriber {
+  if (argv.length === 0) throw new Error("voice.stt.command is empty.");
+  return {
+    name: argv[0]!,
+    transcribe(wav, signal) {
+      const dir = mkdtempSync(join(tmpdir(), "fry-voice-"));
+      const file = join(dir, "speech.wav");
+      writeFileSync(file, wav, { mode: 0o600 });
+      const args = argv.slice(1).map((a) => a.replaceAll("{file}", file));
+      return new Promise<string>((resolve, reject) => {
+        const child = spawn(argv[0]!, args, { stdio: ["ignore", "pipe", "pipe"], timeout: opts.timeoutMs ?? 60_000, ...(signal ? { signal } : {}) });
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (b: Buffer) => (out += b.toString()));
+        child.stderr.on("data", (b: Buffer) => (err += b.toString()));
+        child.on("error", reject);
+        child.on("close", (code) => {
+          if (code === 0) resolve(cleanTranscript(out));
+          else reject(new Error(`${argv[0]} exited with ${code}: ${err.trim().split("\n").pop() ?? ""}`));
+        });
+      }).finally(() => rmSync(dir, { recursive: true, force: true }));
+    },
+  };
+}
+
+/** whisper.cpp prints "[00:00:00.000 --> 00:00:02.000]  text" lines; keep only the words. */
+function cleanTranscript(out: string): string {
+  return out
+    .split("\n")
+    .map((l) => l.replace(/^\s*\[[^\]]*-->[^\]]*\]\s*/, "").trim())
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+}
+
+/** What an utterance means. */
+export type VoiceIntent =
+  | { kind: "ignore"; why: "not addressed" | "empty" }
+  | { kind: "wake" }
+  | { kind: "approve"; decision: "allow" | "deny" }
+  | { kind: "command"; command: "pause" | "resume" | "stop" }
+  | { kind: "message"; text: string };
+
+const YES = new Set(["yes", "yeah", "yep", "allow", "allow it", "go ahead", "ok", "okay", "do it", "sure", "yes please", "approve"]);
+const NO = new Set(["no", "nope", "stop", "deny", "don't", "do not", "cancel", "no thanks"]);
+const COMMANDS: Record<string, "pause" | "resume" | "stop"> = {
+  pause: "pause",
+  wait: "pause",
+  "hold on": "pause",
+  resume: "resume",
+  continue: "resume",
+  "carry on": "resume",
+  stop: "stop",
+  "stop live": "stop",
+};
+
+/** Lower case, no punctuation, single spaces: the form the word lists are in. */
+export function normalizeSpeech(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[’']/g, "'")
+    .replace(/[^\p{L}\p{N}' ]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Decide what an utterance means.
+ * - In wake mode it must start with the wake word ("Fry, …", "hey Fry …"); the word is dropped.
+ *   The wake word alone arms the next utterance. While an approval waits, a bare yes or no is
+ *   taken without the wake word too.
+ * - In talk mode only an armed utterance counts. Open mode takes everything.
+ */
+export function interpretSpeech(text: string, ctx: { mode: VoiceMode; wakeWord?: string; armed?: boolean; approvalPending?: boolean }): VoiceIntent {
+  const plain = normalizeSpeech(text);
+  if (!plain) return { kind: "ignore", why: "empty" };
+  const wake = normalizeSpeech(ctx.wakeWord ?? "fry");
+  let rest = plain;
+  let addressed = ctx.mode === "open" || ctx.armed === true;
+  const woke = new RegExp(`^(?:(?:hey|ok|okay|hi) )?${wake.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?: |$)`).exec(plain);
+  if (woke) {
+    addressed = true;
+    rest = plain.slice(woke[0].length).trim();
+    if (!rest) return { kind: "wake" };
+  }
+  if (ctx.approvalPending && (YES.has(rest) || NO.has(rest))) return { kind: "approve", decision: YES.has(rest) ? "allow" : "deny" };
+  if (!addressed) return { kind: "ignore", why: "not addressed" };
+  const command = COMMANDS[rest];
+  if (command && !(ctx.approvalPending && command === "stop")) return { kind: "command", command };
+  // Keep the words as spoken, minus the wake word, for the model.
+  const spoken = woke ? text.trim().replace(new RegExp(`^\\W*(?:(?:hey|ok|okay|hi)\\W+)?${wake.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\W*`, "i"), "") : text.trim();
+  return { kind: "message", text: spoken || rest };
+}
+
+/** What the voice loop acts on: the session and live control, through the CLI. */
+export interface VoiceTarget {
+  /** A turn is running. */
+  busy(): boolean;
+  /** The call id of the approval waiting for an answer, if any. */
+  pendingApproval(): string | undefined;
+  /** Stop starting new actions until the returned function is called (barge-in). */
+  hold(): () => void;
+  /** Stop the running turn. */
+  interrupt(): void;
+  respond(callId: string, decision: "allow" | "deny", feedback?: string): void;
+  /** A message from the user, as if typed. */
+  send(text: string): void;
+  command(command: "pause" | "resume" | "stop"): void;
+}
+
+export interface VoiceEvents {
+  /** Speech was heard and understood as `intent`; for the transcript. */
+  heard?(text: string, intent: VoiceIntent): void;
+  /** Something the user should know: a transcription failed, the microphone stopped. */
+  notice?(text: string): void;
+  /** Speech started while Fry was working, and new actions were held. */
+  bargeIn?(at: number): void;
+}
+
+export interface VoiceStatus {
+  on: boolean;
+  mode: VoiceMode;
+  armed: boolean;
+  speaking: boolean;
+  transcriber: string;
+  heard: number;
+  /** Milliseconds from the end of speech to its text, last utterance. */
+  lastSttMs?: number;
+}
+
+/** Reads text aloud; listening is muted meanwhile so Fry does not hear itself. */
+export interface Speaker {
+  say(text: string): Promise<void>;
+  cancel(): void;
+}
+
+export function spdSpeaker(): Speaker {
+  let child: ReturnType<typeof spawn> | undefined;
+  return {
+    say(text) {
+      return new Promise<void>((resolve) => {
+        child = spawn("spd-say", ["-w", "-e"], { stdio: ["pipe", "ignore", "ignore"] });
+        child.on("error", () => resolve());
+        child.on("close", () => resolve());
+        child.stdin?.end(text);
+      });
+    },
+    cancel() {
+      child?.kill();
+      spawn("spd-say", ["-C"], { stdio: "ignore" }).on("error", () => {});
+    },
+  };
+}
+
+/** Spoken text, shortened: code blocks and links are not read aloud. */
+export function speakable(text: string, max = 600): string {
+  const plain = text
+    .replace(/```[\s\S]*?```/g, " (code) ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, "a link")
+    .replace(/[*_#>|]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return plain.length > max ? `${plain.slice(0, max).replace(/\s+\S*$/, "")}…` : plain;
+}
+
+/**
+ * The voice loop (§14.3). Speech while Fry works holds its next action at once (barge-in);
+ * when the words are in, they answer an approval, run a live command, become a message that
+ * stops the turn and starts the next, or, if they were not for Fry, let the work go on.
+ */
+export class VoiceControl {
+  private mode: VoiceMode;
+  private armed = false;
+  private on = false;
+  private release: (() => void) | undefined;
+  private heardCount = 0;
+  private lastSttMs: number | undefined;
+  private speaking = false;
+  private offEvents: (() => void) | undefined;
+  private queue: Promise<void> = Promise.resolve();
+  private readonly abort = new AbortController();
+
+  constructor(
+    private readonly helper: HelperApi,
+    private readonly transcriber: Transcriber,
+    private readonly target: VoiceTarget,
+    private readonly opts: VoiceConfig & VoiceEvents & { speaker?: Speaker } = {},
+  ) {
+    this.mode = opts.mode ?? "wake";
+  }
+
+  async start(): Promise<void> {
+    if (this.on) return;
+    this.offEvents = this.helper.onEvent((e) => this.event(e));
+    await this.helper.listen({ source: this.opts.source ?? "default", ...(this.opts.endSilenceMs ? { endSilenceMs: this.opts.endSilenceMs } : {}) });
+    this.on = true;
+  }
+
+  async stop(): Promise<void> {
+    if (!this.on) return;
+    this.on = false;
+    this.offEvents?.();
+    this.offEvents = undefined;
+    this.letGo();
+    this.opts.speaker?.cancel();
+    await this.helper.unlisten().catch(() => {});
+  }
+
+  close(): Promise<void> {
+    this.abort.abort();
+    return this.stop();
+  }
+
+  setMode(mode: VoiceMode): void {
+    this.mode = mode;
+    this.armed = false;
+  }
+
+  /** The Talk hotkey or /voice talk: the next utterance is for Fry. */
+  talk(): void {
+    this.armed = true;
+  }
+
+  status(): VoiceStatus {
+    return {
+      on: this.on,
+      mode: this.mode,
+      armed: this.armed,
+      speaking: this.speaking,
+      transcriber: this.transcriber.name,
+      heard: this.heardCount,
+      ...(this.lastSttMs !== undefined ? { lastSttMs: this.lastSttMs } : {}),
+    };
+  }
+
+  /** Read a reply aloud, if speaking is on. Listening is muted meanwhile. */
+  async speak(text: string): Promise<void> {
+    const speaker = this.opts.speaker;
+    if (!this.opts.speak || !speaker || !this.on) return;
+    const words = speakable(text);
+    if (!words) return;
+    this.speaking = true;
+    await this.helper.mute(true).catch(() => {});
+    try {
+      await speaker.say(words);
+    } finally {
+      this.speaking = false;
+      await this.helper.mute(false).catch(() => {});
+    }
+  }
+
+  private letGo(): void {
+    const r = this.release;
+    this.release = undefined;
+    r?.();
+  }
+
+  private event(e: HelperEvent): void {
+    if (e.event === "speech-start") {
+      // Hold before the words are known: the next action waits, at most until they are.
+      if (this.target.busy() && !this.release) {
+        this.release = this.target.hold();
+        this.opts.bargeIn?.(Date.now());
+      }
+    } else if (e.event === "speech-dropped") {
+      this.letGo();
+    } else if (e.event === "speech-end") {
+      const wav = Buffer.from(e.wav, "base64");
+      // One utterance at a time, in order.
+      this.queue = this.queue.then(() => this.utterance(wav)).catch(() => {});
+    } else if (e.event === "listen-ended") {
+      if (this.on) {
+        this.on = false;
+        this.letGo();
+        this.opts.notice?.(`Voice stopped${e.error ? `: ${e.error}` : ": the microphone closed"}.`);
+      }
+    }
+  }
+
+  private async utterance(wav: Buffer): Promise<void> {
+    const t0 = Date.now();
+    let text: string;
+    try {
+      text = await this.transcriber.transcribe(wav, this.abort.signal);
+    } catch (error) {
+      this.letGo();
+      this.opts.notice?.(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    this.lastSttMs = Date.now() - t0;
+    const pending = this.target.pendingApproval();
+    const intent = interpretSpeech(text, { mode: this.mode, ...(this.opts.wakeWord ? { wakeWord: this.opts.wakeWord } : {}), armed: this.armed, approvalPending: pending !== undefined });
+    if (intent.kind !== "ignore") this.heardCount++;
+    this.opts.heard?.(text, intent);
+    if (intent.kind === "wake") {
+      this.armed = true;
+      this.letGo();
+      return;
+    }
+    if (intent.kind !== "ignore") this.armed = false;
+    switch (intent.kind) {
+      case "ignore":
+        break;
+      case "approve":
+        if (pending) this.target.respond(pending, intent.decision);
+        break;
+      case "command":
+        this.target.command(intent.command);
+        break;
+      case "message":
+        if (pending) {
+          // As typing does: the request is denied and the words go to the model.
+          this.target.respond(pending, "deny", intent.text);
+        } else {
+          if (this.target.busy()) this.target.interrupt();
+          this.target.send(intent.text);
+        }
+        break;
+    }
+    this.letGo();
+  }
+}

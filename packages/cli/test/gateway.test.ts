@@ -1,13 +1,15 @@
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventLog, JobStore, type ModelInfo, type ModelProvider, type Part, Session, type SessionOptions, type StreamEvent, type StreamRequest, builtinTools } from "@fry/core";
 import { afterEach, describe, expect, it } from "vitest";
+import { FakeHelper, mailApp } from "../../live/test/fake-helper.js";
 import { AccessStore, normaliseCode } from "../src/gateway/access.js";
 import { Gateway } from "../src/gateway/core.js";
 import { Scheduler } from "../src/gateway/scheduler.js";
 import { TelegramAdapter } from "../src/gateway/telegram.js";
 import { MAX_BODY, sign, WebhookServer } from "../src/gateway/webhooks.js";
+import { liveControl } from "../src/live-command.js";
 import { topLevel, type WorkerHost } from "../src/worker.js";
 import { type FakeTelegram, startFakeTelegram } from "./fixtures/fake-telegram.js";
 
@@ -63,7 +65,7 @@ afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
 });
 
-async function setup(opts: { approvalTimeoutMs?: number } = {}) {
+async function setup(opts: { approvalTimeoutMs?: number; live?: ConstructorParameters<typeof Gateway>[0]["live"] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fry-gw-"));
   const cwd = join(dir, "work");
   const { mkdirSync } = await import("node:fs");
@@ -122,6 +124,7 @@ async function setup(opts: { approvalTimeoutMs?: number } = {}) {
     editGapMs: 5,
     typingEveryMs: 1000,
     ...(opts.approvalTimeoutMs ? { approvalTimeoutMs: opts.approvalTimeoutMs } : {}),
+    ...(opts.live ? { live: opts.live } : {}),
   });
   await gateway.start();
   cleanups.push(() => gateway.stop());
@@ -417,6 +420,26 @@ describe("security review fixes (Phase 6 §9)", () => {
     tg.userSays(`/resume ${id}`, { id: 1001, firstName: "Asha" });
     await tg.waitFor(() => texts(tg).some((t) => t.includes("not an allowed folder")));
     expect(texts(tg).join("\n")).not.toContain("my bank PIN hint");
+  });
+
+  it("lets only the owner start live control, in their own chat, on that chat's session (Phase 8 §14.5)", async () => {
+    const helper = new FakeHelper([mailApp()]);
+    const liveDir = mkdtempSync(join(tmpdir(), "fry-gw-live-"));
+    cleanups.push(() => rmSync(liveDir, { recursive: true, force: true }));
+    const { tg, access, opened } = await setup({ live: (notice) => liveControl({ dataDir: liveDir, helper, notice }) });
+    await pair(tg, access);
+    await pairGuest(tg, access);
+    tg.userSays("/live geary", { id: 2002, firstName: "Guest" });
+    await tg.waitFor(() => texts(tg).includes("Only the owner can use live control, in their private chat with me."));
+    tg.userSays("/live geary", { id: 1001, firstName: "Asha" });
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("Fry Live is on for geary")));
+    const session = opened.find((o) => o.req.cwd && o.session.toolNames.includes("live_act"))?.session;
+    expect(session).toBeDefined();
+    tg.userSays("/live status", { id: 1001, firstName: "Asha" });
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("Fry Live is live: geary")));
+    tg.userSays("/live stop", { id: 1001, firstName: "Asha" });
+    await tg.waitFor(() => texts(tg).includes("Live control stopped; the live tools are gone from this session."));
+    expect(session!.toolNames).not.toContain("live_act");
   });
 
   it("keeps memory to the owner, and caps a guest's scheduled jobs", async () => {

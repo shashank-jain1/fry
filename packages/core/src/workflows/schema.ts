@@ -51,6 +51,8 @@ export interface PromptStep extends StepBase, AgentFields {
   worktree?: boolean;
   /** Script workflows only: the child session's working directory (manager mode's worktrees). */
   cwd?: string;
+  /** Fry Live (Phase 8 §14.5): the step's session may see and use these apps. Asked first. */
+  live?: { apps: string[] | "all" };
 }
 
 /** True for `acp:<id>` agent names, which always mean an external agent. */
@@ -203,6 +205,20 @@ class Checker {
     return value;
   }
 
+  /** `live: {apps: [a, b]}`, `{apps: all}` or `{apps: "a,b"}`. */
+  private liveField(path: string, raw: unknown): { apps: string[] | "all" } | undefined {
+    const apps = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { apps?: unknown }).apps : undefined;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) this.unknownKeys(path, raw as Record<string, unknown>, ["apps"]);
+    if (apps === "all") return { apps: "all" };
+    const list = typeof apps === "string" ? apps.split(",") : Array.isArray(apps) && apps.every((a) => typeof a === "string") ? (apps as string[]) : undefined;
+    const clean = list?.map((a) => a.trim()).filter(Boolean);
+    if (!clean?.length) {
+      this.add(`${path}.apps`, 'must name the apps: a list, "a,b" or all');
+      return undefined;
+    }
+    return { apps: clean };
+  }
+
   agentFields(path: string, s: Obj): AgentFields {
     const out: AgentFields = {};
     if (s.agent !== undefined) {
@@ -328,11 +344,12 @@ class Checker {
         break;
       }
       case "prompt": {
-        this.unknownKeys(path, raw, [...common, "prompt", "worktree", "second_opinion", ...agentKeys]);
+        this.unknownKeys(path, raw, [...common, "prompt", "worktree", "second_opinion", "live", ...agentKeys]);
         if (typeof raw.prompt !== "string" || !raw.prompt.trim()) this.add(`${path}.prompt`, "must be text");
         else this.template(`${path}.prompt`, raw.prompt);
         if (raw.worktree !== undefined && typeof raw.worktree !== "boolean") this.add(`${path}.worktree`, "must be true or false");
-        const prompt: PromptStep = { ...base, kind, prompt: String(raw.prompt ?? ""), ...this.agentFields(path, raw), ...(raw.worktree === true ? { worktree: true } : {}) };
+        const live = raw.live === undefined ? undefined : this.liveField(`${path}.live`, raw.live);
+        const prompt: PromptStep = { ...base, kind, prompt: String(raw.prompt ?? ""), ...this.agentFields(path, raw), ...(raw.worktree === true ? { worktree: true } : {}), ...(live ? { live } : {}) };
         step = raw.second_opinion === undefined ? prompt : this.secondOpinion(`${path}.second_opinion`, prompt, raw.second_opinion);
         break;
       }

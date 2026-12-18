@@ -90,6 +90,8 @@ export interface LiveControl {
   onChange(listener: () => void): void;
   /** The terminal moved to another session: the live tools follow it. */
   switched(previous: Session, session: Session): void;
+  /** /voice with what followed it: on, off, talk, status, wake, open (§14.3). */
+  voice?(arg: string, session: Session): Promise<{ level: "info" | "success" | "warning"; text: string }>;
   close(): Promise<void>;
 }
 
@@ -1123,6 +1125,17 @@ export class ChatApp {
         return this.gatewayHub();
       case "remote":
         return void this.remoteCommand(arg);
+      case "voice": {
+        const live = this.opts.live;
+        if (!live?.voice) return this.notice("info", "Voice is not available here. It works with live control: `fry live --apps <apps> --voice`.");
+        return void live.voice(arg, this.session).then(
+          (out) => {
+            this.notice(out.level, out.text);
+            this.refreshStatus();
+          },
+          (error: unknown) => this.notice("warning", error instanceof Error ? error.message : String(error)),
+        );
+      }
       case "live": {
         if (!this.opts.live) return this.notice("info", "Live control is not available here. Run `fry live --apps <apps>` in a terminal.");
         return void this.opts.live.command(arg, this.session).then(

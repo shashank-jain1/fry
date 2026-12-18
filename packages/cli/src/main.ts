@@ -52,7 +52,8 @@ import { gatewayCommand, gatewayStatus, telegramToken } from "./gateway/command.
 import { Gateway } from "./gateway/core.js";
 import { TelegramAdapter, telegramGetMe } from "./gateway/telegram.js";
 import type { GatewayConfig } from "./gateway/core.js";
-import { AuthStore, readSecret } from "./auth.js";
+import { AuthStore, KEY_PROVIDERS, readSecret } from "./auth.js";
+import { voiceTranscriber } from "./voice-stt.js";
 import { DELEGATE_OPTIONS, DELEGATE_USAGE, delegateCommand, delegateLauncher } from "./delegate.js";
 import { buildProvider, modelsCommand } from "./models.js";
 import { runMcpServer } from "./mcp-server.js";
@@ -63,8 +64,8 @@ import { type WorkflowContext, workflowCommand, workflowLauncher } from "./workf
 import { desktopNotifier, watchForNotifications } from "./notify.js";
 import { createServeHost, guiCommand, runServe, stopServe } from "./serve/command.js";
 import { remoteControl } from "./serve/remote.js";
-import { liveControl } from "./live-command.js";
-import { forgetLive } from "@fry/live";
+import { liveControl, liveWorkflowHost } from "./live-command.js";
+import { forgetLive, formatLiveStats, installOverlay, liveStats, removeOverlay } from "@fry/live";
 
 const USAGE = `fry ${FRY_VERSION} — coding agent and personal assistant
 
@@ -95,7 +96,10 @@ Usage
   fry gui [folder]          Open Fry in its own window (starts \`fry serve\` in the background if needed)
   fry serve                 Serve the GUI on 127.0.0.1 and print its link (--port, --host; \`fry serve stop\`)
   fry live [instruction] --apps a,b   Let Fry see and use these apps on the screen (--apps all;
-                            --test-session for a private screen; --forget to ask the desktop again)
+                            --test-session for a private screen; --forget to ask the desktop again;
+                            --install-overlay for marks, a status bar and hotkeys in GNOME;
+                            --voice to talk to it: see /voice)
+  fry live stats [session]  How live control went: batches, actions a minute, gates, takeovers (--all)
   fry acp                   Run Fry as an ACP agent on stdio, for Zed, JetBrains or another manager
   fry mcp [--mode plan]     Run Fry as an MCP server on stdio (fry_run, fry_sessions, fry_workflow)
   fry trust [path]          Trust a folder: its .fry/settings.json may then allow tools and set the mode
@@ -161,7 +165,10 @@ async function main(): Promise<number> {
       compare: { type: "string", multiple: true },
       apps: { type: "string" },
       "test-session": { type: "boolean" },
+      voice: { type: "boolean" },
       forget: { type: "boolean" },
+      "install-overlay": { type: "boolean" },
+      "remove-overlay": { type: "boolean" },
       in: { type: "string" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
@@ -226,6 +233,17 @@ async function main(): Promise<number> {
   if (command === "live" && values.forget) {
     return print(forgetLive(paths.data) ? "Forgot the desktop's permission: the next live session asks again." : "There was no saved permission to forget.");
   }
+  if (command === "live" && values["install-overlay"]) {
+    try {
+      const dest = installOverlay();
+      return print(`Installed Fry Live's overlay in ${dest}.\nGNOME on Wayland finds a new extension after you log out and back in. Then turn it on with:\n  gnome-extensions enable fry-live@fry.dev\nIt draws nothing until Fry Live runs. Remove it with: fry live --remove-overlay`);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (command === "live" && values["remove-overlay"]) {
+    return print(removeOverlay() ? "Removed Fry Live's overlay. Log out and back in to unload it." : "The overlay is not installed.");
+  }
   const agentHost = createAgentHost(config, paths.data, { version: FRY_VERSION });
   const built = await buildProvider(config, { version: FRY_VERSION, auth, dataDir: paths.data, agents: () => agentHost.list() });
   const provider = built.provider;
@@ -233,6 +251,12 @@ async function main(): Promise<number> {
 
   try {
     if (command === "sessions") return listSessions(log, values.all ? undefined : cwd);
+    if (command === "live" && rest[0] === "stats" && rest.length <= 2) {
+      const rows = rest[1] ? [log.findSession(rest[1])].filter((r) => r !== undefined) : log.listSessions({ limit: values.all ? 100_000 : 200 });
+      if (rest[1] && rows.length === 0) return fail(`No session matches "${rest[1]}". Run \`fry sessions\` to list them.`);
+      for (const line of formatLiveStats(liveStats(rows.map((r) => log.events(r.id))))) print(line);
+      return 0;
+    }
     if (command === "search") return searchCommand(rest, { log, print: (l) => void print(l), json: values.json ?? false });
     if (command === "memory") {
       return await memoryCommand(rest, {
@@ -339,6 +363,7 @@ async function main(): Promise<number> {
           isTrusted: (p) => trust.isTrusted(p),
           memory: (dir) => new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd: dir }),
           notify: notifier,
+          live: (notice) => liveControl({ dataDir: paths.data, ...(config.live ? { config: config.live } : {}), notice }),
         });
       }
       const running = gatewayStatus(paths.data) !== undefined;
@@ -441,6 +466,12 @@ async function main(): Promise<number> {
           if (!ref.startsWith("demo")) writeState(statePath, { ...readState(statePath), lastModel: ref });
         },
         ownerChat: () => access.ownerChat(),
+        live: liveControl({
+          dataDir: paths.data,
+          ...(config.live ? { config: config.live } : {}),
+          notice: (t) => void process.stderr.write(`fry: ${t}\n`),
+          transcriber: () => voiceTranscriber(config.live?.voice?.stt, (p) => process.env[KEY_PROVIDERS[p] ?? ""] || auth.get(p)),
+        }),
         gatewayRunning: () => gatewayStatus(paths.data) !== undefined,
       });
       return await runServe(host, { dataDir: paths.data, ...(port !== undefined ? { port } : {}), ...(values.host ? { host: values.host } : {}), print: (l) => void print(l) });
@@ -567,7 +598,19 @@ async function main(): Promise<number> {
     const isLive = command === "live";
     const promptText = (isLive ? rest : positionals).join(" ").trim();
     let liveNotice: (text: string) => void = (text) => void process.stderr.write(`fry: ${text}\n`);
-    const live = liveControl({ dataDir: paths.data, ...(config.live ? { config: config.live } : {}), ...(values["test-session"] ? { testSession: true } : {}), notice: (t) => liveNotice(t) });
+    let liveHeard: (text: string) => void = (text) => void process.stderr.write(`fry: heard "${text}"\n`);
+    const live = liveControl({
+      dataDir: paths.data,
+      ...(config.live ? { config: config.live } : {}),
+      ...(values["test-session"] ? { testSession: true } : {}),
+      notice: (t) => liveNotice(t),
+      transcriber: () => voiceTranscriber(config.live?.voice?.stt, (p) => process.env[KEY_PROVIDERS[p] ?? ""] || auth.get(p)),
+      heard: (text, intent) => {
+        if (intent.kind !== "ignore") liveHeard(text);
+      },
+    });
+    // Workflow steps with `live:` borrow this terminal's live control (Phase 8 §14.5).
+    wfContext.live = liveWorkflowHost(live);
     let liveStarted: string | undefined;
     if (isLive) {
       if (!values.apps && !config.live?.apps) return fail("Name the apps Fry may use: fry live --apps firefox,files (or --apps all).");
@@ -575,6 +618,7 @@ async function main(): Promise<number> {
         const out = await live.command(values.apps ?? "", session);
         if (!live.running()) return fail(out.text);
         liveStarted = out.text;
+        if (values.voice) liveStarted += `\n${(await live.voice("on")).text}`;
       } catch (error) {
         return fail(error instanceof Error ? error.message : String(error));
       }
@@ -680,6 +724,7 @@ async function main(): Promise<number> {
     });
     noticeSink = (text) => app.showNotice("warning", text);
     liveNotice = (text) => app.showNotice("warning", text);
+    liveHeard = (text) => app.showNotice("info", `🎙 ${text}`);
     if (liveStarted) app.showNotice("success", liveStarted);
     const done = app.run();
     if (config.updates?.check) {

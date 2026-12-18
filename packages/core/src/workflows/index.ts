@@ -8,6 +8,7 @@ export {
   extractJson,
   GATE_TOOL,
   type GateFields,
+  type LiveHost,
   parseTyped,
   type RunSummary,
   type ScriptWorkflow,

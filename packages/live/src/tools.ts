@@ -77,14 +77,16 @@ export function liveTools(controller: LiveController, opts: LiveToolOptions): An
         app: { type: "string", description: "The app's name, as live_apps shows it" },
         since: { type: "string", enum: ["last"], description: "Only what changed since the last look at this app" },
         pixels: { type: "boolean", description: "Also send a screen image" },
+        grid: { type: "boolean", description: "With pixels: draw a labelled coordinate grid on the image, for apps whose tree is empty (then use click_at)" },
       },
       required: ["app"],
     },
     kind: "read",
     describe: (args: { app: string; pixels?: boolean }) => ({ subject: args.app, paths: [], title: `Look at ${args.app}${args.pixels ? " (with a screen image)" : ""}` }),
-    async execute(args: { app: string; since?: "last"; pixels?: boolean }) {
+    async execute(args: { app: string; since?: "last"; pixels?: boolean; grid?: boolean }) {
       try {
-        const res = await controller.look(args.app, { ...(args.since ? { since: args.since } : {}), ...(args.pixels ? { pixels: true } : {}), imagesAllowed: opts.imagesAllowed() });
+        const pixels = args.pixels || args.grid ? (args.grid ? ("grid" as const) : true) : undefined;
+        const res = await controller.look(args.app, { ...(args.since ? { since: args.since } : {}), ...(pixels ? { pixels } : {}), imagesAllowed: opts.imagesAllowed() });
         return {
           content: screenText(res.app, res.text),
           details: { app: res.app },

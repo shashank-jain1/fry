@@ -1,0 +1,9 @@
+{
+  "uuid": "fry-live@fry.dev",
+  "name": "Fry Live",
+  "description": "Shows what Fry Live is doing and about to do on the screen: marks on the elements it acts on, a status bar with pause and stop, approvals, and hotkeys. Installed by `fry live --install-overlay`; it does nothing until Fry Live talks to it.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/shashank-jain1/fry",
+  "settings-schema": "org.gnome.shell.extensions.fry-live",
+  "version-name": "1"
+}

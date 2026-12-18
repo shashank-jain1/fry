@@ -107,6 +107,10 @@ export class GuiServer {
     this.heartbeat.unref();
     this.idleTimer = setInterval(() => void this.closeIdle(), 30_000);
     this.idleTimer.unref();
+    // Live control's state shows in the status bar of the session that has it.
+    host.live?.onChange(() => {
+      for (const l of new Set(this.lives.values())) if (l instanceof LiveSession) l.scheduleState();
+    });
   }
 
   /** Listen; resolves with the link to open (token in the fragment). */
@@ -452,7 +456,9 @@ export class GuiServer {
     const live = new LiveSession(handle, this.host.log);
     live.extraState = () => {
       const run = this.runs.activeFor(live);
-      return { ...(run ? { run } : {}), runApprovals: this.runs.approvalsFor(live) };
+      const control = this.host.live;
+      const liveStatus = control && control.session() === live.session ? control.status() : undefined;
+      return { ...(run ? { run } : {}), runApprovals: this.runs.approvalsFor(live), ...(liveStatus ? { live: liveStatus } : {}) };
     };
     this.lives.set(handle.session.id, live);
     handle.session.subscribe((e) => {

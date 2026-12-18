@@ -65,6 +65,15 @@ export interface WorkflowHost {
    * but is known here, runs as a child session whose model is `agent/<id>`.
    */
   agentBackends?: AgentBackendHost;
+  /**
+   * Fry Live for steps that ask for it (Phase 8 §14.5). Given the step's session and its apps,
+   * adds the live tools; the returned function takes them away. Absent: live steps fail.
+   */
+  live?: LiveHost;
+}
+
+export interface LiveHost {
+  start(apps: string[] | "all", session: Session): Promise<() => Promise<void>>;
 }
 
 /** A script workflow (§8.6), loaded by loadScriptWorkflow. */
@@ -84,6 +93,8 @@ export type AgentStepFields = AgentFields & {
   prompt: string;
   /** Run in a fresh worktree (output gains branch and diff). */
   worktree?: boolean;
+  /** Fry Live: the step's session may use these apps, after the user agrees (Phase 8 §14.5). */
+  live?: { apps: string[] | "all" };
   /** The child session's working directory, e.g. a worktree the script manages itself. */
   cwd?: string;
 };
@@ -859,8 +870,15 @@ class Runner {
     return out.length > 0 ? out : [this.host.defaultModel];
   }
 
-  private async agentStep(path: string, f: AgentFields & { worktree?: boolean; cwd?: string }, prompt: string): Promise<BodyResult> {
+  private async agentStep(path: string, f: AgentFields & { worktree?: boolean; cwd?: string; live?: { apps: string[] | "all" } }, prompt: string): Promise<BodyResult> {
     const host = this.host;
+    if (f.live) {
+      if (!host.live) throw new StepFailure(path, "live control is not available here: run the workflow from Fry's terminal (/workflow) or the GUI");
+      // A workflow file cannot give itself the screen: the user agrees each time, as at a gate.
+      const apps = f.live.apps === "all" ? "all apps" : f.live.apps.join(", ");
+      const answer = await this.approve(path, { tool: GATE_TOOL, title: `Let step ${path} see and use ${apps} on the screen?`, suggestedRule: GATE_TOOL, gate: "live control" });
+      if (answer.decision === "deny") throw new StepFailure(path, answer.feedback ? `live control not allowed: ${answer.feedback}` : "live control not allowed");
+    }
     const agentName = f.agent ?? "general";
     const target = this.agentTarget(path, agentName);
     const custom = target.kind === "fry" ? target.custom : undefined;
@@ -943,7 +961,15 @@ class Runner {
     this.signal.addEventListener("abort", onAbort, { once: true });
     const full = f.output ? `${prompt}\n\n${outputInstruction(f.output)}` : prompt;
     let finished = false;
+    let endLive: (() => Promise<void>) | undefined;
     try {
+      if (f.live && host.live) {
+        try {
+          endLive = await host.live.start(f.live.apps, child);
+        } catch (error) {
+          throw new StepFailure(path, `live control did not start: ${errorText(error)}`);
+        }
+      }
       await child.prompt(full);
       if (this.signal.aborted) throw new Stopped();
       let reply = readReply(child.events());
@@ -972,6 +998,7 @@ class Runner {
       if (error instanceof StepFailure) error.extras = extras;
       throw error;
     } finally {
+      await endLive?.().catch(() => undefined);
       this.signal.removeEventListener("abort", onAbort);
       unsubscribe();
       for (const [callId, entry] of this.childApprovals) if (entry.child === child) this.childApprovals.delete(callId);

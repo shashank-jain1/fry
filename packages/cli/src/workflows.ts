@@ -7,6 +7,7 @@ import {
   describeRun,
   type EventLog,
   findWorkflows,
+  type LiveHost,
   GATE_TOOL,
   loadWorkflow,
   type ModelInfo,
@@ -35,6 +36,8 @@ export interface WorkflowContext {
   agentBackends?: AgentBackendHost;
   /** Resolves `role:`, `agent/` and alias refs (createModelResolver); provider + MODEL_ALIASES when absent. */
   resolveModel?: (ref: string) => ModelInfo | undefined;
+  /** Fry Live for `live:` steps (Phase 8 §14.5): the terminal's live control. */
+  live?: LiveHost;
 }
 
 /** A workflow host: agent steps get the session's provider, rules, hooks and tools. */
@@ -51,6 +54,7 @@ export function workflowHost(ctx: WorkflowContext, model: ModelInfo, mode: Permi
     mode,
     ...(ctx.dataDir ? { dataDir: ctx.dataDir } : {}),
     ...(ctx.agentBackends ? { agentBackends: ctx.agentBackends } : {}),
+    ...(ctx.live ? { live: ctx.live } : {}),
   };
 }
 

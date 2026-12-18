@@ -68,6 +68,8 @@ export interface SessionState {
   working?: string;
   /** A workflow run this session started that is still going, and its approvals. */
   run?: { id: string; name: string };
+  /** Fry Live's status line, when this session has live control (Phase 8 §14.5). */
+  live?: string;
   runApprovals?: (PermissionRequest & { runId: string; runName: string })[];
 }
 

@@ -68,6 +68,8 @@ export interface ServeHostOptions {
   onModelChange?(ref: string): void;
   /** Who gets the results of jobs scheduled from the GUI. */
   ownerChat?(): Delivery | undefined;
+  /** Fry Live for /live and /voice in the GUI. */
+  live?: GuiHost["live"];
   gatewayRunning?(): boolean;
 }
 
@@ -116,6 +118,7 @@ export function createServeHost(opts: ServeHostOptions): GuiHost {
     ...(opts.saveKey ? { saveKey: opts.saveKey } : {}),
     ...(opts.onModelChange ? { onModelChange: opts.onModelChange } : {}),
     memory: (cwd) => new MemoryStore({ configDir: opts.configDir, dataDir: opts.dataDir, cwd }),
+    ...(opts.live ? { live: opts.live } : {}),
   };
 }
 

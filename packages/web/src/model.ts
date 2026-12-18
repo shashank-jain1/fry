@@ -14,6 +14,8 @@ export interface Todo {
 
 /** What the server sends as `state` (packages/cli/src/serve/live.ts). */
 export interface SessionState {
+  /** Fry Live's status line, when this session has live control. */
+  live?: string;
   sessionId: string;
   cwd: string;
   title?: string;

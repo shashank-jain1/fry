@@ -7,7 +7,8 @@ import type { RawTree } from "./tree.js";
 
 /** The helper's answers (Phase 8 §8). */
 export interface HelperApi {
-  hello(): Promise<{ version: number; backend: "portal" | "mutter"; apps: number }>;
+  /** `shell` is the overlay extension's version, when it is running (§14.2). */
+  hello(): Promise<{ version: number; backend: "portal" | "mutter"; apps: number; shell?: string }>;
   apps(): Promise<AppInfo[]>;
   tree(app: string, maxNodes?: number): Promise<RawTree>;
   act(req: ActRequest): Promise<{ ok: boolean; via?: string; changed?: boolean; text?: string; name?: string; value?: number }>;
@@ -15,7 +16,21 @@ export interface HelperApi {
   keys(req: { combo: string; repeat?: number } | { text: string }): Promise<{ ok: boolean }>;
   pointer(req: { x: number; y: number; button?: "left" | "right" | "middle"; double?: boolean; scroll?: number }): Promise<{ ok: boolean }>;
   settle(app: string, quietMs?: number, maxMs?: number): Promise<{ settled: boolean; events: number; ms: number }>;
-  frame(maxWidth?: number): Promise<{ png: string; width: number; height: number; screenWidth: number; screenHeight: number }>;
+  /** `paint`: screen rectangles painted out (blacked-out windows); `grid`: a labelled grid every 100 px. */
+  frame(maxWidth?: number, opts?: { paint?: number[][]; grid?: boolean; keepOverlay?: boolean }): Promise<{ png: string; width: number; height: number; screenWidth: number; screenHeight: number; grid?: number }>;
+  /** Where an element is, relative to its window. */
+  /** `window` is the size of the element's top-level window as the app reports it. */
+  bounds(req: Omit<ActRequest, "action">): Promise<{ bounds: [number, number, number, number] | null; window?: [number, number] }>;
+  /** Calls the overlay extension (§14.2). */
+  shell(method: "Windows"): Promise<{ windows: ShellWindow[] }>;
+  shell(method: "Version" | "Activate" | "Show" | "Status" | "Ask" | "Answered" | "Hide" | "Clear" | "Marks" | "State", args?: unknown[]): Promise<{ result: unknown }>;
+  /** Whether takeover can be noticed on this desktop. */
+  takeover(): Promise<{ available: boolean }>;
+  /** Start listening (§14.3): the default microphone, or `file:<wav>` played in real time. */
+  listen(opts: ListenOptions): Promise<{ ok: boolean }>;
+  unlisten(): Promise<{ ok: boolean }>;
+  /** Drop audio while Fry speaks. */
+  mute(on: boolean): Promise<{ ok: boolean }>;
   openApp(name: string): Promise<{ ok: boolean; desktopId: string; name: string }>;
   startInput(restoreToken?: string): Promise<{ restoreToken?: string }>;
   locked(): Promise<{ locked: boolean; unknown?: boolean }>;
@@ -23,6 +38,26 @@ export interface HelperApi {
   stop(): Promise<void>;
   /** Events: "user-input", "input-ended", "screen-locked", "exit". */
   onEvent(listener: (event: HelperEvent) => void): () => void;
+}
+
+export interface ShellWindow {
+  id: number;
+  title: string;
+  pid: number;
+  app: string;
+  wmClass: string;
+  frame: [number, number, number, number];
+  buffer: [number, number, number, number];
+  focused: boolean;
+  minimized: boolean;
+}
+
+export interface ListenOptions {
+  source?: string;
+  endSilenceMs?: number;
+  preRollMs?: number;
+  minMs?: number;
+  likelihood?: "very-low" | "low" | "moderate" | "high";
 }
 
 export interface AppInfo {
@@ -41,7 +76,17 @@ export interface ActRequest {
   on?: boolean;
 }
 
-export type HelperEvent = { event: "user-input"; idleMs: number } | { event: "input-ended" } | { event: "screen-locked" } | { event: "exit"; code: number | null; stderr: string };
+export type HelperEvent =
+  | { event: "user-input"; idleMs: number }
+  | { event: "input-ended" }
+  | { event: "screen-locked" }
+  | { event: "exit"; code: number | null; stderr: string }
+  | { event: "shell-command"; command: string }
+  | { event: "shell-answer"; id: string; decision: "allow" | "deny" }
+  | { event: "speech-start" }
+  | { event: "speech-end"; ms: number; wav: string }
+  | { event: "speech-dropped"; ms: number }
+  | { event: "listen-ended"; error?: string };
 
 /** A failure the helper reported in words. */
 export class HelperError extends Error {
@@ -53,6 +98,13 @@ export function helperPath(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   for (const candidate of [join(here, "../helper/fry_live_helper.py"), join(here, "../../helper/fry_live_helper.py")]) if (existsSync(candidate)) return candidate;
   throw new Error("Fry Live's helper script is missing from this install.");
+}
+
+/** Where the overlay extension's folder is (§14.2). */
+export function overlayExtensionPath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const candidate of [join(here, "../shell-extension/fry-live@fry.dev"), join(here, "../../shell-extension/fry-live@fry.dev")]) if (existsSync(candidate)) return candidate;
+  throw new Error("Fry Live's overlay extension is missing from this install.");
 }
 
 /** Start the helper as a child process speaking JSON lines. */
@@ -129,11 +181,17 @@ function connectHelper(child: ChildProcess): Promise<HelperApi> {
     hello: () => call("hello"),
     apps: () => call("apps"),
     tree: (app, maxNodes) => call("tree", { app, ...(maxNodes ? { maxNodes } : {}) }),
+    bounds: (req) => call("bounds", { ...req }),
+    shell: ((method: string, args: unknown[] = []) => call("shell", { method, args })) as HelperApi["shell"],
+    takeover: () => call("takeover"),
+    listen: (opts) => call("listen", { ...opts }),
+    unlisten: () => call("unlisten"),
+    mute: (on) => call("mute", { on }),
     act: (req) => call("act", { ...req }),
     keys: (req) => call("keys", { ...req }),
     pointer: (req) => call("pointer", { ...req }),
     settle: (app, quietMs = 120, maxMs = 1500) => call("settle", { app, quietMs, maxMs }, maxMs + 5000),
-    frame: (maxWidth = 1280) => call("frame", { maxWidth }, 15_000),
+    frame: (maxWidth = 1280, opts = {}) => call("frame", { maxWidth, ...opts }, 15_000),
     openApp: (name) => call("open_app", { name }),
     // The desktop's dialog waits for the user.
     startInput: (restoreToken) => call("start_input", restoreToken ? { restoreToken } : {}, 180_000),

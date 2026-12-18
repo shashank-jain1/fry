@@ -128,6 +128,20 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Com
     }
     case "gateway":
       return { open: "gateway" };
+    case "live":
+    case "voice": {
+      const control = host.live;
+      if (!control) return { level: "info", text: host.kind === "remote" ? `/${name} works in the terminal this window follows.` : "Live control is not available here." };
+      const holder = control.session();
+      if (holder && holder !== session && (name === "voice" || !/^(stop|pause|resume|status|apps)\b/.test(arg))) return { level: "info", text: "Live control is on in another session. /live stop there, or here, first." };
+      try {
+        const out = name === "live" ? await control.command(arg, session) : await control.voice(arg, session);
+        live.scheduleState();
+        return { level: out.level, text: out.text };
+      } catch (error) {
+        return { level: "warning", text: message(error) };
+      }
+    }
     case "workflow":
     case "workflows":
       return workflowCommand(ctx, arg);
