@@ -271,7 +271,21 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     expect((await live.look("Calculator")).text.replace(/[\u200e\u200f]/g, "")).toMatch(/"42"/);
   }, 90_000);
 
-  it.each(["Safari", "Google Chrome"])("fills in a web form in %s, and the page hears it", async (browser) => {
+  it("starts the way /live does", async () => {
+    const live = await startLive({ dataDir: mkdtempSync(join(tmpdir(), "fry-live-")), apps: ["form"], imagesAllowed: () => true });
+    try {
+      expect(live).toMatchObject({ overlay: true, takeover: true });
+      expect(live.prompt).toContain("This is a Mac");
+      const look = await live.controller.look("form", { pixels: true });
+      expect(look.image?.width).toBeGreaterThan(300);
+      await expect(live.controller.look("Finder")).rejects.toThrow(/not allowed/);
+    } finally {
+      await live.close();
+    }
+  });
+
+  // Edge stands for Chrome too (the same engine): on GitHub's Macs Chrome waits for a person to allow its first start.
+  it.each(["Safari", "Microsoft Edge"])("fills in a web form in %s, and the page hears it", async (browser) => {
     if (!existsSync(`/Applications/${browser}.app`)) return console.warn(`${browser} is not on this Mac`);
     others.push(browser);
     const page = join(import.meta.dirname, "fixtures/form.html");
@@ -309,20 +323,8 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     expect(after).toContain('text "City" = "Braga"');
     expect(after).toContain('text "Note" = "three"');
     expect(after).toContain("Heard: Braga");
+    expect((await timed(`picture ${browser}`, () => live.look(browser, { pixels: true }))).image?.width).toBeGreaterThan(300);
   }, 60_000);
-
-  it("starts the way /live does", async () => {
-    const live = await startLive({ dataDir: mkdtempSync(join(tmpdir(), "fry-live-")), apps: ["form"], imagesAllowed: () => true });
-    try {
-      expect(live).toMatchObject({ overlay: true, takeover: true });
-      expect(live.prompt).toContain("This is a Mac");
-      const look = await live.controller.look("form", { pixels: true });
-      expect(look.image?.width).toBeGreaterThan(300);
-      await expect(live.controller.look("Finder")).rejects.toThrow(/not allowed/);
-    } finally {
-      await live.close();
-    }
-  });
 
   it("compiles the driver once in a git checkout", async () => {
     const env: NodeJS.ProcessEnv = { ...process.env, XDG_DATA_HOME: mkdtempSync(join(tmpdir(), "fry-build-")) };
