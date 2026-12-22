@@ -38,7 +38,7 @@ The user tried it on their own Mac: `fry hey talk` worked, its name did not wake
 
 Measured with real Claude and stand-ins for voice and apps (one run each): quick commands begin after 6 ms. An answer begins after 1.0 s (Haiku) and 1.3 s (Sonnet). Making a file, changing it and counting files take 2.1 to 2.9 s to the end, with no question; "Manual" asks for each change.
 
-**Not tested yet:** the Swift and C# parts are not compiled. They need GitHub's Macs and Windows machines, and then a real one.
+**Tested on GitHub's Macs and Windows machines:** the light in each state (about 30 pictures a second on Windows), the whole way from "Hey Fry" to a sent form with recorded speech, and the name with 7 of the Mac's voices, all of which woke it. **Not tested yet:** a person's own Mac or PC with a real microphone, the setup there, and the light on a real GNOME desktop.
 
 ---
 
