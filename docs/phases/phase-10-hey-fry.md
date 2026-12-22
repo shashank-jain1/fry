@@ -1,6 +1,6 @@
 # Phase 10 — Hey Fry: a voice assistant that is always there
 
-**Status:** built 22 Dec 2026, on the branch `hey-fry`. Section 12 says what was checked, and what was not.
+**Status:** built 22 Dec 2026, not in a release yet. Section 12 says what was checked, and what was not.
 
 **Goal:** say "Hey Fry" at any time. An animation shows that Fry is listening. Say what you want, and Fry does it on the computer: opens and uses apps, answers questions, controls the system, runs commands, remembers things. The same on macOS, Linux and Windows, started from an icon, a hotkey or at login.
 
