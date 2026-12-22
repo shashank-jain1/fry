@@ -64,6 +64,8 @@ import { type WorkflowContext, workflowCommand, workflowLauncher } from "./workf
 import { desktopNotifier, watchForNotifications } from "./notify.js";
 import { createServeHost, guiCommand, runServe, stopServe } from "./serve/command.js";
 import { remoteControl } from "./serve/remote.js";
+import { PERSONA } from "./assistant/assistant.js";
+import { heyCommand } from "./assistant/command.js";
 import { liveControl, liveWorkflowHost } from "./live-command.js";
 import { forgetLive, formatLiveStats, installOverlay, liveStats, removeOverlay } from "@fry/live";
 
@@ -99,6 +101,7 @@ Usage
                             --test-session for a private screen; --forget to ask the desktop again;
                             --install-overlay for marks, a status bar and hotkeys in GNOME;
                             --voice to talk to it: see /voice)
+  fry hey                   Voice assistant: say "Hey Fry" and it does it (\`fry hey help\` for start, talk, stop, setup)
   fry live stats [session]  How live control went: batches, actions a minute, gates, takeovers (--all)
   fry acp                   Run Fry as an ACP agent on stdio, for Zed, JetBrains or another manager
   fry mcp [--mode plan]     Run Fry as an MCP server on stdio (fry_run, fry_sessions, fry_workflow)
@@ -400,6 +403,39 @@ async function main(): Promise<number> {
           },
         },
       );
+    }
+    if (command === "hey") {
+      if (chosen.notice) process.stderr.write(`fry: ${chosen.notice}\n`);
+      const host = createWorkerHost({
+        paths,
+        auth,
+        provider,
+        log,
+        model,
+        defaultCwd: cwd,
+        version: FRY_VERSION,
+        agentBackends: agentHost,
+        resolveModel: built.resolve,
+        // The assistant answers each request itself (Phase 10 §6): the folder's mode does not count.
+        mode: "ask",
+        ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
+      });
+      const jobs = new JobStore(paths.data);
+      const assistantModel = values.model ?? config.assistant?.model;
+      return await heyCommand(rest, {
+        dataDir: paths.data,
+        config: config.assistant ?? {},
+        ...(config.live ? { live: config.live } : {}),
+        print: (l) => void print(l),
+        notify: desktopNotifier(() => {}),
+        transcriber: () => voiceTranscriber(config.live?.voice?.stt, (p) => process.env[KEY_PROVIDERS[p] ?? ""] || auth.get(p)),
+        openSession: (dir) => host.open({ cwd: dir, mode: "ask", systemPromptAppend: PERSONA, ...(assistantModel ? { model: assistantModel } : {}) }),
+        jobsToday: () => {
+          const end = new Date().setHours(24, 0, 0, 0);
+          return jobs.list().filter((j) => j.enabled && j.nextRun !== undefined && j.nextRun < end).map((j) => j.name);
+        },
+        argv: [...(paths.profile ? ["--profile", paths.profile] : []), ...(values.model ? ["--model", values.model] : [])],
+      });
     }
     if (command === "acp" || command === "mcp") {
       if (chosen.notice) process.stderr.write(`fry: ${chosen.notice}\n`);

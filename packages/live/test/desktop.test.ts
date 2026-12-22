@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { join } from "node:path";
 import { EventLog, Session } from "@fry/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -288,6 +288,36 @@ describe.skipIf(skip)("Fry Live in a private GNOME session", () => {
     expect(answers).toEqual(["call-42:allow"]);
     expect((await marks()).asks).toEqual([]);
   }, 30_000);
+
+  it("shows the assistant's orb, moving, above everything and out of the way of clicks (Phase 10)", async () => {
+    type Orb = { state: string; text: string; at: number[]; frames: number; clicks: boolean } | null;
+    const orb = async () => (JSON.parse((await helper.shell("Marks")).result as string) as { orb: Orb }).orb;
+    expect(await orb()).toBeNull();
+    // The private session has animations off: the orb stands still, as someone who turned them off wants.
+    await helper.shell("Orb", ['{"state":"listening"}']);
+    await new Promise((r) => setTimeout(r, 300));
+    const still = (await orb())!.frames;
+    await new Promise((r) => setTimeout(r, 300));
+    expect((await orb())!.frames).toBe(still);
+    await helper.shell("Orb", ['{"state":"asleep"}']);
+    await waitFor(async () => (await orb()) === null, 2000);
+    const animations = (on: boolean) => execFileSync("gsettings", ["set", "org.gnome.desktop.interface", "enable-animations", String(on)], { env: session.env });
+    animations(true);
+    for (const [state, text, shown] of [["listening", undefined, "Listening…"], ["thinking", undefined, "Thinking…"], ["working", "Working in Files", "Working in Files"], ["speaking", "It's 9:05 AM.", "It's 9:05 AM."], ["asking", undefined, "Yes or no?"]] as const) {
+      await helper.shell("Orb", [JSON.stringify({ state, ...(text ? { text } : {}) })]);
+      await new Promise((r) => setTimeout(r, 350));
+      const before = (await orb())!;
+      expect(before).toMatchObject({ state, text: shown, clicks: false });
+      await new Promise((r) => setTimeout(r, 350));
+      expect((await orb())!.frames, `${state} moves`).toBeGreaterThan(before.frames + 3);
+    }
+    // Live control ending does not take it away; going to sleep does.
+    await helper.shell("Clear");
+    expect(await orb()).not.toBeNull();
+    await helper.shell("Orb", ['{"state":"asleep"}']);
+    await waitFor(async () => (await orb()) === null, 2000);
+    animations(false);
+  }, 20_000);
 
   it("takes a frame of the private screen", async () => {
     const app = await appFor("Fry GTK4 form");

@@ -39,6 +39,9 @@ final class Voice {
 
   private let preRoll: Int, endFrames: Int, minMs: Int, maxSamples: Int, over: Float
   private let endMs: Int, preMs: Int
+  /// The start of an utterance, sent while it goes on, so Fry hears its name before the end.
+  private let partial: Int
+  private var partialSent = true
   private var pending: [Int16] = []
   private var ring: [Int16] = []
   private var utterance: [Int16]?
@@ -56,6 +59,7 @@ final class Voice {
     preRoll = RATE * preMs / 1000
     endFrames = max(1, endMs / 20)
     maxSamples = RATE * (p.int("maxMs") ?? 30000) / 1000
+    partial = RATE * (p.int("partialMs") ?? 0) / 1000
     // How far over the room's noise counts as speech, in dB. "low" is the strict end on Linux.
     over = ["very-low": 15, "low": 12, "moderate": 9, "high": 7][p.string("likelihood") ?? "low"] ?? 12
     let source = p.string("source") ?? "default"
@@ -164,12 +168,17 @@ final class Voice {
     if ring.count > preRoll + FRAME * 6 { ring.removeFirst(ring.count - preRoll - FRAME * 6) }
     if utterance != nil {
       utterance! += frame
+      if !partialSent, let u = utterance, u.count >= partial {
+        partialSent = true
+        send(["event": "speech-partial", "ms": u.count * 1000 / RATE, "wav": wav(u).base64EncodedString()])
+      }
       quiet = voiced ? 0 : quiet + 1
       if quiet >= endFrames || utterance!.count > maxSamples { finish() }
     } else if recent.filter({ $0 }).count >= 4 {
       // A click or a key press is shorter than this.
       utterance = ring
       quiet = 0
+      partialSent = partial <= 0
       send(["event": "speech-start"])
     }
   }

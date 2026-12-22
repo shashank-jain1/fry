@@ -312,6 +312,11 @@ export class LiveController {
     await this.helper.stop();
   }
 
+  /** A new request from the user: the action limit starts again (the assistant's session never ends). */
+  newTask(): void {
+    this.setStatus({ actions: 0 });
+  }
+
   setApps(apps: string[] | "all"): void {
     this.opts.apps = apps;
     this.setStatus({ apps });

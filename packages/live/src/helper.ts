@@ -35,7 +35,7 @@ export interface HelperApi {
   bounds(req: Omit<ActRequest, "action">): Promise<{ bounds: Rect | null; window?: [number, number]; screen?: Rect; windowScreen?: Rect }>;
   /** Calls the overlay extension (§14.2). */
   shell(method: "Windows"): Promise<{ windows: ShellWindow[] }>;
-  shell(method: "Version" | "Activate" | "Show" | "Status" | "Ask" | "Answered" | "Hide" | "Clear" | "Marks" | "State", args?: unknown[]): Promise<{ result: unknown }>;
+  shell(method: "Version" | "Activate" | "Show" | "Status" | "Ask" | "Answered" | "Hide" | "Clear" | "Orb" | "Marks" | "State", args?: unknown[]): Promise<{ result: unknown }>;
   /** Whether takeover can be noticed on this desktop. */
   takeover(): Promise<{ available: boolean }>;
   /** Start listening (§14.3): the default microphone, or `file:<wav>` played in real time. */
@@ -79,6 +79,8 @@ export interface ListenOptions {
   endSilenceMs?: number;
   preRollMs?: number;
   minMs?: number;
+  /** Also send the first this many ms of each utterance as soon as they are in (Phase 10 §4). */
+  partialMs?: number;
   likelihood?: "very-low" | "low" | "moderate" | "high";
 }
 
@@ -110,6 +112,8 @@ export type HelperEvent =
   | { event: "shell-answer"; id: string; decision: "allow" | "deny" }
   | { event: "speech-start" }
   | { event: "speech-end"; ms: number; wav: string }
+  /** The start of an utterance that is still going on, when `partialMs` was asked for. */
+  | { event: "speech-partial"; ms: number; wav: string }
   | { event: "speech-dropped"; ms: number }
   | { event: "listen-ended"; error?: string };
 

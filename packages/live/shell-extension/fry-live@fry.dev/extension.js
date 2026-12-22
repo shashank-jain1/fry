@@ -6,6 +6,7 @@ import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -13,7 +14,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const VERSION = '1';
+const VERSION = '2';
 const NAME = 'dev.fry.Live.Shell';
 const PATH = '/dev/fry/Live/Shell';
 const XML = `<node><interface name="${NAME}">
@@ -26,6 +27,7 @@ const XML = `<node><interface name="${NAME}">
   <method name="Answered"><arg type="s" direction="in"/></method>
   <method name="Hide"><arg type="b" direction="in"/></method>
   <method name="Clear"/>
+  <method name="Orb"><arg type="s" direction="in"/></method>
   <method name="Marks"><arg type="s" direction="out"/></method>
   <method name="State"><arg type="s" direction="out"/></method>
   <signal name="Command"><arg type="s"/></signal>
@@ -33,6 +35,11 @@ const XML = `<node><interface name="${NAME}">
 </interface></node>`;
 
 const COLOURS = {live: '#ff5f1f', paused: '#f5c211', listening: '#3584e4', stopped: '#9a9996'};
+// The assistant's orb (Phase 10 §7): one colour a state, as [r, g, b] from 0 to 1.
+const ORB = {listening: [0.29, 0.62, 1], thinking: [0.62, 0.45, 1], working: [1, 0.42, 0.17], speaking: [0.24, 0.82, 0.62], asking: [0.96, 0.76, 0.07]};
+const ORB_WORDS = {listening: 'Listening…', thinking: 'Thinking…', working: 'Working…', speaking: '', asking: 'Yes or no?'};
+const ORB_SIZE = 132;
+const ORB_FRAME_MS = 33;
 const KEYS = [['pause-key', 'toggle'], ['stop-key', 'stop'], ['talk-key', 'talk']];
 
 export default class FryLiveExtension extends Extension {
@@ -59,6 +66,7 @@ export default class FryLiveExtension extends Extension {
         this._dbus = null;
         Gio.bus_unown_name(this._owner);
         this.Clear();
+        this._orbGone();
         this._marks.destroy();
         this._marks = null;
         this._settings = null;
@@ -187,6 +195,34 @@ export default class FryLiveExtension extends Extension {
             this._marks.visible = !hidden;
         for (const box of this._asks.values())
             box.visible = !hidden;
+        if (this._orb)
+            this._orb.visible = !hidden;
+    }
+
+    /** The assistant's state: {state: asleep|listening|thinking|working|speaking|asking, text?}. */
+    Orb(json) {
+        let s;
+        try {
+            s = JSON.parse(json);
+        } catch {
+            return;
+        }
+        if (!ORB[s.state]) {
+            this._orbLeave();
+            return;
+        }
+        this._ensureOrb();
+        this._orbState = s.state;
+        const text = String(s.text ?? ORB_WORDS[s.state]).replace(/\s+/g, ' ').trim().slice(0, 160);
+        this._orbText.set_text(text);
+        this._orbText.visible = text !== '';
+        // Long replies wrap; short ones keep a small label. (St knows no max-width.)
+        this._orbText.width = -1;
+        const [, wide] = this._orbText.get_preferred_width(-1);
+        if (wide > 520)
+            this._orbText.width = 520;
+        this._orbArt.queue_repaint();
+        this._orbPlace();
     }
 
     Clear() {
@@ -212,7 +248,111 @@ export default class FryLiveExtension extends Extension {
         };
         const asks = [...this._asks].map(([id, box]) => ({id, allow: where(box._buttons.allow), deny: where(box._buttons.deny)}));
         const [px, py] = global.get_pointer();
-        return JSON.stringify({marks, bar: this._bar ? this._label.get_text() : null, asks, hidden: !this._marks.visible, pointer: [px, py]});
+        return JSON.stringify({marks, bar: this._bar ? this._label.get_text() : null, asks, orb: this._orb ? {state: this._orbState, text: this._orbText.get_text(), at: where(this._orbArt), frames: this._orbFrames, clicks: this._orb.reactive} : null, hidden: !this._marks.visible, pointer: [px, py]});
+    }
+
+    // ── the orb ────────────────────────────────────────────────────
+
+    _ensureOrb() {
+        if (this._orb && !this._orbLeaving)
+            return;
+        this._orbGone();
+        // Clicks go to what is underneath: the orb only shows.
+        this._orb = new St.Widget({reactive: false, layout_manager: new Clutter.BoxLayout({orientation: Clutter.Orientation.VERTICAL, spacing: 4})});
+        this._orbArt = new St.DrawingArea({reactive: false, width: ORB_SIZE, height: ORB_SIZE, x_align: Clutter.ActorAlign.CENTER});
+        this._orbArt.connect('repaint', area => this._orbPaint(area));
+        this._orbText = new St.Label({reactive: false, x_align: Clutter.ActorAlign.CENTER, style: 'background-color: rgba(20,20,24,0.88); color: white; border-radius: 14px; padding: 6px 14px; text-align: center;'});
+        this._orbText.clutter_text.set({line_wrap: true, ellipsize: Pango.EllipsizeMode.NONE});
+        this._orb.add_child(this._orbArt);
+        this._orb.add_child(this._orbText);
+        Main.layoutManager.uiGroup.add_child(this._orb);
+        this._orbFrames = 0;
+        this._orbStart = GLib.get_monotonic_time();
+        this._orb.opacity = 0;
+        this._orb.set_pivot_point(0.5, 0.5);
+        this._orb.set_scale(0.6, 0.6);
+        this._orb.ease({opacity: 255, scale_x: 1, scale_y: 1, duration: 220, mode: Clutter.AnimationMode.EASE_OUT_BACK});
+        // With animations turned off in the settings it stands still and only changes colour. The
+        // setting itself, not St's: that is off too wherever the screen is drawn in software.
+        if (new Gio.Settings({schema_id: 'org.gnome.desktop.interface'}).get_boolean('enable-animations')) {
+            this._orbTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ORB_FRAME_MS, () => {
+                this._orbArt.queue_repaint();
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
+    }
+
+    _orbPlace() {
+        const m = Main.layoutManager.primaryMonitor;
+        const [, width] = this._orb.get_preferred_width(-1);
+        const [, height] = this._orb.get_preferred_height(width);
+        this._orb.set_position(m.x + Math.round((m.width - width) / 2), m.y + m.height - Math.round(height) - 72);
+    }
+
+    _orbLeave() {
+        if (!this._orb || this._orbLeaving)
+            return;
+        this._orbLeaving = true;
+        const orb = this._orb;
+        orb.ease({opacity: 0, scale_x: 0.6, scale_y: 0.6, duration: 180, mode: Clutter.AnimationMode.EASE_IN_QUAD, onComplete: () => this._orb === orb && this._orbGone()});
+    }
+
+    _orbGone() {
+        if (this._orbTimer)
+            GLib.source_remove(this._orbTimer);
+        this._orbTimer = 0;
+        this._orbLeaving = false;
+        const orb = this._orb;
+        this._orb = null;
+        orb?.destroy();
+    }
+
+    _orbPaint(area) {
+        const cr = area.get_context();
+        const [w, h] = area.get_surface_size();
+        const t = (GLib.get_monotonic_time() - this._orbStart) / 1e6;
+        const [r, g, b] = ORB[this._orbState] ?? ORB.listening;
+        const base = w * 0.24;
+        this._orbFrames++;
+        cr.translate(w / 2, h / 2);
+        // The core: soft discs over each other, brighter towards the middle.
+        const beat = 1 + 0.06 * Math.sin(t * (this._orbState === 'asking' ? 6 : 2.4));
+        for (let i = 8; i > 0; i--) {
+            cr.setSourceRGBA(r, g, b, 0.05 + 0.055 * (8 - i));
+            cr.arc(0, 0, base * beat * (0.45 + i * 0.11), 0, 2 * Math.PI);
+            cr.fill();
+        }
+        cr.setLineCap(1);
+        if (this._orbState === 'listening' || this._orbState === 'asking') {
+            // A ring that breathes.
+            const breath = 0.5 + 0.5 * Math.sin(t * 3);
+            cr.setLineWidth(3);
+            cr.setSourceRGBA(r, g, b, 0.9 - 0.4 * breath);
+            cr.arc(0, 0, base * (1.5 + 0.22 * breath), 0, 2 * Math.PI);
+            cr.stroke();
+        } else if (this._orbState === 'speaking') {
+            // Waves going out.
+            for (let i = 0; i < 3; i++) {
+                const p = (t * 0.8 + i / 3) % 1;
+                cr.setLineWidth(3 * (1 - p) + 0.5);
+                cr.setSourceRGBA(r, g, b, 0.8 * (1 - p));
+                cr.arc(0, 0, base * (1.1 + 0.85 * p), 0, 2 * Math.PI);
+                cr.stroke();
+            }
+        } else {
+            // A comet going round: two when it works.
+            const heads = this._orbState === 'working' ? 2 : 1;
+            for (let c = 0; c < heads; c++) {
+                const head = t * 4.2 + c * Math.PI;
+                for (let i = 0; i < 14; i++) {
+                    cr.setLineWidth(5 - i * 0.28);
+                    cr.setSourceRGBA(r, g, b, 0.95 * (1 - i / 14));
+                    cr.arc(0, 0, base * 1.6, head - (i + 1) * 0.12, head - i * 0.12);
+                    cr.stroke();
+                }
+            }
+        }
+        cr.$dispose();
     }
 
     // ── helpers ────────────────────────────────────────────────────

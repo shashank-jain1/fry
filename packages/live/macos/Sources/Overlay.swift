@@ -95,7 +95,185 @@ private final class AskPanel: NSPanel {
   @objc private func no() { answer("deny") }
 }
 
+/// The assistant's orb (Phase 10 §7): the same states and colours as in the GNOME extension.
+/// Core Animation draws it in the window server, so it moves smoothly while Fry works.
+private final class Orb {
+  private static let colours: [String: NSColor] = [
+    "listening": NSColor(srgbRed: 0.29, green: 0.62, blue: 1, alpha: 1),
+    "thinking": NSColor(srgbRed: 0.62, green: 0.45, blue: 1, alpha: 1),
+    "working": accent,
+    "speaking": NSColor(srgbRed: 0.24, green: 0.82, blue: 0.62, alpha: 1),
+    "asking": NSColor(srgbRed: 0.96, green: 0.76, blue: 0.07, alpha: 1),
+  ]
+  private static let words = ["listening": "Listening…", "thinking": "Thinking…", "working": "Working…", "speaking": "", "asking": "Yes or no?"]
+  private let size: CGFloat = 132
+  private let panel: NSPanel
+  private let art = CALayer()
+  private let words = NSTextField(wrappingLabelWithString: "")
+  private let back = NSView()
+  private(set) var state = "asleep"
+  private(set) var text = ""
+  private var leaving = 0
+
+  init() {
+    panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 560, height: 220), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.level = .screenSaver
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = false
+    // It only shows: clicks go to the app underneath, and it is not part of any tree.
+    panel.ignoresMouseEvents = true
+    panel.setAccessibilityElement(false)
+    panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+    panel.alphaValue = 0
+    let root = NSView(frame: CGRect(x: 0, y: 0, width: 560, height: 220))
+    root.wantsLayer = true
+    panel.contentView = root
+    root.layer?.addSublayer(art)
+    back.wantsLayer = true
+    back.layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.88).cgColor
+    back.layer?.cornerRadius = 14
+    words.textColor = .white
+    words.font = .systemFont(ofSize: 14, weight: .medium)
+    words.alignment = .center
+    words.maximumNumberOfLines = 3
+    root.addSubview(back)
+    root.addSubview(words)
+  }
+
+  var visible: Bool { panel.isVisible && state != "asleep" }
+  var frame: CGRect { panel.frame }
+
+  func hide(_ hidden: Bool) {
+    if state == "asleep" { return }
+    if hidden { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
+  }
+
+  func show(_ state: String, _ text: String?, hidden: Bool) {
+    guard let colour = Orb.colours[state] else { return leave() }
+    let same = self.state == state
+    leaving += 1
+    self.state = state
+    self.text = String((text ?? Orb.words[state] ?? "").prefix(160))
+    layout()
+    if !same { draw(state, colour) }
+    if !hidden { panel.orderFrontRegardless() }
+    NSAnimationContext.runAnimationGroup { c in
+      c.duration = 0.2
+      panel.animator().alphaValue = 1
+    }
+  }
+
+  private func leave() {
+    if state == "asleep" { return }
+    state = "asleep"
+    text = ""
+    leaving += 1
+    let mine = leaving
+    NSAnimationContext.runAnimationGroup({ c in
+      c.duration = 0.18
+      panel.animator().alphaValue = 0
+    }, completionHandler: { [weak self] in
+      // Woken again meanwhile.
+      guard let self, self.leaving == mine else { return }
+      self.panel.orderOut(nil)
+      self.art.sublayers = nil
+    })
+  }
+
+  /// Bottom centre of the main screen, above the Dock.
+  private func layout() {
+    guard let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
+    words.stringValue = text
+    words.isHidden = text.isEmpty
+    back.isHidden = text.isEmpty
+    let fit = words.sizeThatFits(CGSize(width: 480, height: 80))
+    let width = panel.frame.width
+    words.frame = CGRect(x: (width - fit.width) / 2, y: 12, width: ceil(fit.width), height: ceil(fit.height))
+    back.frame = words.frame.insetBy(dx: -14, dy: -6)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    art.frame = CGRect(x: (width - size) / 2, y: back.frame.maxY + 6, width: size, height: size)
+    CATransaction.commit()
+    panel.setFrameOrigin(CGPoint(x: area.midX - width / 2, y: area.minY + 24))
+  }
+
+  private func circle(_ radius: CGFloat, from: CGFloat = 0, to: CGFloat = 2 * .pi) -> CGPath {
+    let p = CGMutablePath()
+    p.addArc(center: CGPoint(x: size / 2, y: size / 2), radius: radius, startAngle: from, endAngle: to, clockwise: false)
+    return p
+  }
+
+  private func shape(_ path: CGPath, fill: NSColor? = nil, stroke: NSColor? = nil, width: CGFloat = 0) -> CAShapeLayer {
+    let l = CAShapeLayer()
+    l.frame = CGRect(x: 0, y: 0, width: size, height: size)
+    l.path = path
+    l.fillColor = fill?.cgColor
+    l.strokeColor = stroke?.cgColor
+    l.lineWidth = width
+    l.lineCap = .round
+    return l
+  }
+
+  private func forever(_ layer: CALayer, _ key: String, _ from: Any, _ to: Any, _ seconds: Double, back: Bool, offset: Double = 0) {
+    let a = CABasicAnimation(keyPath: key)
+    a.fromValue = from
+    a.toValue = to
+    a.duration = seconds
+    a.autoreverses = back
+    a.repeatCount = .infinity
+    a.timeOffset = offset
+    if back { a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut) }
+    layer.add(a, forKey: key)
+  }
+
+  private func draw(_ state: String, _ colour: NSColor) {
+    let base = size * 0.24
+    // Someone who turned motion off gets the colours, standing still.
+    let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    art.sublayers = nil
+    let core = CALayer()
+    core.frame = CGRect(x: 0, y: 0, width: size, height: size)
+    for i in stride(from: 8, to: 0, by: -1) { core.addSublayer(shape(circle(base * (0.45 + CGFloat(i) * 0.11)), fill: colour.withAlphaComponent(0.05 + 0.055 * CGFloat(8 - i)))) }
+    art.addSublayer(core)
+    if !still { forever(core, "transform.scale", 0.95, 1.06, state == "asking" ? 0.5 : 1.3, back: true) }
+    switch state {
+    case "listening", "asking":
+      let ring = shape(circle(base * 1.6), stroke: colour, width: 3)
+      art.addSublayer(ring)
+      if !still {
+        forever(ring, "transform.scale", 0.94, 1.08, 1.05, back: true)
+        forever(ring, "opacity", 0.9, 0.5, 1.05, back: true)
+      }
+    case "speaking":
+      for i in 0..<3 {
+        let wave = shape(circle(base * 1.1), stroke: colour, width: 2.5)
+        art.addSublayer(wave)
+        if still {
+          wave.transform = CATransform3DMakeScale(1 + 0.25 * CGFloat(i), 1 + 0.25 * CGFloat(i), 1)
+          wave.opacity = 0.8 - 0.25 * Float(i)
+        } else {
+          forever(wave, "transform.scale", 1, 1.75, 1.25, back: false, offset: 1.25 * Double(i) / 3)
+          forever(wave, "opacity", 0.8, 0, 1.25, back: false, offset: 1.25 * Double(i) / 3)
+        }
+      }
+    default:
+      let turning = CALayer()
+      turning.frame = CGRect(x: 0, y: 0, width: size, height: size)
+      for head in 0..<(state == "working" ? 2 : 1) {
+        for i in 0..<14 {
+          let to = CGFloat(head) * .pi - CGFloat(i) * 0.12
+          turning.addSublayer(shape(circle(base * 1.6, from: to - 0.12, to: to), stroke: colour.withAlphaComponent(0.95 * (1 - CGFloat(i) / 14)), width: 5 - CGFloat(i) * 0.28))
+        }
+      }
+      art.addSublayer(turning)
+      if !still { forever(turning, "transform.rotation.z", 0, 2 * Double.pi, 1.5, back: false) }
+    }
+  }
+}
+
 final class Overlay: NSObject {
+  private var orb: Orb?
   private var panels: [NSPanel] = []
   private var marks: [Mark] = []
   private var hidden = false
@@ -185,7 +363,12 @@ final class Overlay: NSObject {
       refresh()
     case "Hide":
       hidden = (args.first as? NSNumber)?.boolValue ?? false
+      orb?.hide(hidden)
       refresh()
+    case "Orb":
+      let s = object(args.first) as? JSON ?? [:]
+      if orb == nil { orb = Orb() }
+      orb?.show(s.string("state") ?? "asleep", s.string("text"), hidden: hidden)
     case "Status":
       status = object(args.first) as? JSON ?? [:]
       showStatus()
@@ -210,7 +393,7 @@ final class Overlay: NSObject {
       refresh()
     case "Marks":
       let list: [JSON] = marks.map { ["kind": $0.kind, "x": whole($0.rect.minX), "y": whole($0.rect.minY), "w": whole($0.rect.width), "h": whole($0.rect.height), "text": $0.text] }
-      let state: JSON = ["marks": list, "bar": item?.button?.title ?? NSNull(), "asks": asks.map { ["id": $0.id] }, "hidden": hidden, "visible": panels.contains(where: \.isVisible)]
+      let state: JSON = ["marks": list, "bar": item?.button?.title ?? NSNull(), "asks": asks.map { ["id": $0.id] }, "hidden": hidden, "visible": panels.contains(where: \.isVisible), "orb": orb.map { ["state": $0.state, "text": $0.text, "visible": $0.visible, "x": whole($0.frame.minX), "y": whole($0.frame.minY)] as JSON } ?? NSNull()]
       return ["result": String(data: (try? JSONSerialization.data(withJSONObject: state)) ?? Data(), encoding: .utf8) ?? "{}"]
     case "State": return ["result": "{\"locked\":\(screenLocked())}"]
     default: throw Fail("Unknown overlay method \(method).")

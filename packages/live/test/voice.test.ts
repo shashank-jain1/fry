@@ -197,8 +197,9 @@ describe("the voice loop", () => {
   it("acts on everything in open mode and on the next utterance after talk in talk mode", async () => {
     const helper = new FakeHelper([mailApp()]);
     const { target, log } = fakeTarget();
-    const voice = new VoiceControl(helper, scripted("one", "two", "three"), target, { mode: "talk" });
+    const voice = new VoiceControl(helper, scripted("two", "three"), target, { mode: "talk" });
     await voice.start();
+    // Not asked for, so not transcribed: the script still has "two" first.
     speech(helper);
     await voice["queue"];
     voice.talk();

@@ -5,6 +5,7 @@ import type { GatewayConfig } from "./gateway/core.js";
 import type { BudgetLimits, ContextSettings, Effort, ExecConfig, FallbackChains, PermissionMode, PermissionRules, RoleTable, SandboxConfig } from "@fry/core";
 import type { CustomProviderConfig } from "@fry/providers";
 import type { LiveConfig } from "@fry/live";
+import type { AssistantConfig } from "./assistant/assistant.js";
 
 export interface FryConfig {
   /** Default model, as "provider/model" or an alias such as "sonnet". */
@@ -58,6 +59,8 @@ export interface FryConfig {
   exec?: ExecConfig;
   /** Look for a newer Fry at most once a day and say so; off unless true (Phase 6 §6.3). */
   updates?: { check?: boolean };
+  /** Hey Fry, the voice assistant (Phase 10 §10). User config only. */
+  assistant?: AssistantConfig;
   /** Fry Live: default apps, more blackout rules, the action limit (Phase 8). User config only. */
   live?: LiveConfig;
 }

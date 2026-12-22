@@ -17,6 +17,8 @@ export interface VoiceConfig {
   mode?: VoiceMode;
   /** The word that addresses Fry in wake mode; "fry" when unset. */
   wakeWord?: string;
+  /** Several names, any of which addresses Fry (Phase 10 §4). Replaces wakeWord. */
+  wakeWords?: string[];
   /** Read the final text of each reply aloud with spd-say. Off when unset. */
   speak?: boolean;
   /** "default" (the default microphone), or "file:<wav>" to play a recording in real time. */
@@ -153,6 +155,27 @@ export function normalizeSpeech(text: string): string {
     .trim();
 }
 
+/** Names that are also ordinary words at the start of a sentence: they count only after "hey". */
+const NEEDS_HEY = new Set(["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]);
+/** What speech to text makes of a name. Taken only after "hey": on their own they are words. */
+const SOUNDS_LIKE: Record<string, string[]> = { fry: ["frye", "fri", "frie", "phry"], jarvis: ["jervis"], edith: ["edit", "edyth"] };
+const GREETING = "hey|ok|okay|hi|hello|yo";
+const escaped = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** The names at the start of an utterance: with a greeting any spelling counts, without one only the exact name. */
+function wakePattern(names: readonly string[], gap: string): RegExp {
+  const known = names.map(normalizeSpeech).filter(Boolean);
+  const loose = known.flatMap((n) => [n, ...(SOUNDS_LIKE[n] ?? [])]).map(escaped);
+  const bare = known.filter((n) => !NEEDS_HEY.has(n)).map(escaped);
+  const either = [`(?:${GREETING})${gap}+(?:${loose.join("|")})`, ...(bare.length > 0 ? [`(?:${bare.join("|")})`] : [])];
+  return new RegExp(`^${gap}*(?:${either.join("|")})(?=${gap}|$)${gap}*`, "iu");
+}
+
+/** Whether an utterance begins with one of the names: the early check, before the user has finished. */
+export function addressed(text: string, names: readonly string[]): boolean {
+  return wakePattern(names, " ").test(normalizeSpeech(text));
+}
+
 /**
  * Decide what an utterance means.
  * - In wake mode it must start with the wake word ("Fry, …", "hey Fry …"); the word is dropped.
@@ -160,13 +183,13 @@ export function normalizeSpeech(text: string): string {
  *   taken without the wake word too.
  * - In talk mode only an armed utterance counts. Open mode takes everything.
  */
-export function interpretSpeech(text: string, ctx: { mode: VoiceMode; wakeWord?: string; armed?: boolean; approvalPending?: boolean }): VoiceIntent {
+export function interpretSpeech(text: string, ctx: { mode: VoiceMode; wakeWord?: string; wakeWords?: readonly string[]; armed?: boolean; approvalPending?: boolean }): VoiceIntent {
   const plain = normalizeSpeech(text);
   if (!plain) return { kind: "ignore", why: "empty" };
-  const wake = normalizeSpeech(ctx.wakeWord ?? "fry");
+  const names = ctx.wakeWords?.length ? ctx.wakeWords : [ctx.wakeWord ?? "fry"];
   let rest = plain;
   let addressed = ctx.mode === "open" || ctx.armed === true;
-  const woke = new RegExp(`^(?:(?:hey|ok|okay|hi) )?${wake.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?: |$)`).exec(plain);
+  const woke = wakePattern(names, " ").exec(plain);
   if (woke) {
     addressed = true;
     rest = plain.slice(woke[0].length).trim();
@@ -177,7 +200,7 @@ export function interpretSpeech(text: string, ctx: { mode: VoiceMode; wakeWord?:
   const command = COMMANDS[rest];
   if (command && !(ctx.approvalPending && command === "stop")) return { kind: "command", command };
   // Keep the words as spoken, minus the wake word, for the model.
-  const spoken = woke ? text.trim().replace(new RegExp(`^\\W*(?:(?:hey|ok|okay|hi)\\W+)?${wake.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\W*`, "i"), "") : text.trim();
+  const spoken = woke ? text.trim().replace(wakePattern(names, "[^\\p{L}\\p{N}]"), "") : text.trim();
   return { kind: "message", text: spoken || rest };
 }
 
@@ -202,6 +225,10 @@ export interface VoiceEvents {
   heard?(text: string, intent: VoiceIntent): void;
   /** Something the user should know: a transcription failed, the microphone stopped. */
   notice?(text: string): void;
+  /** Fry's name was heard, perhaps before the sentence is over, or the talk key was pressed. */
+  woke?(): void;
+  /** Speech began, whoever it is for. */
+  speechStarted?(): void;
   /** Speech started while Fry was working, and new actions were held. */
   bargeIn?(at: number): void;
 }
@@ -291,6 +318,8 @@ export class VoiceControl {
   private heardCount = 0;
   private lastSttMs: number | undefined;
   private speaking = false;
+  /** The early check found the name in the utterance now being heard. */
+  private heardName = false;
   private offEvents: (() => void) | undefined;
   private queue: Promise<void> = Promise.resolve();
   private readonly abort = new AbortController();
@@ -299,7 +328,7 @@ export class VoiceControl {
     private readonly helper: HelperApi,
     private readonly transcriber: Transcriber,
     private readonly target: VoiceTarget,
-    private readonly opts: VoiceConfig & VoiceEvents & { speaker?: Speaker } = {},
+    private readonly opts: VoiceConfig & VoiceEvents & { speaker?: Speaker; partialMs?: number } = {},
   ) {
     this.mode = opts.mode ?? "wake";
   }
@@ -307,7 +336,7 @@ export class VoiceControl {
   async start(): Promise<void> {
     if (this.on) return;
     this.offEvents = this.helper.onEvent((e) => this.event(e));
-    await this.helper.listen({ source: this.opts.source ?? "default", ...(this.opts.endSilenceMs ? { endSilenceMs: this.opts.endSilenceMs } : {}) });
+    await this.helper.listen({ source: this.opts.source ?? "default", ...(this.opts.endSilenceMs ? { endSilenceMs: this.opts.endSilenceMs } : {}), ...(this.opts.partialMs ? { partialMs: this.opts.partialMs } : {}) });
     this.on = true;
   }
 
@@ -334,6 +363,17 @@ export class VoiceControl {
   /** The Talk hotkey or /voice talk: the next utterance is for Fry. */
   talk(): void {
     this.armed = true;
+    if (this.speaking) this.opts.speaker?.cancel();
+    this.opts.woke?.();
+  }
+
+  /** Whether the next utterance is for Fry without its name: after a reply, and while it asks. */
+  arm(on: boolean): void {
+    this.armed = on;
+  }
+
+  private get names(): readonly string[] {
+    return this.opts.wakeWords?.length ? this.opts.wakeWords : [this.opts.wakeWord ?? "fry"];
   }
 
   status(): VoiceStatus {
@@ -372,11 +412,17 @@ export class VoiceControl {
 
   private event(e: HelperEvent): void {
     if (e.event === "speech-start") {
+      this.heardName = false;
+      this.opts.speechStarted?.();
       // Hold before the words are known: the next action waits, at most until they are.
       if (this.target.busy() && !this.release) {
         this.release = this.target.hold();
         this.opts.bargeIn?.(Date.now());
       }
+    } else if (e.event === "speech-partial") {
+      if (this.mode !== "wake" || this.armed) return;
+      const wav = Buffer.from(e.wav, "base64");
+      this.queue = this.queue.then(() => this.early(wav)).catch(() => {});
     } else if (e.event === "speech-dropped") {
       this.letGo();
     } else if (e.event === "speech-end") {
@@ -392,7 +438,19 @@ export class VoiceControl {
     }
   }
 
+  /** The start of an utterance still going on: only whether it begins with the name. */
+  private async early(wav: Buffer): Promise<void> {
+    if (!addressed(await this.transcriber.transcribe(wav, this.abort.signal), this.names)) return;
+    this.heardName = true;
+    this.opts.woke?.();
+  }
+
   private async utterance(wav: Buffer): Promise<void> {
+    // In talk mode what was not asked for is not even transcribed: speech to text may be a cloud service.
+    if (this.mode === "talk" && !this.armed && this.target.pendingApproval() === undefined) {
+      this.letGo();
+      return;
+    }
     const t0 = Date.now();
     let text: string;
     try {
@@ -404,11 +462,13 @@ export class VoiceControl {
     }
     this.lastSttMs = Date.now() - t0;
     const pending = this.target.pendingApproval();
-    const intent = interpretSpeech(text, { mode: this.mode, ...(this.opts.wakeWord ? { wakeWord: this.opts.wakeWord } : {}), armed: this.armed, approvalPending: pending !== undefined });
+    const intent = interpretSpeech(text, { mode: this.mode, wakeWords: this.names, armed: this.armed || this.heardName, approvalPending: pending !== undefined });
     if (intent.kind !== "ignore") this.heardCount++;
     if (text.trim()) this.opts.heard?.(text, intent);
+    this.heardName = false;
     if (intent.kind === "wake") {
       this.armed = true;
+      this.opts.woke?.();
       this.letGo();
       return;
     }

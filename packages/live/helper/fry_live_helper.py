@@ -35,7 +35,7 @@ VERSION = 2
 SHELL_NAME = "dev.fry.Live.Shell"
 SHELL_PATH = "/dev/fry/Live/Shell"
 # Argument signatures of the overlay extension's methods (§14.2).
-SHELL_METHODS = {"Version": ("()", "(s)"), "Windows": ("()", "(s)"), "Activate": ("(u)", "(b)"), "Show": ("(s)", None), "Status": ("(s)", None), "Ask": ("(ss)", None), "Answered": ("(s)", None), "Hide": ("(b)", None), "Clear": ("()", None), "Marks": ("()", "(s)"), "State": ("()", "(s)")}
+SHELL_METHODS = {"Version": ("()", "(s)"), "Windows": ("()", "(s)"), "Activate": ("(u)", "(b)"), "Show": ("(s)", None), "Status": ("(s)", None), "Ask": ("(ss)", None), "Answered": ("(s)", None), "Hide": ("(b)", None), "Clear": ("()", None), "Orb": ("(s)", None), "Marks": ("()", "(s)"), "State": ("()", "(s)")}
 # A cached tree is used at most this long after it was read, even with no events (§14.5).
 TREE_CACHE_S = 3.0
 MAX_NODES = 2000
@@ -489,6 +489,9 @@ class Voice:
         self.end_ms = int(p.get("endSilenceMs", 600))
         self.min_ms = int(p.get("minMs", 250))
         self.max_ms = int(p.get("maxMs", 30000))
+        # The start of an utterance, sent while it goes on: Fry's name is heard before the end.
+        self.partial_ms = int(p.get("partialMs", 0))
+        self.partial_sent = True
         self.lock = threading.Lock()
         self.ring = bytearray()
         self.utterance = None
@@ -518,6 +521,9 @@ class Voice:
                 del self.ring[: len(self.ring) - self.preroll]
             if self.utterance is not None:
                 self.utterance += data
+                if not self.partial_sent and len(self.utterance) >= RATE * 2 * self.partial_ms / 1000:
+                    self.partial_sent = True
+                    GLib.idle_add(self._partial, bytes(self.utterance))
                 if len(self.utterance) > RATE * 2 * self.max_ms / 1000:
                     GLib.idle_add(self._finish)
         return self.Gst.FlowReturn.OK
@@ -546,6 +552,7 @@ class Voice:
             if self.utterance is None:
                 self.utterance = bytearray(self.ring)
                 self.started_at = time.monotonic()
+                self.partial_sent = self.partial_ms <= 0
                 send({"event": "speech-start"})
 
     def _finish(self):
@@ -560,16 +567,24 @@ class Voice:
         if ms - self.end_ms - self.preroll_ms < self.min_ms:
             send({"event": "speech-dropped", "ms": ms})
             return False
-        out = io.BytesIO()
+        send({"event": "speech-end", "ms": ms, "wav": self._wav(data)})
+        return False
+
+    def _partial(self, data):
+        if not self.muted:
+            send({"event": "speech-partial", "ms": len(data) * 1000 // (RATE * 2), "wav": self._wav(data)})
+        return False
+
+    def _wav(self, data):
         import wave
 
+        out = io.BytesIO()
         with wave.open(out, "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(RATE)
             w.writeframes(bytes(data))
-        send({"event": "speech-end", "ms": ms, "wav": base64.b64encode(out.getvalue()).decode()})
-        return False
+        return base64.b64encode(out.getvalue()).decode()
 
     def mute(self, on):
         with self.lock:
