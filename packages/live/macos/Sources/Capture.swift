@@ -68,7 +68,7 @@ func frame(_ p: JSON) throws -> JSON {
   let image: CGImage
   do { image = try wait(4, shot) } catch is Late {
     log("screen image: no answer while \(step.value ?? "starting"); asking again")
-    do { image = try wait(6, shot) } catch is Late { throw Fail("macOS did not give a screen image in time (\(step.value ?? "starting")).") }
+    do { image = try wait(6, shot) } catch is Late { throw Fail("macOS did not give a screen image in time (\(step.value ?? "starting")). If Fry Live also runs in another window, stop it there: macOS serves only one.") }
   }
   frameOrigin = bounds.origin
   let paint = (p["paint"] as? [[NSNumber]] ?? []).filter { $0.count == 4 }.map { CGRect(x: $0[0].doubleValue, y: $0[1].doubleValue, width: $0[2].doubleValue, height: $0[3].doubleValue).offsetBy(dx: -bounds.minX, dy: -bounds.minY) }

@@ -5,14 +5,13 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { startHelper } from "../src/helper.js";
-import { type LiveSession, startLive } from "../src/live.js";
+import { type FryLive, startLive } from "../src/live.js";
 
 const skip = process.platform !== "darwin" || process.env.FRY_MAC_DESKTOP_TESTS !== "1";
 
 describe.skipIf(skip)("Fry Live's start on macOS", () => {
   let form: ChildProcess;
-  let live: LiveSession | undefined;
+  let live: FryLive | undefined;
 
   beforeAll(async () => {
     const dir = mkdtempSync(join(tmpdir(), "fry-form-"));
@@ -38,14 +37,4 @@ describe.skipIf(skip)("Fry Live's start on macOS", () => {
     }
     await expect(live.controller.look("Finder")).rejects.toThrow(/not allowed/);
   });
-
-  it("DIAGNOSE a second driver", async () => {
-    const second = await startHelper();
-    for (const [name, h] of [["second", second], ["first", live!.helper], ["second", second]] as const) {
-      const t = performance.now();
-      const r = await h.frame(1280).then((f) => `${f.width}x${f.height}`, (e: Error) => e.message);
-      console.log(`${name}: ${r} in ${Math.round(performance.now() - t)} ms`);
-    }
-    await second.stop();
-  }, 60_000);
 });

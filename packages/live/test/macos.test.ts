@@ -286,6 +286,10 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     await live.init();
     const look = await timed(`first look ${browser}`, () => live.look(browser));
     console.log(look.text.split("\n").slice(0, 60).join("\n"));
+    if (!look.text.includes('text "City"')) {
+      await wait(2000);
+      console.log("two seconds later:", (await live.look(browser)).text);
+    }
     const ref = (text: string) => new RegExp(`(e\\d+) ${text}`).exec(look.text)?.[1] ?? "none";
     const res = await timed(`batch ${browser}`, () =>
       live.act(browser, [

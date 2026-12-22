@@ -40,11 +40,11 @@ Every accessibility read is a message to the app, answered on its main thread. T
 ## 4. Accurate
 
 - **The element is checked before each action.** Its role and name are read again and must match what the model saw. An app that rebuilt its window is read again, and the element is used only if the same place, or exactly one place, matches. Otherwise the action fails with "Look again".
-- **Results are read back.** `set` replaces the text through the cursor, as typing does, then with real keys, and writes the value directly only when neither works. In a web page it is the other way round. SwiftUI fields showed why: a value written directly appears on the screen and the app never hears of it. The field is read back each time. `toggle` and `select` check that the state changed.
+- **Results are read back.** `set` replaces the text through the cursor, as typing does, then with real keys, and writes the value directly only when neither works. In a web page it is the other way round, and nothing is written until the app says the keyboard is in that field: Safari writes at the page's own cursor, so text once landed in the field used before. SwiftUI fields showed why: a value written directly appears on the screen and the app never hears of it. The field is read back each time. `toggle` and `select` check that the state changed.
 - **Clicks by position are the last resort**, used when an element has no press action. The app is brought forward, and the driver asks macOS which element is at that point. If it is not the target, or something covers it, there is no click.
 - **Keys go to the right app.** The app is made frontmost before keys are sent, and nothing is sent if that fails. Shortcuts follow the user's keyboard layout.
 - **Unnamed fields get their label.** A text field without a name takes the text beside or above it, as a person would read it.
-- **Browsers and Electron apps** build their tree only when asked; the driver asks, and undoes it when it stops.
+- **Browsers and Electron apps** build their tree only when asked, and only after the page has loaded. The driver asks, waits for the page in front to have content (not one of the browser's own small web panels), and undoes it when it stops.
 
 ## 5. Safe
 
@@ -114,6 +114,8 @@ Found on the way:
 - `main`'s CI had failed since Phase 6. A checkpoint test took a folder's own size on disk (4 KB on ext4, 0 in memory) for the size of a file. Fixed.
 - macOS's own rsync cannot read Fry's filter rules, so ssh mode needs the usual one there; `fry doctor` says so.
 - A file attached through a link was not known as read.
+- Two drivers at once stop each other's pictures on macOS. Fry has one live session at a time; the error says so if a second one runs.
+- Private GNOME sessions fail to start when the user's programs have used up `fs.inotify.max_user_instances` (128 by default). Fry now says that instead of "did not start".
 
 Not checked: the permission prompts from a person's own terminal, a real microphone, more than one screen, Chrome and Electron apps, and a model driving a Mac.
 

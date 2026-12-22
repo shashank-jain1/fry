@@ -51,7 +51,6 @@ jobs:
           node-version: 24
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
-      - run: ls /Applications | grep -i "chrom\|edge\|firefox"; ls -ld@ /Applications/*Chrom* | head -20
       - run: packages/live/macos/build.sh "$RUNNER_TEMP/fry-live-helper" arm64 x86_64
       - uses: actions/upload-artifact@v4
         with:

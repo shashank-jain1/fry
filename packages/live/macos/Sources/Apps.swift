@@ -173,38 +173,60 @@ final class Waking {
   private var woken: [pid_t: (AXUIElement, String)] = [:]
   private static let chromium: Set<String> = ["com.google.chrome", "com.google.chrome.beta", "com.google.chrome.canary", "com.google.chrome.for.testing", "org.chromium.chromium", "com.brave.browser", "com.microsoft.edgemac", "com.vivaldi.vivaldi", "company.thebrowser.browser", "company.thebrowser.dia", "com.operasoftware.opera"]
 
+  private var chromiumPids: [pid_t: Bool] = [:]
+  /// Windows whose page never came: a dialog, or a window without one. Not waited for again.
+  private var pageless: [AXUIElement] = []
+
+  /// Turn the page's tree on, once per app, and wait for the page that is in front. A page builds
+  /// its tree after it has loaded, so this looks each time; with the page there it costs a few reads.
   func wake(_ app: RunningApp) {
     lock.lock()
-    let known = woken[app.pid] != nil
+    let known = chromiumPids[app.pid]
     lock.unlock()
-    if known { return }
-    let id = app.running.bundleIdentifier?.lowercased() ?? ""
-    let electron = app.running.bundleURL.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path) } ?? false
-    guard electron || Waking.chromium.contains(id) else { return }
-    var used: String?
+    let chromium = known ?? isChromium(app)
+    if known == nil {
+      lock.lock()
+      chromiumPids[app.pid] = chromium
+      lock.unlock()
+      if chromium { turnOn(app) }
+    }
+    guard chromium else { return }
+    if pageless.contains(where: { w in window(app).map { CFEqual($0, w) } ?? false }) { return }
+    if !until(known == nil ? 4 : 1.5, every: 0.04, { hasPage(app) }), let w = window(app) { pageless = pageless.suffix(20) + [w] }
+  }
+
+  private func isChromium(_ app: RunningApp) -> Bool {
+    if Waking.chromium.contains(app.running.bundleIdentifier?.lowercased() ?? "") { return true }
+    return app.running.bundleURL.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path) } ?? false
+  }
+
+  private func turnOn(_ app: RunningApp) {
     for name in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
       if (attribute(app.element, name) as? NSNumber)?.boolValue == true { return }
       if set(app.element, name, true) == .success {
-        used = name
-        break
+        lock.lock()
+        woken[app.pid] = (app.element, name)
+        lock.unlock()
+        return
       }
     }
-    guard let used else { return }
-    lock.lock()
-    woken[app.pid] = (app.element, used)
-    lock.unlock()
-    // The page's tree arrives a moment later.
-    until(1.5, every: 0.05) { hasWebContent(app) }
   }
 
-  private func hasWebContent(_ app: RunningApp) -> Bool {
-    guard let window = app.focusedWindow else { return true }
+  private func window(_ app: RunningApp) -> AXUIElement? { app.focusedWindow ?? app.windows().first }
+
+  /// Whether the window shows a page with something in it. The browser's own small web panels do not count.
+  private func hasPage(_ app: RunningApp) -> Bool {
+    guard let window = window(app), let whole = (try? Attributes(window))?.frame else { return false }
     var level = [window]
-    for _ in 0..<12 {
+    for _ in 0..<16 {
       var next: [AXUIElement] = []
-      for e in level.prefix(40) {
-        if (attribute(e, kAXRoleAttribute) as? String) == "AXWebArea" { return !(elements(e, kAXChildrenAttribute, limit: 2) ?? []).isEmpty }
-        next += elements(e, kAXChildrenAttribute, limit: 20) ?? []
+      for e in level.prefix(60) {
+        let children = elements(e, kAXChildrenAttribute, limit: 30) ?? []
+        if (attribute(e, kAXRoleAttribute) as? String) == "AXWebArea" {
+          if !children.isEmpty, let f = (try? Attributes(e))?.frame, f.width * f.height > whole.width * whole.height / 5 { return true }
+          continue
+        }
+        next += children
       }
       if next.isEmpty { return false }
       level = next
