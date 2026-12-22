@@ -261,8 +261,9 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     await helper.act({ ...target(await find("image", "Plate")), action: "click" });
     await wait(300);
     expect(events.filter((e) => e.event === "user-input")).toEqual([]);
-    // Another program pressing a key stands in for the user.
-    execFileSync("osascript", ["-l", "JavaScript", "-e", 'ObjC.import("CoreGraphics"); const e = $.CGEventCreateKeyboardEvent($(), 56, true); const k = $.CGEventCreateKeyboardEvent($(), 124, true); $.CGEventPost(0, k);']);
+    // Another program pressing a key stands in for the user. It stays a moment: the key of one that
+    // ends at once is sometimes lost (26 of 100 on GitHub's Macs, and none of 100 when it stays).
+    execFileSync("osascript", ["-l", "JavaScript", "-e", 'ObjC.import("CoreGraphics"); ObjC.import("Foundation"); const e = $.CGEventCreateKeyboardEvent($(), 56, true); const k = $.CGEventCreateKeyboardEvent($(), 124, true); $.CGEventPost(0, k); $.NSThread.sleepForTimeInterval(0.1);']);
     await waitFor(() => events.some((e) => e.event === "user-input"), "user input", 3000);
   });
 

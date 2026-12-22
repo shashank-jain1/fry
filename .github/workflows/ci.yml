@@ -79,13 +79,6 @@ jobs:
         with:
           name: fry-live-helper
           path: ${{ runner.temp }}/fry-live-helper
-      - name: Probe
-        timeout-minutes: 6
-        continue-on-error: true
-        env:
-          FRY_MAC_PROBE: "1"
-          FRY_LIVE_HELPER: ${{ runner.temp }}/fry-live-helper
-        run: pnpm exec vitest run packages/live/test/macos-probe.test.ts
       - name: Drive real apps
         timeout-minutes: 8
         env:
