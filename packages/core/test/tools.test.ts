@@ -13,6 +13,7 @@ import { todoTool } from "../src/tools/todo.js";
 import type { ToolContext, ToolSessionState } from "../src/tools/types.js";
 import { ToolError } from "../src/tools/types.js";
 import { writeTool } from "../src/tools/write.js";
+import { bashPath } from "../src/windows.js";
 
 const dirs: string[] = [];
 const states: ToolSessionState[] = [];
@@ -277,8 +278,12 @@ describe("bash", () => {
     expect(moved.content).toBe(`(no output)\n\nWorking directory is now ${sub}.`);
     expect(state.shellCwd).toBe(sub);
     const here = await bashTool.execute({ command: "pwd && ls" }, context(state));
-    expect(here.content).toBe(`${sub}\nfile.txt`);
+    expect(here.content).toBe(`${bashPath(sub)}\nfile.txt`);
     expect(here.isError).toBe(false);
+    // The folder as bash prints it is one the other tools take.
+    const file = await readTool.execute({ path: `${here.content.split("\n")[0]}/file.txt` }, context(state));
+    expect(file.content).toContain("x");
+    expect(file.isError ?? false).toBe(false);
   });
 
   it("treats a non-zero exit as an error and merges stderr in order", async () => {

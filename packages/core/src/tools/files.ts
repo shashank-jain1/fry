@@ -1,6 +1,7 @@
 import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
+import { nativePath, onWindows } from "../windows.js";
 import { ToolError } from "./types.js";
 
 /**
@@ -9,7 +10,8 @@ import { ToolError } from "./types.js";
  * really lands: a link inside the workspace that points outside it gives an outside path.
  */
 export function resolvePath(root: string, input: string): string {
-  const trimmed = input.trim();
+  // On Windows a path may come from bash, which writes C:\Users as /c/Users.
+  const trimmed = onWindows ? nativePath(input.trim()) : input.trim();
   if (trimmed === "~") return realPath(homedir());
   if (trimmed.startsWith("~/")) return realPath(resolve(homedir(), trimmed.slice(2)));
   return realPath(isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed));

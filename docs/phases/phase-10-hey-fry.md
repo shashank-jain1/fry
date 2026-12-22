@@ -179,11 +179,13 @@ What the hosted machines showed that this computer could not:
 - Agents installed by npm (Codex, some Claude Code installs) are batch files, which Node does not start by name, so Fry could not use them as its model. The program inside is now started directly.
 - Background jobs wrote nothing to their log.
 - Path rules such as `read(~/.ssh/**)` and `read(.env*)` missed the same file in other letters or slashes.
+- The file tools did not take a path as bash prints it (`/c/Users/…`).
 - `fry trust` accepted nothing, and stopping an agent left what it had started running.
 
 Added on the way: typing that runs a command (a terminal, also as a panel in an editor; Explorer's address bar) is a gate in every mode, and "Don't save" counts as deleting.
 
 **Not checked:**
+- The three desktop tests in a private GNOME session passed on this computer, but not again after the last fixes: its programs had used up the file watchers one user may have.
 - A real microphone and a person's voice, on any system. The hosted machines have none.
 - A person's own Mac: the permission prompts for "Hey Fry" as an app of its own, and more than one screen.
 - A real model behind the assistant on macOS and Windows; the scripted one stands in.
