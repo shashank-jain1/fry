@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, hey-fry-2]
+    branches: [main]
   pull_request:
 
 permissions:
