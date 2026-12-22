@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, appendFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { killTree, ownGroup } from "@fry/core";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -223,20 +224,14 @@ export function execIn(file: string, args: string[], cwd: string, timeoutMs: num
     let stdout = "";
     let stderr = "";
     let timedOut = false;
-    const child = spawn(file, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(file, args, { cwd, env, ...ownGroup, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", (d: Buffer) => {
       if (stdout.length < 50_000_000) stdout += d.toString();
     });
     child.stderr.on("data", (d: Buffer) => {
       if (stderr.length < 1_000_000) stderr += d.toString();
     });
-    const kill = (signal: NodeJS.Signals) => {
-      try {
-        if (child.pid) process.kill(-child.pid, signal);
-      } catch {
-        // Already gone.
-      }
-    };
+    const kill = (signal: NodeJS.Signals) => killTree(child.pid, signal);
     const timer = setTimeout(() => {
       timedOut = true;
       kill("SIGTERM");

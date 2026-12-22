@@ -56,9 +56,10 @@ export function isInside(root: string, path: string): boolean {
 
 /** A path as the user would like to read it: relative inside the workspace, absolute outside. */
 export function displayPath(root: string, path: string): string {
-  if (within(root, path)) return relative(root, path) || ".";
+  // With forward slashes on Windows too: bash and the search tools take those, and eat the others.
+  if (within(root, path)) return relative(root, path).split(sep).join("/") || ".";
   const real = realRoot(root);
-  if (within(real, path)) return relative(real, path) || ".";
+  if (within(real, path)) return relative(real, path).split(sep).join("/") || ".";
   return path;
 }
 

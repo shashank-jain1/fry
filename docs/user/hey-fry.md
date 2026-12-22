@@ -22,7 +22,7 @@ The first time, the system asks for what Fry needs:
 |---|---|
 | macOS | Microphone, Accessibility and Screen Recording for the app that runs Fry (your terminal, or **Hey Fry** when you start it from its icon). The last two are in System Settings › Privacy & Security |
 | Windows | Nothing. If Fry hears nothing, check Settings › Privacy & security › Microphone: it must be on, for desktop apps too |
-| Linux (GNOME) | The screen-sharing dialog. `fry live --install-overlay` adds the orb; without it a notification says that Fry is listening |
+| Linux (GNOME) | The screen-sharing dialog. `fry live --install-overlay` adds the orb, after you log out and in (run it again if you installed it with an earlier Fry); without it a notification says that Fry is listening |
 
 ## What you can say
 

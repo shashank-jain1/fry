@@ -134,15 +134,25 @@ function extensionsDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** Whether the overlay extension is installed for this user, and whether GNOME has it running. */
-export function overlayStatus(env: NodeJS.ProcessEnv = process.env): { installed: boolean; state?: string } {
-  const installed = existsSync(join(extensionsDir(env), OVERLAY_UUID, "metadata.json"));
+export function overlayStatus(env: NodeJS.ProcessEnv = process.env): { installed: boolean; state?: string; old?: boolean } {
+  const version = (dir: string): number => {
+    try {
+      return Number((JSON.parse(readFileSync(join(dir, "metadata.json"), "utf8")) as { "version-name"?: string })["version-name"]) || 0;
+    } catch {
+      return 0;
+    }
+  };
+  const dir = join(extensionsDir(env), OVERLAY_UUID);
+  const installed = existsSync(join(dir, "metadata.json"));
   if (!installed) return { installed };
+  // One from an earlier Fry works, without what came later (the orb).
+  const old = version(dir) < version(overlayExtensionPath()) ? { old: true } : {};
   try {
     const out = execFileSync("gnome-extensions", ["info", OVERLAY_UUID], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], env });
     const state = /State:\s*(\S+)/.exec(out)?.[1];
-    return { installed, ...(state ? { state } : {}) };
+    return { installed, ...old, ...(state ? { state } : {}) };
   } catch {
-    return { installed };
+    return { installed, ...old };
   }
 }
 

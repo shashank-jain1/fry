@@ -228,8 +228,8 @@ export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
         area: "Live overlay",
         status: "ok",
         // No state: GNOME has not seen the files yet, which on Wayland takes a new login.
-        detail: !o.installed ? "not installed (optional): marks on the screen, a status bar and hotkeys" : `installed${o.state ? ` · ${o.state.toLowerCase()}` : " · not loaded by GNOME yet"}`,
-        ...(!o.installed ? { fix: "fry live --install-overlay" } : !o.state || !/active|enabled/i.test(o.state) ? { fix: "Log out and in, then: gnome-extensions enable fry-live@fry.dev" } : {}),
+        detail: !o.installed ? "not installed (optional): marks on the screen, Hey Fry's orb, a status bar and hotkeys" : o.old ? "installed, from an earlier Fry: it has no orb for Hey Fry" : `installed${o.state ? ` · ${o.state.toLowerCase()}` : " · not loaded by GNOME yet"}`,
+        ...(!o.installed ? { fix: "fry live --install-overlay" } : o.old ? { fix: "fry live --install-overlay, then log out and in" } : !o.state || !/active|enabled/i.test(o.state) ? { fix: "Log out and in, then: gnome-extensions enable fry-live@fry.dev" } : {}),
       });
       // Voice (§14.3): which speech to text `/voice on` would use.
       const stt = config.live?.voice?.stt ?? {};

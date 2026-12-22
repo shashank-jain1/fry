@@ -142,6 +142,16 @@ describe("permissions (A3, A10)", () => {
 });
 
 describe("read rules (A10)", () => {
+  it.runIf(process.platform === "win32")("hold on Windows whatever the slashes and case", () => {
+    const root = "C:\\work\\repo";
+    const me = "C:\\Users\\u";
+    const rules = { deny: ["read(.env*)", "read(~/.ssh/**)", "read(D:/private/**)"] };
+    const read = (path: string) => checkPermission({ tool: "read", kind: "read", subject: path, paths: [path], root }, "full", rules, me).decision;
+    for (const p of ["C:\\Users\\u\\.ssh\\id", "c:\\users\\U\\.SSH\\id", "D:\\Private\\a.txt", "C:\\work\\repo\\.ENV"]) expect(read(p), p).toBe("deny");
+    expect(read("C:\\work\\repo\\README.md")).toBe("allow");
+    for (const c of ["cat .ENV", "cat /c/Users/u/.ssh/id", "cat ~/.SSH/id"]) expect(checkPermission({ tool: "bash", kind: "exec", subject: c, paths: [], root }, "full", rules, me).decision, c).toBe("deny");
+  });
+
   const ws = "/work/repo";
   const home = "/home/u";
   it("cover grep, glob and shell reads, and expand ~", () => {

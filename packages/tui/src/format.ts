@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { sep } from "node:path";
 
 export function formatTokens(n: number): string {
   if (n < 1000) return String(n);
@@ -28,7 +29,7 @@ export function formatPercent(ratio: number): string {
 
 export function shortenPath(path: string): string {
   const home = homedir();
-  return path === home ? "~" : path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
+  return path === home ? "~" : path.startsWith(home + sep) ? `~${path.slice(home.length)}` : path;
 }
 
 export function relativeTime(ts: number, now: number = Date.now()): string {

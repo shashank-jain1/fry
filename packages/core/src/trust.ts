@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { realish } from "./sandbox/policy.js";
 
 /**
@@ -143,7 +143,7 @@ export function acceptConfigChanges(configDir: string, under: string): number {
   const path = join(configDir, "config-changes.json");
   const marks = readMarks(path);
   const root = realish(resolve(under));
-  const keep = Object.fromEntries(Object.entries(marks).filter(([f]) => !(f === root || f.startsWith(`${root}/`))));
+  const keep = Object.fromEntries(Object.entries(marks).filter(([f]) => !(f === root || f.startsWith(root + sep))));
   const removed = Object.keys(marks).length - Object.keys(keep).length;
   if (removed > 0) writeMarks(path, keep);
   return removed;

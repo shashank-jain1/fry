@@ -6,9 +6,10 @@
  * talks to the user directly, and Fry never sees or stores what is typed there.
  */
 import { spawnSync } from "node:child_process";
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
+import { launchable } from "../launch.js";
 
 /** How one known agent is installed and signed in. */
 export interface AgentRecipe {
@@ -106,19 +107,21 @@ export function installPlan(packages: readonly string[], opts: { env?: NodeJS.Pr
       }
     });
   const notes: string[] = [];
-  if (prefix && writable(join(prefix, process.platform === "win32" ? "" : "lib"))) {
+  // On Windows npm makes its folder, in the user's own AppData, with the first global install.
+  if (prefix && (process.platform === "win32" ? writable(prefix) || (!existsSync(prefix) && writable(dirname(prefix))) : writable(join(prefix, "lib")))) {
     return { command: ["npm", "install", "-g", ...packages], notes };
   }
   const local = join(home, ".local");
   notes.push(`npm's global folder${prefix ? ` (${prefix})` : ""} needs admin rights, so this installs into ${local} instead, with no sudo.`);
-  const bin = join(local, "bin");
-  if (!(env.PATH ?? "").split(delimiter).includes(bin)) notes.push(`Add ${bin} to your PATH so the agent's command is found.`);
+  const bin = process.platform === "win32" ? local : join(local, "bin");
+  if (!(env.PATH ?? env.Path ?? "").split(delimiter).includes(bin)) notes.push(`Add ${bin} to your PATH so the agent's command is found.`);
   return { command: ["npm", "install", "-g", "--prefix", local, ...packages], notes };
 }
 
 function npmGlobalPrefix(env: NodeJS.ProcessEnv): string | undefined {
   try {
-    const out = spawnSync("npm", ["config", "get", "prefix"], { env, encoding: "utf8", timeout: 10_000 });
+    const { file, args, ...how } = launchable("npm", ["config", "get", "prefix"], env);
+    const out = spawnSync(file, args, { ...how, env, encoding: "utf8", timeout: 10_000, windowsHide: true });
     const prefix = out.stdout?.trim();
     return out.status === 0 && prefix ? prefix : undefined;
   } catch {

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, normalize, sep } from "node:path";
 
 /**
  * Git worktrees for manager mode and `worktree: true` workflow steps
@@ -254,8 +254,9 @@ export async function cleanWorktrees(cwd: string, dataDir: string): Promise<{ wo
     const listed = await git(repo, ["worktree", "list", "--porcelain"]);
     for (const line of listed.split("\n")) {
       if (!line.startsWith("worktree ")) continue;
-      const path = line.slice(9);
-      if (!path.startsWith(`${dir}/`)) continue;
+      // Git writes forward slashes on Windows too.
+      const path = normalize(line.slice(9));
+      if (!path.startsWith(dir + sep)) continue;
       const r = await tryGit(repo, ["worktree", "remove", "--force", path]);
       if (!r.ok) rmSync(path, { recursive: true, force: true });
       removed.push(path);

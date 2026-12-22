@@ -16,6 +16,8 @@ import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { launchable } from "../launch.js";
+import { killTree } from "../windows.js";
 import type { Usage } from "../provider.js";
 import { TOOL_SERVER_NAME } from "./tool-server.js";
 import type { AgentBackendSession, AgentOpenOptions, AgentPermissionOption, AgentPromptBlock, AgentSpec, AgentStopReason, AgentToolsOffer, AgentUpdate } from "./types.js";
@@ -198,7 +200,9 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
   const offered = options.tools?.names ?? [];
   const withTools = options.tools ? claudeToolArgs(options.tools, spec.args) : undefined;
   // The spec's own arguments come first: they may start with a script for the command.
-  const child: ChildProcess = spawn(spec.command, claudeCodeArgs(sessionId, resume !== undefined, [...(withTools?.extra ?? spec.args), ...(withTools?.args ?? [])], options.model), {
+  const { file, args, ...how } = launchable(spec.command, claudeCodeArgs(sessionId, resume !== undefined, [...(withTools?.extra ?? spec.args), ...(withTools?.args ?? [])], options.model), { ...process.env, ...spec.env });
+  const child: ChildProcess = spawn(file, args, {
+    ...how,
     cwd: options.cwd,
     env: { ...process.env, ...spec.env },
     stdio: ["pipe", "pipe", "pipe"],
@@ -465,7 +469,7 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
       const kill = (sig: NodeJS.Signals) => {
         try {
           if (group && child.pid) process.kill(-child.pid, sig);
-          else child.kill(sig);
+          else killTree(child.pid, sig);
         } catch {
           // Already gone.
         }

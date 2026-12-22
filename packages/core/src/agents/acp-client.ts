@@ -19,6 +19,8 @@ import {
   type ToolCallContent,
   type ToolCallUpdate,
 } from "@agentclientprotocol/sdk";
+import { launchable } from "../launch.js";
+import { killTree } from "../windows.js";
 import { CLAUDE_MODELS, openClaudeCode } from "./claude-code.js";
 import { AGENT_RECIPES } from "./setup.js";
 import type { Usage } from "../provider.js";
@@ -116,7 +118,9 @@ export function createAcpHost(opts: AcpHostOptions): AgentBackendHost {
 /** Start the agent's command with its stdio as the ACP stream. stderr is kept, not shown. */
 export function spawnTransport(spec: AgentSpec, cwd: string): AgentTransport {
   const group = process.platform !== "win32";
-  const child: ChildProcess = spawn(spec.command, spec.args, {
+  const { file, args, ...how } = launchable(spec.command, spec.args, { ...process.env, ...spec.env });
+  const child: ChildProcess = spawn(file, args, {
+    ...how,
     cwd,
     env: { ...process.env, ...spec.env },
     stdio: ["pipe", "pipe", "pipe"],
@@ -144,7 +148,7 @@ export function spawnTransport(spec: AgentSpec, cwd: string): AgentTransport {
   const signalAll = (sig: NodeJS.Signals) => {
     try {
       if (group && child.pid) process.kill(-child.pid, sig);
-      else child.kill(sig);
+      else killTree(child.pid, sig);
     } catch {
       try {
         child.kill(sig);

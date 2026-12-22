@@ -5,6 +5,7 @@
  */
 import { spawn } from "node:child_process";
 import { type Component, truncateToWidth } from "@earendil-works/pi-tui";
+import { gitBash, killTree, onWindows, ownGroup } from "@fry/core";
 
 export interface StatusLineConfig {
   /** Run with `sh -c`, so `~/…` and pipes work. */
@@ -147,8 +148,9 @@ export class StatusLineRunner {
         resolve(r);
       };
       // Its own process group, so a timeout kills the whole pipeline, not just sh.
-      const child = spawn("sh", ["-c", this.config.command], { cwd: this.opts.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
+      const child = spawn((onWindows && gitBash()) || "sh", ["-c", this.config.command], { cwd: this.opts.cwd, stdio: ["pipe", "pipe", "pipe"], ...ownGroup });
       const kill = () => {
+        if (onWindows) return killTree(child.pid, "SIGKILL");
         try {
           if (child.pid) process.kill(-child.pid, "SIGKILL");
         } catch {

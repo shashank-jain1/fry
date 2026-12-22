@@ -1,3 +1,4 @@
+import { sep } from "node:path";
 import { type AgentToolState, diffLines } from "@fry/core";
 import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { shortenPath } from "./format.js";
@@ -9,7 +10,7 @@ export type { AgentToolState };
 /** A path relative to the working folder when it is inside it, else shortened. */
 function displayPath(path: string): string {
   const cwd = process.cwd();
-  return path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : shortenPath(path);
+  return path.startsWith(cwd + sep) ? path.slice(cwd.length + 1) : shortenPath(path);
 }
 
 /** Short labels for ACP tool kinds, padded like Fry's own tool names. */

@@ -20,7 +20,7 @@ import {
   type WorkflowEvent,
   type WorkflowRun,
 } from "@fry/core";
-import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, type MemoryStore, providerRecipe, shellText } from "@fry/core";
+import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, launchable, type MemoryStore, providerRecipe, shellText } from "@fry/core";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { CONTEXT_COMMANDS, runContextCommand } from "./context-commands.js";
@@ -1556,7 +1556,8 @@ export class ChatApp {
     for (const line of intro.slice(1)) out.write(`    ${line}\n`);
     out.write(`\x1b[2m$ ${shellText(command)}\x1b[0m\n\n`);
     const code = await new Promise<number | undefined>((resolve) => {
-      const child = spawn(command[0]!, command.slice(1), { cwd: this.opts.cwd, stdio: "inherit" });
+      const { file, args, ...how } = launchable(command[0]!, command.slice(1));
+      const child = spawn(file, args, { ...how, cwd: this.opts.cwd, stdio: "inherit" });
       child.once("error", (error: NodeJS.ErrnoException) => {
         out.write(`\n${error.code === "ENOENT" ? `${command[0]} was not found on your PATH.` : error.message}\n`);
         resolve(undefined);

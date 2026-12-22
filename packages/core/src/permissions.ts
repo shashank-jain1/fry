@@ -210,13 +210,15 @@ export function matchRule(rules: string[] | undefined, input: PermissionInput, u
  */
 function pathRuleMatches(pattern: string, input: PermissionInput, home: string): boolean {
   const expanded = pattern === "~" ? home : pattern.startsWith("~/") ? join(home, pattern.slice(2)) : pattern;
-  const re = pathPattern(expanded);
+  // Windows takes either slash and any case, so a rule must too.
+  const plain = (p: string) => (onWindows ? p.replaceAll("\\", "/").toLowerCase() : p);
+  const re = pathPattern(plain(expanded));
   const candidates = new Set([input.subject.trim()]);
   for (const p of input.paths) {
     candidates.add(p);
     if (isInside(input.root, p)) candidates.add(relative(input.root, p).split(sep).join("/") || ".");
   }
-  for (const c of candidates) if (re.test(c)) return true;
+  for (const c of candidates) if (re.test(plain(c))) return true;
   return false;
 }
 

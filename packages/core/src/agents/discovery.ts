@@ -137,7 +137,9 @@ export function registryPlatform(platform: NodeJS.Platform = process.platform, a
 /** The full path of a command found on PATH (or the path itself when it has a folder part), if executable. */
 export function findOnPath(command: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
   if (!command) return undefined;
-  const exts = platform === "win32" ? ["", ...(env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)] : [""];
+  // Windows runs files by their ending. npm puts a shell script without one beside each `.cmd`.
+  const endings = (env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
+  const exts = platform !== "win32" || endings.some((e) => command.toLowerCase().endsWith(e.toLowerCase())) ? [""] : endings;
   const executable = (p: string): boolean => {
     try {
       if (!statSync(p).isFile()) return false;

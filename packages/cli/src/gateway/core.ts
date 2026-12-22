@@ -6,7 +6,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import {
   clampMode,
   type ApprovalResponse,
@@ -884,7 +884,7 @@ export function expandHome(path: string): string {
 
 function shortHome(path: string): string {
   const home = homedir();
-  return path === home ? "~" : path.startsWith(`${home}/`) ? `~/${path.slice(home.length + 1)}` : path;
+  return path === home ? "~" : path.startsWith(home + sep) ? `~/${path.slice(home.length + 1)}` : path;
 }
 
 function errorText(error: unknown): string {

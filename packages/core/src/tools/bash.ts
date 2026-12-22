@@ -180,6 +180,9 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   };
 }
 
+/** On Windows a file opened to append takes nothing from Git's bash. The log is new and empty either way. */
+const LOG_FLAG = onWindows ? "w" : "a";
+
 async function startBackground(command: string, cwd: string, ctx: ToolContext, sandbox: ShellSandbox | undefined): Promise<ToolOutput> {
   const { state } = ctx;
   let n = state.jobs.size + 1;
@@ -188,7 +191,7 @@ async function startBackground(command: string, cwd: string, ctx: ToolContext, s
   // The log lives in the session's spill folder, named by call id so it never overwrites another.
   const logPath = state.spill.save("", `job-${ctx.callId}`);
   const launch = await launcher(command, cwd, sandbox);
-  const fd = openSync(logPath, "a");
+  const fd = openSync(logPath, LOG_FLAG);
   let child: ChildProcess;
   try {
     child = spawn(launch.file, launch.args, {
@@ -225,7 +228,7 @@ async function startBackground(command: string, cwd: string, ctx: ToolContext, s
   return {
     content: sandbox
       ? `Started background job ${id} in its own sandbox. Output goes to ${logPath}; read it with read. You will be told when it ends. Later commands cannot signal it or reach its ports; it stops when the session ends.`
-      : `Started background job ${id} (pid ${pid}). Output goes to ${logPath}. Read it with read or tail; stop it with kill -- -${pid}.`,
+      : `Started background job ${id} (pid ${pid}). Output goes to ${logPath}. Read it with read or tail; stop it with ${onWindows ? `taskkill //pid ${pid} //t //f` : `kill -- -${pid}`}.`,
     details: { command, exitCode: null, timedOut: false, interrupted: false, cwd, background: true, jobId: id, logPath },
   };
 }
@@ -350,7 +353,7 @@ async function startBackgroundExec(command: string, cwd: string, ctx: ToolContex
   const id = `job${n}`;
   const logPath = state.spill.save("", `job-${ctx.callId}`);
   const { launch, notes } = await prepareExec(exec, command, cwd, true);
-  const fd = openSync(logPath, "a");
+  const fd = openSync(logPath, LOG_FLAG);
   let child: ChildProcess;
   try {
     child = spawn(launch.file, launch.args, { cwd, env: launch.env, stdio: ["ignore", fd, fd], ...ownGroup });

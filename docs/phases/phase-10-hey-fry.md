@@ -1,6 +1,6 @@
 # Phase 10 — Hey Fry: a voice assistant that is always there
 
-**Status:** in progress, started 22 Dec 2026. Section 12 says what was checked.
+**Status:** built 22 Dec 2026, on the branch `hey-fry`. Section 12 says what was checked, and what was not.
 
 **Goal:** say "Hey Fry" at any time. An animation shows that Fry is listening. Say what you want, and Fry does it on the computer: opens and uses apps, answers questions, controls the system, runs commands, remembers things. The same on macOS, Linux and Windows, started from an icon, a hotkey or at login.
 
@@ -146,4 +146,40 @@ Speech to text is `live.voice.stt`, as before. `fry hey setup` checks what is th
 
 ## 12. Results
 
-To come.
+Checked on 22 Dec 2026 on this computer (Ubuntu, GNOME 51) and on GitHub's machines (macOS 15 on Apple silicon, Windows Server 2025).
+
+**From end to end, on all three systems.** A recording made with a synthetic voice, played in real time: talk that is not for Fry, "Hey Fry, what time is it?", "Hey Fry, put Porto in the name and send the form", and "Yes". The speech model, the orb, the driver and the app are real; the model that thinks is scripted. Fry slept through the talk, told the time, filled in the form, asked before Send, and sent it after "Yes".
+
+| | macOS (3 cores) | Windows (4 cores) |
+|---|---|---|
+| One sentence to text | 0.4 to 0.9 s | 0.9 to 1.0 s |
+| Orb after the start of "Hey" | 1.5 s | 1.9 s |
+| Time told after the question ended | 1.2 s | 0.8 s |
+| Asked aloud after the request ended | 1.5 s | 1.7 s |
+
+The early check waits for 1.3 s of speech, so the orb comes while the user still talks. These are virtual machines with few cores; a sentence takes 0.2 s on this computer.
+
+**The Windows driver** passes 23 tests against a WinForms and a WPF window, Notepad, Edge and Chrome. Its compile takes 1.1 s, once. Reading Notepad takes 16 ms, a web page 0.1 to 0.9 s, and the WinForms test window, with a list of 500 lines, about 1 s.
+
+**The macOS driver** passes its 22 tests, now with the orb.
+
+**The icons.** On macOS and Windows a test opened Hey Fry from its icon: it started listening, a second click did not start a second one, it took a typed request, and it stopped. The icons and login entries are removed again.
+
+**The Windows installer** was run in Windows PowerShell 5.1 into a folder with a space and an accent in its name, with Fry's own Node.js, twice, and removed again.
+
+What the hosted machines showed that this computer could not:
+- whisper waits by spinning, so eight threads on three cores never finished a sentence. It now gets no more threads than the computer has cores, and is warmed up at the start.
+- The same voice was heard as "Hey Fry" in the first second and as "Hey, for I, what time is it?" in the whole sentence. What stands where a recognised name was is now dropped.
+- The newest whisper.cpp releases have no programs for Windows. `fry hey setup` names one that does, and the tests run the commands it prints.
+- Old Windows lists change when told to and do not tell their app. Fry now sends the app the message a click would have.
+- UI Automation once left a question about a new window unanswered. Each read has a time limit and is asked again.
+- An editor that puts a star in its window's title made every element in it new. A window that only changed its title keeps its references, on every system.
+
+Added on the way: typing that runs a command (a terminal, also as a panel in an editor; Explorer's address bar) is a gate in every mode, and "Don't save" counts as deleting.
+
+**Not checked:**
+- A real microphone and a person's voice, on any system. The hosted machines have none.
+- A person's own Mac: the permission prompts for "Hey Fry" as an app of its own, and more than one screen.
+- A real model behind the assistant on macOS and Windows; the scripted one stands in.
+- The start at login itself (the entries are written and correct, nobody logged in).
+- Windows 10, Windows on ARM, Store apps, and Windows' voice through a loudspeaker.

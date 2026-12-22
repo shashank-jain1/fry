@@ -3,7 +3,7 @@
  * (Phase 4 §5.2). Listing only looks at PATH: no agent is started, downloaded or installed.
  */
 import { spawn } from "node:child_process";
-import { AGENT_RECIPES, type AgentBackendHost, type AgentConfigEntry, type AgentSpec, agentRecipe, createAcpHost, discoverAgents, FRY_VERSION, type InstallPlan, installPlan, loadRegistry, refreshRegistry, registryAge, shellText } from "@fry/core";
+import { AGENT_RECIPES, type AgentBackendHost, type AgentConfigEntry, type AgentSpec, agentRecipe, createAcpHost, discoverAgents, FRY_VERSION, type InstallPlan, installPlan, launchable, loadRegistry, refreshRegistry, registryAge, shellText } from "@fry/core";
 import type { FryConfig } from "./config.js";
 
 /**
@@ -71,7 +71,8 @@ export interface AgentsCommandContext {
 
 function runInherited(command: string[]): Promise<number> {
   return new Promise((resolve) => {
-    const child = spawn(command[0]!, command.slice(1), { stdio: "inherit" });
+    const { file, args, ...how } = launchable(command[0]!, command.slice(1));
+    const child = spawn(file, args, { ...how, stdio: "inherit" });
     child.once("error", () => resolve(127));
     child.once("exit", (code) => resolve(code ?? 1));
   });

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import {
   changedBySession,
   type AgentDefinition,
@@ -192,5 +192,5 @@ function parsed<T extends { warnings: string[] }, K extends keyof T = "config" &
 }
 
 function relativeTo(root: string, file: string): string {
-  return file.startsWith(`${root}/`) ? file.slice(root.length + 1) : file;
+  return file.startsWith(root + sep) ? file.slice(root.length + 1) : file;
 }
