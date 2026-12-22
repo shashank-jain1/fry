@@ -97,15 +97,17 @@ On a GitHub-hosted Apple silicon Mac (macOS 15), through the whole driver and co
 
 | What | Time |
 |---|---|
-| Read a window with 60 controls and a 10,000-row table | 60–100 ms |
+| Read a window with 60 controls and a 10,000-row table | 35–75 ms |
 | Read Calculator / TextEdit / Finder / System Settings | 54 / 24 / 53 / 317 ms |
 | Write a text field, checked | 28 ms |
 | Press a button (macOS animates it for 100 ms) | 102 ms |
 | Press one that opens a dialog | 263 ms |
 | Type 60 characters with real keys | 82 ms |
-| Picture of the screen | 126 ms |
+| Picture of the screen | 50–125 ms; the first one 0.3 s |
 | Four checked steps with marks shown | 1.0 s |
 | 7 × 6 in Calculator, four presses, no marks | 0.5 s |
+| First look at a page in Safari / Chrome | 44 ms / 2.1 s (once: Chrome builds its tree when asked) |
+| Fill in and save a web form, four checked steps, Safari / Chrome | 1.1 / 1.0 s |
 
 The one-line install takes about 4 s there, Node.js included, and passes on Apple silicon, Intel, and Linux x64 and arm64.
 
@@ -117,7 +119,7 @@ Found on the way:
 - Two drivers at once stop each other's pictures on macOS. Fry has one live session at a time; the error says so if a second one runs.
 - Private GNOME sessions fail to start when the user's programs have used up `fs.inotify.max_user_instances` (128 by default). Fry now says that instead of "did not start".
 
-Not checked: the permission prompts from a person's own terminal, a real microphone, more than one screen, Chrome and Electron apps, and a model driving a Mac.
+Not checked: the permission prompts from a person's own terminal, a real microphone, more than one screen, Electron apps, and a model driving a Mac. Chrome was tried as Chrome for Testing: on GitHub's Macs, Chrome itself waits for a person to allow its first start.
 
 ## 10. Publishing
 
