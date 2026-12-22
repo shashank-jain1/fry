@@ -66,6 +66,7 @@ import { createServeHost, guiCommand, runServe, stopServe } from "./serve/comman
 import { remoteControl } from "./serve/remote.js";
 import { PERSONA } from "./assistant/assistant.js";
 import { heyCommand } from "./assistant/command.js";
+import { shortcutsCommand, thisComputer } from "./assistant/shortcuts.js";
 import { liveControl, liveWorkflowHost } from "./live-command.js";
 import { forgetLive, formatLiveStats, installOverlay, liveStats, removeOverlay } from "@fry/live";
 
@@ -102,6 +103,7 @@ Usage
                             --install-overlay for marks, a status bar and hotkeys in GNOME;
                             --voice to talk to it: see /voice)
   fry hey                   Voice assistant: say "Hey Fry" and it does it (\`fry hey help\` for start, talk, stop, setup)
+  fry shortcuts install     Add Fry and Hey Fry to this computer's apps, with a hotkey (--login: start with the computer; status, remove)
   fry live stats [session]  How live control went: batches, actions a minute, gates, takeovers (--all)
   fry acp                   Run Fry as an ACP agent on stdio, for Zed, JetBrains or another manager
   fry mcp [--mode plan]     Run Fry as an MCP server on stdio (fry_run, fry_sessions, fry_workflow)
@@ -136,6 +138,7 @@ async function main(): Promise<number> {
     allowPositionals: true,
     options: {
       model: { type: "string", short: "m" },
+      login: { type: "boolean" },
       effort: { type: "string", short: "e" },
       print: { type: "boolean", short: "p" },
       continue: { type: "boolean", short: "c" },
@@ -233,6 +236,7 @@ async function main(): Promise<number> {
     return 0;
   }
   if (command === "agents") return await agentsCommand(rest, { config, dataDir: paths.data, print: (l) => void print(l), style: new Theme() });
+  if (command === "shortcuts") return shortcutsCommand([...rest, ...(values.login ? ["--login"] : [])], thisComputer((l) => void print(l)));
   if (command === "live" && values.forget && process.platform === "darwin") return print("macOS keeps this permission itself: turn your terminal off in System Settings › Privacy & Security › Accessibility.");
   if (command === "live" && values.forget) {
     return print(forgetLive(paths.data) ? "Forgot the desktop's permission: the next live session asks again." : "There was no saved permission to forget.");

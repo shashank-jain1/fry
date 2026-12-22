@@ -9,6 +9,7 @@
   },
   "files": [
     "dist",
+    "assets",
     "evals"
   ],
   "dependencies": {

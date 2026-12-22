@@ -243,6 +243,8 @@ async function run(ctx: HeyContext): Promise<number> {
         ? `Say "Hey ${title(me.names[0]!)}". Listening with ${heard.transcriber.name}: nothing heard while it waits for its name leaves this computer. Ctrl+C stops it.`
         : `Speech to text here is ${heard.transcriber.name}, a service on the internet, so Fry does not listen for its name. Press the hotkey or run \`fry hey talk\`, then speak. \`fry hey setup\` shows how to hear on this computer.`,
     );
+    // Started by a click on its icon: the click meant "listen".
+    if (process.env.FRY_HEY_TALK === "1") me.talk();
     helper.onEvent((e) => {
       if (e.event === "exit") stop();
     });
