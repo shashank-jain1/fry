@@ -123,7 +123,8 @@ class Light {
   static float Exp(float x) { int i = (int)(x * 256); return i >= 2048 ? 0 : fall[i]; }
 
   /// Someone who turned animations off in Windows gets the light, standing still.
-  static bool Still() { bool on; return Native.SystemParametersInfo(0x1042, 0, out on, 0) && !on; }
+  static readonly bool forced = Environment.GetEnvironmentVariable("FRY_ORB_MOTION") == "1";
+  static bool Still() { bool on; return !forced && Native.SystemParametersInfo(0x1042, 0, out on, 0) && !on; }
 
   void Step() {
     string words, mode;

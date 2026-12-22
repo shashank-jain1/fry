@@ -168,7 +168,7 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
         }
         await wait(200);
       }
-      expect(said.map((s) => s.text)).toEqual([expect.stringMatching(/^It's \d+:\d\d [AP]M\.$/), expect.stringMatching(/"Send".*needs your yes, because it sends or publishes something\. Yes or no\?$/), "It's sent."]);
+      expect(said.map((s) => s.text)).toEqual([expect.stringMatching(/^It's \d+:\d\d [AP]M\.$/), expect.stringMatching(/"Send".*it sends or publishes something\. Shall I\?$/), "It's sent."]);
       expect(printed).toMatch(/Sent: Porto agree=false/);
       expect(states[0]!.state).toBe("listening");
       expect(states[0]!.at).toBeGreaterThan(t0 + PHRASES[1]!.at * 1000);

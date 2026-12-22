@@ -180,5 +180,6 @@ describe("messages sent while Fry works", () => {
         expect([...wanted]).toEqual([]);
       }
     }
-  });
+    // Some 140 commands: Windows takes a while to start each.
+  }, 40_000);
 });

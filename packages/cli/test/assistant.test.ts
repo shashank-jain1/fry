@@ -145,6 +145,13 @@ describe("what it may do without asking", () => {
     ]) expect(run(c), c).toBe(false);
   });
 
+  it("judges a place by its path below the user's folder, wherever that folder is", () => {
+    // Temporary folders are under /private/var on a Mac and under AppData on Windows.
+    const odd = join(home, "AppData/Local/me");
+    const read = (path: string) => mayGoAhead({ callId: "c", tool: "read", title: "t", suggestedRule: "r" } as PermissionRequest, { path }, { cwd: join(odd, "work"), home: odd });
+    expect([read("~/Documents/a.txt"), read("~/Library/x"), read("~/.ssh/id_rsa"), read("~/AppData/x"), read(join(home, ".aws/credentials"))]).toEqual([true, false, false, false, false]);
+  });
+
   it("asks as much or as little as the user chose", () => {
     const at = (ask: AskAbout, tool: string, args: Record<string, unknown> = {}, gate?: string) => mayGoAhead({ callId: "c", tool, title: "t", suggestedRule: "r", ...(gate ? { gate } : {}) } as PermissionRequest, args, { cwd, home, ask });
     const click = { app: "Notes", actions: [{ do: "click", ref: "e1" }] };

@@ -90,7 +90,7 @@ describe.skipIf(skip)("Hey Fry in a private GNOME session", () => {
     const since = (i: number, edge: "start" | "end") => t0 + made.phrases[i]![edge] * 1000;
     try {
       for (let i = 0; i < 280 && !said.some((s) => s.text === "It's sent."); i++) await new Promise((r) => setTimeout(r, 100));
-      expect(said.map((s) => s.text)).toEqual([expect.stringMatching(/^It's \d+:\d\d [AP]M\.$/), expect.stringMatching(/"Send".*needs your yes, because it sends or publishes something\. Yes or no\?$/), "It's sent."]);
+      expect(said.map((s) => s.text)).toEqual([expect.stringMatching(/^It's \d+:\d\d [AP]M\.$/), expect.stringMatching(/"Send".*it sends or publishes something\. Shall I\?$/), "It's sent."]);
       expect(sent.trim()).toBe("Sent: Porto agree=False");
       // Nothing at all while others talked.
       const first = states[0]!;

@@ -53,6 +53,8 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
   };
 
   beforeAll(async () => {
+    // GitHub's Windows has animations off, and the light would rightly stand still.
+    process.env.FRY_ORB_MOTION = "1";
     await timed("compile the driver", () => windowsHelper());
     form = spawn(buildForm(), [], { stdio: ["ignore", "pipe", "inherit"] });
     form.stdout!.on("data", (b: Buffer) => (printed += b.toString()));
@@ -252,6 +254,8 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
       const b = await orb();
       expect(b).toMatchObject({ state, look: "glow", text: text ?? (state === "asking" ? "Yes or no?" : "") });
       expect(b!.frames, state).toBeGreaterThan(a!.frames + 4);
+      const [one, two] = [await helper.frame(1280, { keepOverlay: true }), (await wait(200), await helper.frame(1280, { keepOverlay: true }))];
+      expect(one.png !== two.png, `${state} moves`).toBe(true);
       console.log(`light while ${state}: ${(b!.frames - a!.frames) * 2} pictures a second`);
       if (OUT) writeFileSync(join(OUT, `glow-${state}.png`), Buffer.from((await helper.frame(1280, { keepOverlay: true })).png, "base64"));
     }

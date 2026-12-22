@@ -62,7 +62,10 @@ function ordinaryPath(path: string, cwd: string, home: string): boolean {
   const at = full(path, cwd, home);
   const own = relative(cwd, at);
   if (!own.startsWith("..") && !isAbsolute(own)) return true;
-  return !at.split(/[\\/]/).some((p) => PRIVATE_PART.test(p)) && !/^\/(etc|private|proc|sys|root|var)(\/|$)/.test(at);
+  const inHome = relative(home, at);
+  // Only the part below the user's folder says what a place is: that folder itself may lie anywhere.
+  if (!inHome.startsWith("..") && !isAbsolute(inHome)) return !inHome.split(sep).some((p) => PRIVATE_PART.test(p));
+  return !at.split(/[\\/]/).some((p) => PRIVATE_PART.test(p)) && !/^(\/(etc|private|proc|sys|root|var)|[a-z]:\\windows)([\\/]|$)/i.test(at);
 }
 
 /** Every word of a command that may be a path is an ordinary one. */
