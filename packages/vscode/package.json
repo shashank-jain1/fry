@@ -2,7 +2,7 @@
   "name": "fry-vscode",
   "displayName": "Fry",
   "description": "Fry, the coding agent, in VS Code's side bar. Talks to `fry acp` (Agent Client Protocol).",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "publisher": "fry",
   "license": "MIT",
