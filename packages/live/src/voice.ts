@@ -23,6 +23,8 @@ export interface VoiceConfig {
   speak?: boolean;
   /** "default" (the default microphone), or "file:<wav>" to play a recording in real time. */
   source?: string;
+  /** When the microphone goes away or is not there yet, try again this often; unset, voice ends. */
+  reopenMs?: number;
   /** Silence that ends an utterance, in ms; 600 when unset. */
   endSilenceMs?: number;
   stt?: SttConfig;
@@ -323,6 +325,7 @@ export class VoiceControl {
   /** The early check found the name in the utterance now being heard. */
   private heardName = false;
   private offEvents: (() => void) | undefined;
+  private again: NodeJS.Timeout | undefined;
   private queue: Promise<void> = Promise.resolve();
   private readonly abort = new AbortController();
 
@@ -337,13 +340,42 @@ export class VoiceControl {
 
   async start(): Promise<void> {
     if (this.on) return;
-    this.offEvents = this.helper.onEvent((e) => this.event(e));
+    this.offEvents ??= this.helper.onEvent((e) => this.event(e));
+    try {
+      await this.open();
+    } catch (e) {
+      if (!this.opts.reopenMs) {
+        this.offEvents();
+        this.offEvents = undefined;
+        throw e;
+      }
+      this.opts.notice?.(`${e instanceof Error ? e.message : String(e)} Fry listens as soon as there is one.`);
+      this.reopen();
+    }
+  }
+
+  /** Try the microphone again until it is there: a headset comes and goes. */
+  private reopen(): void {
+    clearTimeout(this.again);
+    this.again = setTimeout(() => {
+      this.open().then(
+        () => this.opts.notice?.("The microphone is back."),
+        () => this.offEvents && this.reopen(),
+      );
+    }, this.opts.reopenMs);
+    this.again.unref();
+  }
+
+  private async open(): Promise<void> {
     await this.helper.listen({ source: this.opts.source ?? "default", ...(this.opts.endSilenceMs ? { endSilenceMs: this.opts.endSilenceMs } : {}), ...(this.opts.partialMs ? { partialMs: this.opts.partialMs } : {}) });
+    // Closed while it was opening.
+    if (!this.offEvents) return void (await this.helper.unlisten().catch(() => {}));
     this.on = true;
   }
 
   async stop(): Promise<void> {
-    if (!this.on) return;
+    clearTimeout(this.again);
+    if (!this.on && !this.offEvents) return;
     this.on = false;
     this.offEvents?.();
     this.offEvents = undefined;
@@ -393,7 +425,7 @@ export class VoiceControl {
   /** Read a reply aloud, if speaking is on. Listening is muted meanwhile. */
   async speak(text: string): Promise<void> {
     const speaker = this.opts.speaker;
-    if (!this.opts.speak || !speaker || !this.on) return;
+    if (!this.opts.speak || !speaker || !(this.on || (this.opts.reopenMs && this.offEvents))) return;
     const words = speakable(text);
     if (!words) return;
     this.speaking = true;
@@ -435,7 +467,10 @@ export class VoiceControl {
       if (this.on) {
         this.on = false;
         this.letGo();
-        this.opts.notice?.(`Voice stopped${e.error ? `: ${e.error}` : ": the microphone closed"}.`);
+        // A recording that was played to its end is not a microphone that went away.
+        const back = this.opts.reopenMs !== undefined && !this.opts.source?.startsWith("file:");
+        this.opts.notice?.(`Voice stopped${e.error ? `: ${e.error}` : ": the microphone closed"}.${back ? " Fry listens again when it is back." : ""}`);
+        if (back) this.reopen();
       }
     }
   }

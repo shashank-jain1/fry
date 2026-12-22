@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -208,12 +208,15 @@ function windows(p: ShortcutPlace, login: boolean): Entry[] {
   const local = p.env.LOCALAPPDATA || join(p.home, "AppData/Local");
   const menu = join(roaming, "Microsoft/Windows/Start Menu/Programs");
   const icon = (n: string) => join(local, "fry/icons", `${n}.ico`);
+  // A copy: the driver's own file has another name after each update.
+  const starter = join(local, "fry/icons/start.exe");
   const link = (path: string, what: string, i: string, args: string[], quiet: boolean): Entry => ({
     path,
     what,
     async write() {
-      const [program, ...rest] = quiet && p.quiet ? [p.quiet, "--run", ...p.fry, ...args] : [...p.fry, ...args];
+      const [program, ...rest] = quiet && p.quiet ? [resolve(starter), "--run", ...p.fry, ...args] : [...p.fry, ...args];
       put(icon(i), icoFromPng(readFileSync(join(p.assets, `${i}.png`))));
+      if (quiet && p.quiet) copyFileSync(p.quiet, starter);
       mkdirSync(dirname(path), { recursive: true });
       const lines = [`$s = (New-Object -ComObject WScript.Shell).CreateShortcut(${psString(resolve(path))})`, `$s.TargetPath = ${psString(program!)}`, `$s.Arguments = ${psString(rest.map(winArg).join(" "))}`, `$s.WorkingDirectory = ${psString(p.home)}`, `$s.IconLocation = ${psString(`${resolve(icon(i))},0`)}`, `$s.Description = ${psString(MARK)}`, "$s.Save()"];
       await p.exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", lines.join("; ")]);
@@ -254,6 +257,7 @@ export async function shortcutsCommand(args: readonly string[], p: ShortcutPlace
     }
     const key = p.platform === "linux" ? await gnomeKey(p, false) : undefined;
     if (key) p.print(`Removed ${key}.`);
+    if (p.platform === "win32") rmSync(join(p.env.LOCALAPPDATA || join(p.home, "AppData/Local"), "fry/icons"), { recursive: true, force: true });
     if (n === 0 && !key) p.print("There were no shortcuts to remove.");
     await refresh(p);
     return 0;

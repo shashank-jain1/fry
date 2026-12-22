@@ -96,15 +96,21 @@ describe("shortcuts on macOS", () => {
 
 describe("shortcuts on Windows", () => {
   it("makes links through the shell's own object, quietly for the assistant", async () => {
-    const p = place("win32", { quiet: "C:\\fry\\helper.exe", fry: ["C:\\Program Files\\node.exe", "C:\\fry\\main.js"] });
+    const driver = join(home, "driver.exe");
+    writeFileSync(driver, "MZ");
+    const p = place("win32", { quiet: driver, fry: ["C:\\Program Files\\node.exe", "C:\\fry\\main.js"] });
     await shortcutsCommand(["install", "--login"], p);
     const scripts = ran.filter((r) => r[0] === "powershell.exe").map((r) => r.at(-1)!);
     expect(scripts).toHaveLength(3);
     expect(scripts[0]).toContain("TargetPath = 'C:\\Program Files\\node.exe'; $s.Arguments = 'C:\\fry\\main.js'");
-    expect(scripts[1]).toContain(`TargetPath = 'C:\\fry\\helper.exe'; $s.Arguments = '--run "C:\\Program Files\\node.exe" C:\\fry\\main.js hey talk'`);
+    // Its own copy: the driver's file moves with each update.
+    const starter = join(home, "AppData/Local/fry/icons/start.exe");
+    expect(readFileSync(starter, "utf8")).toBe("MZ");
+    expect(scripts[1]).toContain(`TargetPath = '${starter}'; $s.Arguments = '--run "C:\\Program Files\\node.exe" C:\\fry\\main.js hey talk'`);
     expect(await shortcutsCommand(["status"], p)).toBe(0);
     await shortcutsCommand(["remove"], p);
     expect(await shortcutsCommand(["status"], p)).toBe(1);
+    expect(existsSync(starter)).toBe(false);
   });
 
   it("wraps a PNG as an icon", () => {

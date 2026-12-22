@@ -88,8 +88,9 @@ class Hands {
     if (n.Role == "combo box" && expand != null) { Open(expand); return "click"; }
     var invoke = Uia.Pattern<InvokePattern>(e, InvokePattern.Pattern);
     if (n.Role == "list item" || n.Role == "tree item" || n.Role == "page tab" || n.Role == "radio button") {
+      if (Untold(e) == "tab") { ClickInPlace(app, n); return "mouse"; }
       var item = Uia.Pattern<SelectionItemPattern>(e, SelectionItemPattern.Pattern);
-      if (item != null && Deliver(item.Select)) return "select";
+      if (item != null && Deliver(item.Select)) { Tell(e); return "select"; }
     }
     if (invoke != null && Deliver(invoke.Invoke)) return "click";
     var toggle = Uia.Pattern<TogglePattern>(e, TogglePattern.Pattern);
@@ -97,6 +98,31 @@ class Hands {
     if (expand != null && expand.Current.ExpandCollapseState != ExpandCollapseState.LeafNode) { Open(expand); return "click"; }
     ClickInPlace(app, n);
     return "mouse";
+  }
+
+  [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
+  [System.Runtime.InteropServices.DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+  [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+
+  static IntPtr HolderOf(AutomationElement e) {
+    var p = TreeWalker.ControlViewWalker.GetParent(e);
+    return p == null ? IntPtr.Zero : (IntPtr)p.Current.NativeWindowHandle;
+  }
+
+  /// The oldest kinds of list and tabs change when told to, and do not tell their app.
+  static string Untold(AutomationElement e) {
+    IntPtr h = HolderOf(e);
+    if (h == IntPtr.Zero) return null;
+    string cls = Native.Class(h).ToLowerInvariant();
+    return cls.Contains("systabcontrol32") ? "tab" : cls.Contains("listbox") && !cls.Contains("combo") ? "list" : null;
+  }
+
+  /// So Fry sends the app the message a click would have.
+  static void Tell(AutomationElement e) {
+    if (Untold(e) != "list") return;
+    IntPtr list = HolderOf(e), done;
+    // WM_COMMAND with LBN_SELCHANGE
+    SendMessageTimeout(GetParent(list), 0x0111, (IntPtr)((1 << 16) | (GetDlgCtrlID(list) & 0xFFFF)), list, 2, 400, out done);
   }
 
   static void Open(ExpandCollapsePattern p) {
@@ -254,7 +280,8 @@ class Hands {
     for (int i = 0; e != null && i < 5; i++) {
       var item = Uia.Pattern<SelectionItemPattern>(e, SelectionItemPattern.Pattern);
       if (item != null) {
-        if (Deliver(item.Select) && Clock.Until(300, () => item.Current.IsSelected)) return new Json { { "ok", true }, { "via", "selection" } };
+        if (Untold(e) == "tab") break;
+        if (Deliver(item.Select) && Clock.Until(300, () => item.Current.IsSelected)) { Tell(e); return new Json { { "ok", true }, { "via", "selection" } }; }
         break;
       }
       e = walker.GetParent(e);

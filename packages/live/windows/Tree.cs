@@ -87,7 +87,7 @@ static class Uia {
     return roles.TryGetValue(t.Id, out r) ? r : "panel";
   }
 
-  public static string Tidy(string s) { return Regex.Replace(s ?? "", @"[\s\u200e\u200f\u202a-\u202e]+", " ").Trim(); }
+  public static string Tidy(string s) { return Regex.Replace(Regex.Replace(s ?? "", @"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]", ""), @"\s+", " ").Trim(); }
 
   public static string Live(AutomationElement e, bool interactive) {
     var c = e.Current;
@@ -177,12 +177,20 @@ class Tree {
       try { type = k.Cached.ControlType; } catch (Exception) { continue; }
       if (Uia.Skipped(type)) continue;
       // The icon's menu at a window's corner.
-      if (type == ControlType.MenuBar && k.Cached.Name == "System") continue;
+      if (type == ControlType.MenuBar && (k.Cached.Name == "System" || k.Cached.Name == "System Menu Bar")) continue;
       bool list = parent.Role == "list" || parent.Role == "tree" || parent.Role == "table";
       if (list && Uia.Has(k, AutomationElement.IsOffscreenProperty) && i > 100) { parent.Data["truncated"] = true; continue; }
       if (budget-- <= 0) { Truncated = true; parent.Data["truncated"] = true; return; }
       var n = Describe(k, parent.Path.Concat(new[] { i }).ToArray(), origin);
       parent.Children.Add(n);
+      // It says the window's title again, and changes with it.
+      if (type == ControlType.TitleBar) n.Name = "";
+      // What a closed menu or list holds is not on the screen; which choice is made is.
+      if ((n.Role == "menu item" || n.Role == "combo box") && !Expanded(n)) {
+        if (n.Role == "combo box" && !n.Data.ContainsKey("text")) { string chosen = Chosen(k, 0); if (chosen != null) n.Data["text"] = chosen; }
+        continue;
+      }
+      if (n.Role == "combo box" && !n.Data.ContainsKey("text")) { string chosen = Chosen(k, 0); if (chosen != null) n.Data["text"] = chosen; }
       // What is inside a line of text, a button with a name, or a field says the same again.
       if (n.Name.Length > 0 && (n.Role == "label" || n.Role == "button" || n.Role == "check box" || n.Role == "radio button")) continue;
       if (n.Role == "text" || n.Role == "password text") continue;
@@ -193,6 +201,19 @@ class Tree {
       }
     }
     Label(parent);
+  }
+
+  static bool Expanded(Node n) { return !Uia.Has(n.Element, AutomationElement.IsExpandCollapsePatternAvailableProperty) || ((List<string>)n.Data["states"]).Contains("expanded"); }
+
+  static string Chosen(AutomationElement e, int depth) {
+    AutomationElementCollection kids;
+    try { kids = e.CachedChildren; } catch (InvalidOperationException) { return null; }
+    foreach (AutomationElement k in kids) {
+      if (Uia.Has(k, SelectionItemPattern.IsSelectedProperty) && Uia.Has(k, AutomationElement.IsSelectionItemPatternAvailableProperty)) return Uia.Tidy(k.Cached.Name);
+      string inner = depth < 2 ? Chosen(k, depth + 1) : null;
+      if (inner != null) return inner;
+    }
+    return null;
   }
 
   Node Describe(AutomationElement e, int[] path, System.Windows.Rect origin) {

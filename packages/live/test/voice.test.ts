@@ -228,6 +228,36 @@ describe("the voice loop", () => {
     expect(voice.status().on).toBe(false);
   });
 
+  it("waits for a microphone that is not there yet, and for one that went away", async () => {
+    const helper = new FakeHelper([mailApp()]);
+    const plugged = { is: false };
+    const listen = helper.listen.bind(helper);
+    helper.listen = async (o) => {
+      if (!plugged.is) throw new Error("There is no microphone.");
+      return listen(o);
+    };
+    const target: VoiceTarget = { busy: () => false, pendingApproval: () => undefined, hold: () => () => {}, interrupt: () => {}, respond: () => {}, send: () => {}, command: () => {} };
+    const notices: string[] = [];
+    const later = () => new Promise((r) => setTimeout(r, 40));
+    // Asked for once, as in /voice on: it says so and is off.
+    await expect(new VoiceControl(helper, scripted(), target).start()).rejects.toThrow(/no microphone/);
+    const voice = new VoiceControl(helper, scripted(), target, { reopenMs: 10, notice: (t) => notices.push(t) });
+    await voice.start();
+    plugged.is = true;
+    await later();
+    expect(helper.listening).toBeDefined();
+    helper.listening = undefined;
+    plugged.is = false;
+    helper.emit({ event: "listen-ended", error: "the microphone went away" });
+    await later();
+    plugged.is = true;
+    await later();
+    expect(helper.listening).toBeDefined();
+    expect(notices).toEqual(["There is no microphone. Fry listens as soon as there is one.", "The microphone is back.", "Voice stopped: the microphone went away. Fry listens again when it is back.", "The microphone is back."]);
+    await voice.close();
+    expect(helper.listening).toBeUndefined();
+  });
+
   it("mutes listening while it reads a reply aloud", async () => {
     const helper = new FakeHelper([mailApp()]);
     const { target } = fakeTarget();

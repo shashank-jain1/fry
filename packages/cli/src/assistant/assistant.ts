@@ -117,6 +117,7 @@ export class Assistant {
         wakeWords: this.names,
         speak: true,
         speaker: opts.speaker,
+        reopenMs: 5000,
         ...(opts.standby ? { partialMs: PARTIAL_MS } : {}),
         woke: () => void this.wake(),
         speechStarted: () => {

@@ -76,6 +76,24 @@ describe("the tree as the model reads it", () => {
     expect(diffLines(a.lines, b.lines)).toEqual(['+ e8 label "3 files deleted"']);
     expect(diffLines(a.lines, a.lines)).toEqual([]);
   });
+
+  it("keeps references when a window is renamed or opened again, and never mixes up two windows", () => {
+    const app = (...titles: string[]): RawTree => ({
+      app: "notes",
+      truncated: false,
+      pid: 1,
+      root: { path: [], role: "application", name: "notes", children: titles.map((name, i) => ({ path: [i], role: "frame", name, children: [{ path: [i, 0], role: "button", name: "Close", actions: ["click"], states: ["sensitive"] }] })) },
+    });
+    const refs = new RefTable();
+    const see = (...titles: string[]) => Object.fromEntries([...formatTree(app(...titles), refs).elements.values()].map((e) => [e.window, e.ref]));
+    expect(see("Untitled")).toEqual({ Untitled: "e1" });
+    expect(see("*Untitled")).toEqual({ "*Untitled": "e1" });
+    expect(see("*Untitled", "Other")).toEqual({ "*Untitled": "e1", Other: "e2" });
+    // Two changed at once: nobody can say which is which, so both are new.
+    expect(see("A", "B")).toEqual({ A: "e3", B: "e4" });
+    expect(see("A")).toEqual({ A: "e3" });
+    expect(see("A", "B")).toEqual({ A: "e3", B: "e4" });
+  });
 });
 
 describe("review gates and blackout", () => {

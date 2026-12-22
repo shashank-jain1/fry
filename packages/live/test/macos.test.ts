@@ -222,6 +222,20 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     await helper.shell("Clear");
   });
 
+  it("shows the orb, moving, in each of its states", async () => {
+    const orb = async () => (JSON.parse((await helper.shell("Marks")).result as string) as { orb: { state: string; text: string; frames: number } | null }).orb;
+    for (const [state, text] of [["listening", undefined], ["thinking", undefined], ["working", "Opening Notes"], ["speaking", "It is ten past four."], ["asking", "Send the form? Yes or no?"]] as const) {
+      await helper.shell("Orb", [JSON.stringify({ state, ...(text ? { text } : {}) })]);
+      await wait(600);
+      expect(await orb()).toMatchObject({ state, ...(text ? { text } : {}) });
+      if (process.env.FRY_TEST_OUT) writeFileSync(join(process.env.FRY_TEST_OUT, `orb-${state}.png`), Buffer.from((await helper.frame(1280, { keepOverlay: true })).png, "base64"));
+    }
+    await helper.shell("Clear");
+    expect(await orb()).not.toBeNull();
+    await helper.shell("Orb", [JSON.stringify({ state: "asleep" })]);
+    expect(await orb()).toBeNull();
+  });
+
   it("tells the user's input from its own", async () => {
     await wait(300);
     events.length = 0;

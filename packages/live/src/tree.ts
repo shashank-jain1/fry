@@ -76,7 +76,33 @@ export class RefTable {
   private readonly byKey = new Map<string, string>();
   private next = 1;
 
+  private open = new Map<string, string>();
+  private readonly known = new Map<string, string>();
+  private windows = 0;
+
   constructor(private readonly prefix = "e") {}
+
+  /**
+   * One key for each window (role and title, with its place among equals), kept while it is open.
+   * A single window that is gone while a single new one is there was renamed: an editor puts a star
+   * in its title when the text changes, and nothing else in it is new.
+   */
+  keysFor(titles: string[]): Map<string, string> {
+    const now = new Map<string, string>();
+    for (const t of titles) if (this.open.has(t)) now.set(t, this.open.get(t)!);
+    const gone = [...this.open].filter(([t]) => !now.has(t) && t.startsWith("frame:"));
+    const fresh = titles.filter((t) => !now.has(t));
+    if (gone.length === 1 && fresh.length === 1 && fresh[0]!.startsWith("frame:")) now.set(fresh[0]!, gone[0]![1]);
+    else
+      for (const t of fresh) {
+        // One that was closed and is open again keeps its numbers.
+        const old = this.known.get(t);
+        now.set(t, old && ![...now.values()].includes(old) ? old : `window ${++this.windows}`);
+      }
+    for (const [t, key] of now) this.known.set(t, key);
+    this.open = now;
+    return now;
+  }
 
   ref(key: string): string {
     let ref = this.byKey.get(key);
@@ -153,14 +179,19 @@ export function formatTree(tree: RawTree, refs: RefTable, opts: FormatOptions = 
     children(node, key, depth + 1, window, node.name);
   };
 
-  const children = (node: RawNode, key: string, depth: number, window: string, parentName: string): void => {
+  const placed = (nodes: RawNode[]): [RawNode, string][] => {
     const seen = new Map<string, number>();
-    for (const child of node.children ?? []) {
+    return nodes.map((child) => {
       const base = `${child.role}:${child.name}`;
       const n = seen.get(base) ?? 0;
       seen.set(base, n + 1);
-      visit(child, `${key}/${base}#${n}`, depth, window, parentName);
-    }
+      return [child, `${base}#${n}`];
+    });
+  };
+  const top = placed(tree.root.children ?? []);
+  const windowKeys = refs.keysFor(top.filter(([c]) => WINDOW_ROLES.has(c.role)).map(([, k]) => k));
+  const children = (node: RawNode, key: string, depth: number, window: string, parentName: string): void => {
+    for (const [child, own] of node === tree.root ? top : placed(node.children ?? [])) visit(child, `${key}/${(node === tree.root ? windowKeys.get(own) : undefined) ?? own}`, depth, window, parentName);
   };
 
   children(tree.root, tree.app, 1, "", tree.app);

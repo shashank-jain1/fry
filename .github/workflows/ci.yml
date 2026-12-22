@@ -87,13 +87,53 @@ jobs:
         timeout-minutes: 8
         env:
           FRY_WINDOWS_DESKTOP_TESTS: "1"
-          FRY_TEST_OUT: ${{ runner.temp }}
+          FRY_TEST_OUT: ${{ github.workspace }}/shots
         run: pnpm exec vitest run packages/live/test/windows.test.ts --testTimeout 30000
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: windows-screens
-          path: ${{ runner.temp }}/*.png
+          path: shots/*.png
+
+  # Hey Fry from end to end (Phase 10 §11): the system's voice speaks, whisper.cpp hears, the orb
+  # shows, a real app is driven. Speech to text is set up with the commands `fry hey setup` prints.
+  hey:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Set up speech to text as a user would
+        if: runner.os == 'macOS'
+        run: node packages/cli/dist/main.js hey setup | tee /dev/stderr | grep '^  ' | sh -e
+      - name: Set up speech to text as a user would
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $lines = node packages/cli/dist/main.js hey setup
+          $lines
+          $lines | Where-Object { $_.StartsWith('  ') } | ForEach-Object { Invoke-Expression $_ }
+          exit 0
+      - name: Hey Fry
+        timeout-minutes: 8
+        env:
+          FRY_HEY_COMPUTER_TESTS: "1"
+          FRY_TEST_OUT: ${{ github.workspace }}/shots
+        run: pnpm exec vitest run packages/cli/test/hey-computer.test.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hey-${{ matrix.os }}
+          path: shots/*.png
 
   package:
     needs: mac-driver
@@ -133,3 +173,18 @@ jobs:
           path: ${{ runner.temp }}/rel
       - name: Install, run and remove
         run: sh scripts/check-install.sh "$RUNNER_TEMP/rel/fry.tar.gz"
+
+  install-windows:
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/rel
+      # The PowerShell every Windows has, not the newer one.
+      - name: Install, run and remove
+        shell: powershell
+        run: ./scripts/check-install.ps1 "$env:RUNNER_TEMP\rel\fry-windows.tar.gz"

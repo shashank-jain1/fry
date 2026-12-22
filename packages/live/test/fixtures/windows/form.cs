@@ -47,7 +47,7 @@ class Form1 : Form {
     Text = "Fry form";
     StartPosition = FormStartPosition.Manual;
     Location = new Point(20, 20);
-    ClientSize = new Size(420, 560);
+    ClientSize = new Size(420, 610);
     var menu = new MenuStrip();
     var file = new ToolStripMenuItem("File");
     var hello = new ToolStripMenuItem("Say Hello") { ShortcutKeys = Keys.Control | Keys.H };
@@ -85,6 +85,11 @@ class Form1 : Form {
     buttons.Controls.Add(new Plate());
     all.Controls.Add(buttons);
     all.Controls.Add(sent);
+    var tabs = new TabControl { Width = 280, Height = 50 };
+    tabs.TabPages.Add("General");
+    tabs.TabPages.Add("Advanced");
+    tabs.SelectedIndexChanged += delegate { Out.Line("tab: " + tabs.SelectedTab.Text); };
+    all.Controls.Add(tabs);
     Controls.Add(all);
     Controls.Add(menu);
     MainMenuStrip = menu;

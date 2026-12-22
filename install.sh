@@ -65,7 +65,7 @@ platform() {
       # A terminal running under Rosetta says x86_64 on an Apple silicon Mac.
       if [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then arch=arm64; fi ;;
     Linux) os=linux ;;
-    MINGW* | MSYS* | CYGWIN*) die "On Windows, Fry runs in WSL: run \`wsl --install\` in PowerShell, open the Linux terminal it adds, and run this command there." ;;
+    MINGW* | MSYS* | CYGWIN*) die "On Windows, run this in PowerShell instead: irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" ;;
     *) die "Fry runs on macOS and Linux; this is $os." ;;
   esac
   case "$arch" in

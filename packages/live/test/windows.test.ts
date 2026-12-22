@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -14,6 +14,7 @@ import { buildForm, sayToFile } from "./fixtures/windows/form.js";
 const skip = process.platform !== "win32" || process.env.FRY_WINDOWS_DESKTOP_TESTS !== "1";
 const APP = "Fry Form";
 const OUT = process.env.FRY_TEST_OUT;
+if (OUT) mkdirSync(OUT, { recursive: true });
 
 const walk = (n: RawNode): RawNode[] => [n, ...(n.children ?? []).flatMap(walk)];
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -113,6 +114,9 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
     await helper.act({ ...target(await find("list item", "Large")), action: "click" });
     await helper.settle(APP);
     expect((await find("combo box", "Size")).text).toBe("Large");
+    // The app knows too, not only the control.
+    await helper.act({ ...target(await find("button", "Send")), action: "click" });
+    await saw("agree=true size=Large");
   });
 
   it("opens a menu and picks from it", async () => {
@@ -160,6 +164,8 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
     await helper.act({ ...target(await find("list item", "Item 3")), action: "select" });
     await saw("row: 3");
     await helper.act({ ...target(await find("list", "Items")), action: "scroll" });
+    await helper.act({ ...target(await find("page tab", "Advanced")), action: "click" });
+    await saw("tab: Advanced");
   });
 
   it("clicks with the mouse only what is really there", async () => {
@@ -280,6 +286,8 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
     const field = /(e\d+) text/.exec(look.text)?.[1] ?? "none";
     const res = await live.act("Notepad", [{ do: "set", ref: field, text: "Written by Fry\nin two lines" }]);
     console.log(res.text);
+    // The title gets a star; the elements are still the same ones.
+    expect(res.text).toContain(`~ ${field} text`);
     expect(res.ok).toBe(true);
     expect((await live.look("Notepad")).text).toContain("Written by Fry");
     spawnSync("taskkill", ["/im", "notepad.exe", "/F"], { stdio: "ignore" });

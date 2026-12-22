@@ -74,7 +74,7 @@ static class Apps {
     var list = new List<AppWindow>();
     Native.EnumWindows(delegate(IntPtr h, IntPtr l) {
       if (!Native.IsWindowVisible(h) || Native.Pid(h) == self) return true;
-      string title = Native.Title(h);
+      string title = Uia.Tidy(Native.Title(h));
       if (title.Length == 0 || Native.Cloaked(h)) return true;
       int style = Native.GetWindowLong(h, -20);
       // Tool windows without a button on the taskbar, and the desktop itself.

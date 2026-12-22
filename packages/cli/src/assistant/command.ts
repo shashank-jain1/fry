@@ -269,7 +269,12 @@ function setup(ctx: HeyContext): number {
   const lines = [`Speech server: ${program ?? "missing"}`, `Speech model:  ${model ?? "missing"}`];
   if (!program) {
     lines.push("", "Install whisper.cpp, which turns speech into text on this computer:");
-    lines.push(process.platform === "darwin" ? "  brew install whisper-cpp" : process.platform === "win32" ? `  download whisper-bin-x64.zip from https://github.com/ggml-org/whisper.cpp/releases and put its files in ${join(folder, "bin")}` : "  your distribution's whisper.cpp package (Ubuntu and Debian: sudo apt install whisper.cpp)");
+    if (process.platform === "darwin") lines.push("  brew install whisper-cpp");
+    else if (process.platform === "win32") {
+      // Not every release has programs for Windows, so this names one that does.
+      const [zip, bin] = [join(folder, "whisper.zip"), join(folder, "bin")];
+      lines.push(`  curl.exe -L --create-dirs -o "${zip}" https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip`, `  mkdir -Force "${bin}"`, `  C:\\Windows\\System32\\tar.exe -xf "${zip}" -C "${bin}" --strip-components 1`);
+    } else lines.push("  your distribution's whisper.cpp package (Ubuntu and Debian: sudo apt install whisper.cpp)");
   }
   if (!model) {
     const file = join(folder, "ggml-base.en.bin");

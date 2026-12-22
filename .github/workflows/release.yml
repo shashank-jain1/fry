@@ -72,8 +72,21 @@ jobs:
           path: ${{ runner.temp }}/rel
       - run: sh scripts/check-install.sh "$RUNNER_TEMP/rel/fry.tar.gz"
 
+  install-windows:
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/rel
+      - shell: powershell
+        run: ./scripts/check-install.ps1 "$env:RUNNER_TEMP\rel\fry-windows.tar.gz"
+
   publish:
-    needs: install
+    needs: [install, install-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -87,4 +100,4 @@ jobs:
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist-release/fry-*.tar.gz dist-release/fry.tar.gz dist-release/SHA256SUMS --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist-release/fry*.tar.gz dist-release/SHA256SUMS --verify-tag --generate-notes

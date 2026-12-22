@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { installMethod } from "./doctor.js";
@@ -67,13 +67,13 @@ export function installTarball(appDir: string, tarball: Buffer, expectedSha: str
   try {
     writeFileSync(join(work, "fry.tar.gz"), tarball);
     mkdirSync(join(work, "x"));
-    execFileSync("tar", ["-xzf", join(work, "fry.tar.gz"), "-C", join(work, "x")]);
+    execFileSync(process.platform === "win32" ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar", ["-xzf", join(work, "fry.tar.gz"), "-C", join(work, "x")]);
     const top = readdirSync(join(work, "x")).find((n) => n.startsWith("fry-"));
     if (!top || !existsSync(join(work, "x", top, "RELEASE.json"))) throw new Error("The download does not look like a Fry release.");
     const { version, node } = JSON.parse(readFileSync(join(work, "x", top, "RELEASE.json"), "utf8")) as { version: string; node?: string };
     const needs = /\d+(\.\d+)*/.exec(node ?? "")?.[0];
     if (needs && newer(needs, process.versions.node)) {
-      throw new Error(`Fry ${version} needs Node ${needs} or newer, and this is ${process.versions.node}. Run the install command again, which brings a newer one: curl -fsSL https://raw.githubusercontent.com/${meta.repo}/main/install.sh | sh`);
+      throw new Error(`Fry ${version} needs Node ${needs} or newer, and this is ${process.versions.node}. Run the install command again, which brings a newer one: ${installCommand(meta.repo)}`);
     }
     const current = join(appDir, "current");
     const previous = existsSync(current) ? basename(readlinkSync(current)) : undefined;
@@ -88,9 +88,19 @@ export function installTarball(appDir: string, tarball: Buffer, expectedSha: str
   }
 }
 
+const installCommand = (repo: string) =>
+  process.platform === "win32" ? `irm https://raw.githubusercontent.com/${repo}/main/install.ps1 | iex` : `curl -fsSL https://raw.githubusercontent.com/${repo}/main/install.sh | sh`;
+
 /** Point `current` at a version folder, atomically. */
 export function switchTo(appDir: string, version: string): void {
   if (!existsSync(join(appDir, version, "dist", "main.js"))) throw new Error(`${join(appDir, version)} is not an installed Fry version.`);
+  if (process.platform === "win32") {
+    // A junction needs no administrator, and Windows does not rename one over another.
+    const link = join(appDir, "current");
+    if (existsSync(link)) rmdirSync(link);
+    symlinkSync(join(appDir, version), link, "junction");
+    return;
+  }
   const tmp = join(appDir, `.current-${process.pid}`);
   rmSync(tmp, { force: true });
   symlinkSync(version, tmp);
@@ -164,7 +174,7 @@ export async function updateCommand(flags: { check?: boolean; rollback?: boolean
   if (flags.check) return 0;
   if (!(await ctx.confirm(`Download and install ${latest} from github.com/${manifest.repo}?`))) return 0;
   const base = `https://github.com/${manifest.repo}/releases/download/v${latest}`;
-  const file = `fry-${latest}.tar.gz`;
+  const file = `${process.platform === "win32" ? "fry-windows" : "fry"}-${latest}.tar.gz`;
   const sums = (await download(`${base}/SHA256SUMS`, fetcher)).toString("utf8");
   const expected = sums.split("\n").find((l) => l.trim().endsWith(` ${file}`))?.split(/\s+/)[0];
   if (!expected) throw new Error(`${file} is not listed in SHA256SUMS.`);
