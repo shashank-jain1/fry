@@ -14,9 +14,10 @@ export function mayGoAhead(request: PermissionRequest, args: Record<string, unkn
   switch (request.tool) {
     case "live_apps":
     case "live_look":
-    case "live_act":
     case "pc":
       return true;
+    case "live_act":
+      return !runsCommands(args);
     case "write":
       return typeof args?.path === "string" && newOrdinaryFile(args.path, opts.cwd, opts.home ?? homedir());
     case "web_fetch":
@@ -24,6 +25,23 @@ export function mayGoAhead(request: PermissionRequest, args: Record<string, unkn
     default:
       return false;
   }
+}
+
+/** Apps that run what is typed in them. */
+const TERMINALS = /\b(terminal|console|konsole|ptyxis|kitty|alacritty|wezterm|ghostty|iterm2?|warp|tilix|terminator|xterm|hyper|powershell|pwsh|command prompt|cmd|bash|wsl|ubuntu|run dialog|windows command processor|script editor|automator|registry editor)\b/i;
+/** Keys that open a place to type a command: Run on Windows and GNOME, an editor's own terminal. */
+const RUN_KEYS = /^((win|super|meta|cmd|command)\+r|alt\+f2|ctrl\+(shift\+)?[`~]|ctrl\+alt\+t|(win|super|meta)\+x)$/i;
+
+/** Typing into a terminal is running a command, and those are asked about. */
+export function runsCommands(args: Record<string, unknown> | undefined): boolean {
+  const actions = Array.isArray(args?.actions) ? (args.actions as unknown[]) : [];
+  const typed = actions.some((a) => {
+    const step = a as { do?: unknown; keys?: unknown } | null;
+    if (step?.do === "key" && typeof step.keys === "string" && RUN_KEYS.test(step.keys.replace(/\s+/g, ""))) return true;
+    return (step?.do === "type" || step?.do === "set" || step?.do === "key") && typeof args?.app === "string" && (TERMINALS.test(args.app) || /^run$/i.test(args.app));
+  });
+  // Windows' Run box belongs to the Explorer, so keys alone tell; what cannot be read is asked about.
+  return typed || !Array.isArray(args?.actions) || typeof args?.app !== "string";
 }
 
 /** A file that does not exist yet, in the user's own folder, and not one that settings or start-up live in. */

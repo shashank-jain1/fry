@@ -17,7 +17,8 @@
     "dist",
     "helper",
     "macos",
-    "shell-extension"
+    "shell-extension",
+    "windows"
   ],
   "dependencies": {
     "@fry/core": "workspace:*"

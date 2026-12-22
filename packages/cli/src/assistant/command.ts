@@ -209,7 +209,7 @@ async function run(ctx: HeyContext): Promise<number> {
   // The model loads while the rest starts.
   const loaded = heard.server?.start();
   loaded?.catch(() => {});
-  const helper = ctx.helper ?? (await startHelper({ onBuild: () => print("Building Fry's macOS driver (once, about a minute)…") }));
+  const helper = ctx.helper ?? (await startHelper({ onBuild: () => print("Building Fry's driver for this computer (once)…") }));
   let assistant: Assistant | undefined;
   let door: Server | undefined;
   try {
@@ -222,7 +222,7 @@ async function run(ctx: HeyContext): Promise<number> {
       cwd: work,
       helper,
       transcriber: heard.transcriber,
-      speaker: ctx.speaker ?? systemSpeaker(),
+      speaker: ctx.speaker ?? systemSpeaker(helper),
       system: ctx.system ?? systemControl(),
       standby: heard.standby,
       openSession: () => ctx.openSession(work),

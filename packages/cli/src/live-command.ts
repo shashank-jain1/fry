@@ -103,7 +103,7 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
       },
       {
         ...voiceConfig,
-        speaker: opts.speaker ?? systemSpeaker(),
+        speaker: opts.speaker ?? systemSpeaker(started.helper),
         heard: (text, intent) => opts.heard?.(text, intent),
         notice: (text) => opts.notice?.(text),
       },

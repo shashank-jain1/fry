@@ -288,7 +288,9 @@ export function saySpeaker(): Speaker {
 }
 
 /** The system's speech on this computer. */
-export function systemSpeaker(): Speaker {
+export function systemSpeaker(helper?: HelperApi): Speaker {
+  // On Windows the driver has the voice: starting a program for each sentence takes a second there.
+  if (process.platform === "win32") return { say: async (text) => void (await helper?.say?.(text).catch(() => {})), cancel: () => void helper?.hush?.().catch(() => {}) };
   return process.platform === "darwin" ? saySpeaker() : spdSpeaker();
 }
 

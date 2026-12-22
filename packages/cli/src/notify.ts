@@ -10,6 +10,10 @@ export interface NotifyConfig {
 
 type Send = (title: string, body: string) => void;
 
+/** A balloon by the clock. The words come in through the environment: they are never part of a script. */
+const TOAST =
+  "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, $env:FRY_TITLE, ($env:FRY_BODY + ' '), 'None'); Start-Sleep 6; $n.Dispose()";
+
 /** Desktop notification through notify-send (Linux) or osascript (macOS), plus a terminal bell. */
 export function desktopNotifier(write: (s: string) => void = (s) => process.stdout.write(s)): Send {
   return (title, body) => {
@@ -17,9 +21,11 @@ export function desktopNotifier(write: (s: string) => void = (s) => process.stdo
     const [cmd, args] =
       process.platform === "darwin"
         ? ["osascript", ["-e", `display notification ${JSON.stringify(body)} with title ${JSON.stringify(title)}`]]
-        : ["notify-send", ["--app-name=Fry", title, body]];
+        : process.platform === "win32"
+          ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", TOAST]]
+          : ["notify-send", ["--app-name=Fry", title, body]];
     try {
-      const child = spawn(cmd, args as string[], { stdio: "ignore", detached: true });
+      const child = spawn(cmd, args as string[], process.platform === "win32" ? { stdio: "ignore", windowsHide: true, env: { ...process.env, FRY_TITLE: title, FRY_BODY: body } } : { stdio: "ignore", detached: true });
       child.on("error", () => {});
       child.unref();
     } catch {

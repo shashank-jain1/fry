@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { macHelper } from "./macos.js";
+import { windowsHelper } from "./windows.js";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -9,7 +10,7 @@ import type { RawTree } from "./tree.js";
 /** The helper's answers (Phase 8 §8). */
 export interface HelperApi {
   /** `shell` is the overlay extension's version, when it is running (§14.2). */
-  hello(): Promise<{ version: number; backend: "portal" | "mutter" | "macos"; apps: number; shell?: string; platform?: "macos"; permissions?: MacPermissions }>;
+  hello(): Promise<{ version: number; backend: "portal" | "mutter" | "macos" | "windows"; apps: number; shell?: string; platform?: "macos" | "windows"; permissions?: MacPermissions }>;
   /** macOS: what the user has allowed; `prompt` opens the system's own request (Phase 9 §5). */
   permissions?(opts?: { prompt?: boolean; screen?: boolean }): Promise<MacPermissions>;
   /** macOS: bring a running app forward. */
@@ -43,6 +44,9 @@ export interface HelperApi {
   unlisten(): Promise<{ ok: boolean }>;
   /** Drop audio while Fry speaks. */
   mute(on: boolean): Promise<{ ok: boolean }>;
+  /** Windows: read text aloud; answers when it has been said or was hushed. */
+  say?(text: string): Promise<{ ok: boolean }>;
+  hush?(): Promise<{ ok: boolean }>;
   openApp(name: string): Promise<{ ok: boolean; desktopId: string; name: string }>;
   startInput(restoreToken?: string): Promise<{ restoreToken?: string }>;
   locked(): Promise<{ locked: boolean; unknown?: boolean }>;
@@ -138,6 +142,10 @@ export function overlayExtensionPath(): string {
 
 /** Start the helper as a child process speaking JSON lines. */
 export async function startHelper(opts: { env?: NodeJS.ProcessEnv; python?: string; onBuild?: () => void } = {}): Promise<HelperApi> {
+  if (process.platform === "win32") {
+    const program = await windowsHelper({ env: opts.env ?? process.env, ...(opts.onBuild ? { onBuild: opts.onBuild } : {}) });
+    return connectHelper(spawn(program, [], { env: opts.env ?? process.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }));
+  }
   if (process.platform === "darwin") {
     const binary = await macHelper({ env: opts.env ?? process.env, ...(opts.onBuild ? { onBuild: opts.onBuild } : {}) });
     return connectHelper(spawn(binary, [], { env: opts.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] }));
@@ -222,6 +230,8 @@ export function connectHelper(child: ChildProcess): Promise<HelperApi> {
     listen: (opts) => call("listen", { ...opts }),
     unlisten: () => call("unlisten"),
     mute: (on) => call("mute", { on }),
+    say: (text) => call("say", { text }, 120_000),
+    hush: () => call("hush"),
     act: (req) => call("act", { ...req }),
     keys: (req) => call("keys", { ...req }),
     pointer: (req) => call("pointer", { ...req }),

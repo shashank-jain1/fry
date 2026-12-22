@@ -7,6 +7,7 @@ import { LiveController, type LiveStatus } from "./controller.js";
 import { blackout } from "./gates.js";
 import { type HelperApi, overlayExtensionPath, startHelper } from "./helper.js";
 import { macHelperState, permissionHelp } from "./macos.js";
+import { windowsHelperState } from "./windows.js";
 import type { VoiceConfig } from "./voice.js";
 import { compileSchemas, type PrivateSession, pythonHasBindings, startPrivateSession } from "./private-session.js";
 import { liveTools } from "./tools.js";
@@ -89,9 +90,13 @@ const MAC_PROMPT = `
 - This is a Mac. Shortcuts use cmd (cmd+s, cmd+w, cmd+q). A menu's items show once the menu is open: click its title in the menu bar, look, then click the item. Pop-up menus work the same way.
 - Long lists show only the rows in view: scroll the list itself for the next screenful, or use the app's search.`;
 
+const WINDOWS_PROMPT = `
+- This is Windows. A menu's items show once the menu is open: click its title, look, then click the item. Lists to choose from work the same way.
+- An app that runs as administrator cannot be driven: ask the user to do that step.`;
+
 /** The prompt for the computer Fry runs on. */
 export function livePrompt(platform: NodeJS.Platform = process.platform): string {
-  return platform === "darwin" ? LIVE_PROMPT + MAC_PROMPT : LIVE_PROMPT;
+  return platform === "darwin" ? LIVE_PROMPT + MAC_PROMPT : platform === "win32" ? LIVE_PROMPT + WINDOWS_PROMPT : LIVE_PROMPT;
 }
 
 export function restoreTokenPath(dataDir: string): string {
@@ -169,7 +174,11 @@ export function liveMissing(env: NodeJS.ProcessEnv = process.env): string[] {
     const state = macHelperState(env);
     return state.path || state.build ? [] : ["its macOS driver, which is missing from this install"];
   }
-  if (process.platform !== "linux") return ["macOS or Linux (GNOME on Wayland)"];
+  if (process.platform === "win32") {
+    const state = windowsHelperState(env);
+    return state.path || state.build ? [] : ["the .NET Framework 4 that comes with Windows 10 and 11"];
+  }
+  if (process.platform !== "linux") return ["macOS, Windows, or Linux (GNOME on Wayland)"];
   const missing: string[] = [];
   if (!pythonHasBindings()) missing.push("python3 with gi, Atspi 2.0 and GdkPixbuf (on Debian or Ubuntu: python3-gi gir1.2-atspi-2.0)");
   if (!env.WAYLAND_DISPLAY && !env.DISPLAY) missing.push("a graphical session (no WAYLAND_DISPLAY)");
@@ -208,7 +217,7 @@ export async function startLive(opts: StartLiveOptions): Promise<FryLive> {
   } else {
     const missing = liveMissing();
     if (missing.length > 0) throw new Error(`Fry Live cannot run here: it needs ${missing.join("; ")}.`);
-    helper = await startHelper({ env: process.env, onBuild: () => opts.onProgress?.("Building Fry Live's macOS driver (once, about a minute)…") });
+    helper = await startHelper({ env: process.env, onBuild: () => opts.onProgress?.("Building Fry Live's driver for this computer (once)…") });
   }
   try {
     if (process.platform === "darwin" && !opts.helper && helper.permissions) {

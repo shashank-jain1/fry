@@ -68,7 +68,7 @@ import { PERSONA } from "./assistant/assistant.js";
 import { heyCommand } from "./assistant/command.js";
 import { shortcutsCommand, thisComputer } from "./assistant/shortcuts.js";
 import { liveControl, liveWorkflowHost } from "./live-command.js";
-import { forgetLive, formatLiveStats, installOverlay, liveStats, removeOverlay } from "@fry/live";
+import { forgetLive, formatLiveStats, installOverlay, liveStats, removeOverlay, windowsHelper } from "@fry/live";
 
 const USAGE = `fry ${FRY_VERSION} — coding agent and personal assistant
 
@@ -236,7 +236,7 @@ async function main(): Promise<number> {
     return 0;
   }
   if (command === "agents") return await agentsCommand(rest, { config, dataDir: paths.data, print: (l) => void print(l), style: new Theme() });
-  if (command === "shortcuts") return shortcutsCommand([...rest, ...(values.login ? ["--login"] : [])], thisComputer((l) => void print(l)));
+  if (command === "shortcuts") return shortcutsCommand([...rest, ...(values.login ? ["--login"] : [])], thisComputer((l) => void print(l), process.platform === "win32" ? await windowsHelper({ onBuild: () => print("Building Fry's driver for this computer (once)…") }) : undefined));
   if (command === "live" && values.forget && process.platform === "darwin") return print("macOS keeps this permission itself: turn your terminal off in System Settings › Privacy & Security › Accessibility.");
   if (command === "live" && values.forget) {
     return print(forgetLive(paths.data) ? "Forgot the desktop's permission: the next live session asks again." : "There was no saved permission to forget.");

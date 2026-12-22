@@ -95,7 +95,8 @@ describe("what it may do without asking", () => {
   const go = (tool: string, args: Record<string, unknown> = {}, gate?: string) => mayGoAhead({ callId: "c", tool, title: "t", suggestedRule: "r", ...(gate ? { gate } : {}) } as PermissionRequest, args, { cwd, home });
 
   it("goes ahead with apps, the computer, new files and ordinary pages", () => {
-    expect(go("live_act")).toBe(true);
+    expect(go("live_act", { app: "Files", actions: [{ do: "click", ref: "e1" }, { do: "key", keys: "ctrl+f" }] })).toBe(true);
+    expect(go("live_act", { app: "Terminal", actions: [{ do: "read", ref: "e1" }] })).toBe(true);
     expect(go("pc")).toBe(true);
     expect(go("write", { path: "~/Desktop/list.txt" })).toBe(true);
     expect(go("write", { path: "draft.md" })).toBe(true);
@@ -111,6 +112,10 @@ describe("what it may do without asking", () => {
     expect(go("edit", { path: "~/Desktop/list.txt" })).toBe(false);
     expect(go("bash", { command: "rm -r x" })).toBe(false);
     expect(go("agent")).toBe(false);
+    // Typing in a terminal is running a command by another way.
+    for (const app of ["gnome-terminal-server", "Windows PowerShell", "Terminal", "Ptyxis", "Windows Command Processor"]) expect(go("live_act", { app, actions: [{ do: "type", text: "ls\n" }] }), app).toBe(false);
+    for (const keys of ["win+r", "alt+F2", "super + R"]) expect(go("live_act", { app: "Files", actions: [{ do: "key", keys }] }), keys).toBe(false);
+    expect(go("live_act")).toBe(false);
     expect(go("mcp_call")).toBe(false);
     expect(go("web_fetch", { url: `https://a.example/?q=${"x".repeat(200)}` })).toBe(false);
     expect(go("web_fetch", { url: "http://192.168.1.1/admin" })).toBe(false);

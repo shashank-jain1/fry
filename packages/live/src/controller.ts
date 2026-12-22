@@ -114,8 +114,8 @@ export class LiveController {
   /** The overlay extension's version, when it is running (§14.2). */
   private shellVersion: string | undefined;
   private next: string[] = [];
-  /** The macOS driver: it knows where things are on the screen and can raise apps (Phase 9). */
-  private mac = false;
+  /** The macOS and Windows drivers know where things are on the screen and can raise apps (Phase 9, 10). */
+  private placed = false;
   /** Takeover can be noticed on this desktop (§14.5); unknown until init. */
   takeoverAvailable = true;
 
@@ -151,7 +151,7 @@ export class LiveController {
       hello = await this.helper.hello();
     }
     this.shellVersion = hello.shell;
-    this.mac = hello.platform === "macos";
+    this.placed = hello.platform !== undefined;
     // Watched from the start: pressing through accessibility needs no input of Fry's own.
     await this.helper.watch(true).catch(() => undefined);
     this.takeoverAvailable = (await this.helper.takeover().catch(() => ({ available: true }))).available;
@@ -187,9 +187,9 @@ export class LiveController {
     const marks: unknown[] = [];
     const ref = "ref" in action ? action.ref : undefined;
     const el = ref ? v.elements.get(ref) : undefined;
-    const win = el && !this.mac ? await this.windowOf(app, el.window) : undefined;
+    const win = el && !this.placed ? await this.windowOf(app, el.window) : undefined;
     if (win) marks.push({ kind: "outline", window: win.id });
-    if (el && this.mac) {
+    if (el && this.placed) {
       const r = await this.helper.bounds({ app, path: el.path, role: el.role, name: el.name }).catch(() => undefined);
       const rect = (kind: string, [x, y, w, h]: Rect) => ({ kind, x, y, w, h });
       if (r?.windowScreen) marks.push(rect("outline", r.windowScreen));
@@ -206,7 +206,7 @@ export class LiveController {
       marks.push({ kind: "ring", x: action.x * scale, y: action.y * scale, inFrame: true, text: rest[0] ?? "" });
     }
     await this.helper.shell("Show", [JSON.stringify(marks)]).catch(() => {});
-    const ms = this.opts.previewMs ?? (this.mac ? 80 : 150);
+    const ms = this.opts.previewMs ?? (this.placed ? 80 : 150);
     // Reading and waiting change nothing: there is nothing to stop.
     if (ms > 0 && action.do !== "read" && action.do !== "wait") await new Promise((r) => setTimeout(r, ms));
   }
@@ -411,7 +411,7 @@ export class LiveController {
     if (!opts.pixels) return { app: name, text };
     const image = await this.frame(name, opts.imagesAllowed !== false, opts.pixels === "grid");
     const grid = opts.pixels === "grid" ? " A grid is drawn every 100 px, labelled x,y." : "";
-    return { app: name, text: `${text}\n\nScreen image: ${image.width}×${image.height}; click_at takes coordinates in it.${grid}${image.painted ? ` ${image.painted} blacked-out ${this.mac ? "app or window" : "window"}${image.painted === 1 ? " is" : "s are"} ${this.mac ? "left out" : "painted out"}.` : ""}`, image };
+    return { app: name, text: `${text}\n\nScreen image: ${image.width}×${image.height}; click_at takes coordinates in it.${grid}${image.painted ? ` ${image.painted} blacked-out ${this.placed ? "app or window" : "window"}${image.painted === 1 ? " is" : "s are"} ${this.placed ? "left out" : "painted out"}.` : ""}`, image };
   }
 
   private async frame(app: string, imagesAllowed: boolean, grid = false): Promise<NonNullable<LookResult["image"]> & { painted: number }> {
@@ -421,8 +421,8 @@ export class LiveController {
     if (!this.opts.pixelsDespiteBlackout) {
       const apps = await this.helper.apps();
       const hidden = apps.filter((a) => (this.hidden(a) && a.windows.length > 0) || a.windows.some((w) => titleBlackedOut(this.rules, w.title)));
-      if (this.mac) {
-        // macOS leaves an app's windows out of the image itself, wherever they are; a window
+      if (this.placed) {
+        // The driver leaves an app's windows out of the image itself, wherever they are; a window
         // hidden by its title is painted out.
         for (const a of hidden) {
           if (this.hidden(a)) hidePids.push(a.pid);
@@ -447,7 +447,7 @@ export class LiveController {
       }
     }
     await this.ensureInput();
-    const f = await this.helper.frame(1280, { ...(this.mac ? { app } : {}), ...(paint.length > 0 ? { paint } : {}), ...(hidePids.length > 0 ? { hidePids } : {}), ...(grid ? { grid: true } : {}) });
+    const f = await this.helper.frame(1280, { ...(this.placed ? { app } : {}), ...(paint.length > 0 ? { paint } : {}), ...(hidePids.length > 0 ? { hidePids } : {}), ...(grid ? { grid: true } : {}) });
     this.lastFrame = { width: f.width, height: f.height, screenWidth: f.screenWidth, screenHeight: f.screenHeight };
     return { data: f.png, mimeType: "image/png", width: f.width, height: f.height, painted: paint.length + hidePids.length };
   }
@@ -528,8 +528,8 @@ export class LiveController {
         const summary = await this.run(name, v, action);
         this.setStatus({ actions: this.status.actions + 1, current: name });
         done++;
-        // macOS announces a change as it happens, so a shorter silence is enough there.
-        if (action.do !== "wait") await this.helper.settle(name, this.mac ? 70 : undefined);
+        // macOS and Windows announce a change as it happens, so a shorter silence is enough there.
+        if (action.do !== "wait") await this.helper.settle(name, this.placed ? 70 : undefined);
         if (action.expect) {
           // Some apps update a moment later: check again for a while before calling it unmet.
           let miss: string | undefined;
@@ -581,8 +581,8 @@ export class LiveController {
 
   private async run(app: string, v: AppView, a: LiveAction): Promise<string> {
     const target = (el: Element) => ({ app, path: el.path, role: el.role, name: el.name });
-    // macOS puts the app in front before it types; keys go to whatever is.
-    const at = this.mac ? { app } : {};
+    // These drivers put the app in front before they type; keys go to whatever is.
+    const at = this.placed ? { app } : {};
     const label = (el: Element) => `${el.ref} ${el.role}${el.name ? ` "${el.name}"` : ""}`;
     switch (a.do) {
       case "click": {
@@ -685,7 +685,7 @@ export class LiveController {
     const name = await this.resolveApp(app);
     const isActive = async () => (await this.helper.apps()).find((a) => a.name === name)?.windows.some((w) => w.active) === true;
     if (await isActive()) return `${name} is already in front.`;
-    if (this.mac && this.helper.activate) {
+    if (this.placed && this.helper.activate) {
       const { ok } = await this.helper.activate(name);
       return ok ? `${name} is in front now.` : `Could not bring ${name} forward. Ask the user to click its window.`;
     }

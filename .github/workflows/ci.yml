@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, hey-fry]
   pull_request:
 
 permissions:
@@ -69,6 +69,30 @@ jobs:
         if: always()
         with:
           name: screens
+          path: ${{ runner.temp }}/*.png
+
+  # Fry Live's Windows driver (Phase 10): compiled by Windows' own compiler, then driving real apps.
+  windows-driver:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Drive real apps
+        timeout-minutes: 8
+        env:
+          FRY_WINDOWS_DESKTOP_TESTS: "1"
+          FRY_TEST_OUT: ${{ runner.temp }}
+        run: pnpm exec vitest run packages/live/test/windows.test.ts --testTimeout 30000
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-screens
           path: ${{ runner.temp }}/*.png
 
   package:
