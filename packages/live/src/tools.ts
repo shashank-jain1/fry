@@ -26,7 +26,7 @@ const ACTION_SCHEMA = {
     do: { type: "string", enum: ["click", "set", "type", "key", "toggle", "select", "scroll", "read", "focus", "click_at", "wait"] },
     ref: { type: "string", description: "An element reference from live_look, e.g. e12" },
     text: { type: "string", description: "set: the new text. type: text typed as keys (\\n presses Enter)" },
-    keys: { type: "string", description: "key: a combination such as ctrl+s, Return, shift+Tab, alt+F4" },
+    keys: { type: "string", description: process.platform === "darwin" ? "key: a combination such as cmd+s, Return, shift+Tab, cmd+w. Delete is the Mac's Delete key (backwards); ForwardDelete deletes forwards" : "key: a combination such as ctrl+s, Return, shift+Tab, alt+F4" },
     on: { type: "boolean", description: "toggle: the state wanted" },
     x: { type: "number" },
     y: { type: "number" },

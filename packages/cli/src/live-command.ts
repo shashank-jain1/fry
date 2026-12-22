@@ -1,9 +1,14 @@
 import type { LiveHost, Session } from "@fry/core";
-import { type FryLive, type HelperApi, type LiveConfig, parseApps, type Speaker, spdSpeaker, startLive, type Transcriber, VoiceControl, type VoiceIntent, type VoiceMode } from "@fry/live";
+import { type FryLive, type HelperApi, type LiveConfig, parseApps, type Speaker, startLive, systemSpeaker, type Transcriber, VoiceControl, type VoiceIntent, type VoiceMode } from "@fry/live";
 import type { LiveControl } from "@fry/tui";
 
 const SUBCOMMANDS = new Set(["pause", "resume", "stop", "apps", "status"]);
 const GROUP = "live";
+const mac = process.platform === "darwin";
+const example = mac ? "safari,notes" : "firefox,files";
+/** The user's hand is still on the keyboard or mouse from asking, or from answering an approval. */
+const ASKED_MS = 700;
+const ANSWERED_MS = 1500;
 
 export interface LiveControlOptions {
   dataDir: string;
@@ -18,7 +23,7 @@ export interface LiveControlOptions {
   onCommand?(command: string): void;
   /** Speech to text for voice, made when voice is turned on; throws to say what is missing. */
   transcriber?(): Transcriber;
-  /** Reads replies aloud when live.voice.speak is on; spd-say when unset. */
+  /** Reads replies aloud when live.voice.speak is on; the system's speech when unset. */
   speaker?: Speaker;
   /** Something was heard (shown in the terminal as spoken). */
   heard?(text: string, intent: VoiceIntent): void;
@@ -43,6 +48,8 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
   let session: Session | undefined;
   let unwatch: (() => void) | undefined;
   let voice: VoiceControl | undefined;
+  let notBefore = 0;
+  const grace = (ms: number) => (notBefore = Math.max(notBefore, Date.now() + ms));
   const voiceConfig = opts.config?.voice ?? {};
   /** Approvals go to the overlay's bar too; whichever answer comes first wins (§14.2). */
   const watch = (target: Session) => {
@@ -50,7 +57,10 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
     unwatch = target.subscribe((e) => {
       if (!live) return;
       if (e.type === "permission.requested") live.controller.ask(e.request.callId, `${e.request.title}${e.request.gate ? `\n(${e.request.gate})` : ""}`);
-      else if (e.type === "permission.resolved") live.controller.answered(e.callId);
+      else if (e.type === "permission.resolved") {
+        grace(ANSWERED_MS);
+        live.controller.answered(e.callId);
+      } else if (e.type === "user.message") grace(ASKED_MS);
       else if (e.type === "assistant.message" && e.stopReason === "stop" && voice) {
         const text = e.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
         if (text.trim()) void voice.speak(text);
@@ -93,7 +103,7 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
       },
       {
         ...voiceConfig,
-        speaker: opts.speaker ?? spdSpeaker(),
+        speaker: opts.speaker ?? systemSpeaker(),
         heard: (text, intent) => opts.heard?.(text, intent),
         notice: (text) => opts.notice?.(text),
       },
@@ -107,7 +117,7 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
       mode === "wake"
         ? `Start with "${wake}": "${wake}, open the settings". A bare "yes" or "no" answers an approval.`
         : mode === "talk"
-          ? "Press Super+Alt+Space (or /voice talk), then speak."
+          ? `Press ${mac ? "Control+Option+Command" : "Super+Alt"}+Space (or /voice talk), then speak.`
           : "Everything heard goes to Fry.";
     return `Voice is on, using ${transcriber.name}. ${how} Speaking while Fry works holds its next step.`;
   };
@@ -140,6 +150,8 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
           void end();
         }
       },
+      working: () => session === undefined || (session.busy && session.pendingApprovals.length === 0 && Date.now() >= notBefore),
+      onProgress: (text) => opts.notice?.(text),
       onAnswer: (id, decision) => session?.respond(id, { decision: decision === "allow" ? "allow-once" : "deny" }),
       onCommand: (command) => {
         if (command === "talk" && voice) voice.talk();
@@ -162,8 +174,10 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
     changed();
     const where = started.privateSession
       ? `a private test session (nothing on your desktop). Apps open there with live_apps; its screen is ${started.privateSession.env.WAYLAND_DISPLAY}.`
-      : "your desktop. The first action shows GNOME's screen-sharing dialog: choose Share and turn on remote interaction. Moving the mouse or typing pauses Fry; Esc stops a turn.";
-    const overlay = started.overlay ? " The overlay shows each step before it happens; Super+Alt+P pauses, Super+Alt+Escape stops." : started.privateSession ? "" : " `fry live --install-overlay` adds marks on the screen, a status bar and hotkeys.";
+      : mac
+        ? "your desktop. Moving the mouse or typing while Fry works pauses it; Esc stops a turn."
+        : "your desktop. The first action shows GNOME's screen-sharing dialog: choose Share and turn on remote interaction. Moving the mouse or typing pauses Fry; Esc stops a turn.";
+    const overlay = started.overlay && mac ? " Each step is marked on the screen before it happens; the menu bar shows Fry's state. Control+Option+Command+P pauses, +Escape stops." : started.overlay ? " The overlay shows each step before it happens; Super+Alt+P pauses, Super+Alt+Escape stops." : started.privateSession ? "" : " `fry live --install-overlay` adds marks on the screen, a status bar and hotkeys.";
     const takeover = started.takeover ? "" : " This desktop does not report input, so taking over is not noticed: use /live pause.";
     return `Fry Live is on for ${apps === "all" ? "all apps" : apps.join(", ")}, on ${where} Fry always asks before sending, deleting, paying or changing settings.${overlay}${takeover}`;
   };
@@ -198,9 +212,9 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
     async command(arg, target) {
       const word = arg.trim().split(/\s+/)[0] ?? "";
       if (!live) {
-        if (SUBCOMMANDS.has(word)) return { level: "info", text: "Live control is off. /live <apps|all> starts it, e.g. /live firefox,files." };
+        if (SUBCOMMANDS.has(word)) return { level: "info", text: `Live control is off. /live <apps|all> starts it, e.g. /live ${example}.` };
         const apps = arg.trim() ? parseApps(arg) : opts.config?.apps;
-        if (!apps || (apps !== "all" && apps.length === 0)) return { level: "info", text: "Name the apps Fry may use: /live firefox,files, or /live all." };
+        if (!apps || (apps !== "all" && apps.length === 0)) return { level: "info", text: `Name the apps Fry may use: /live ${example}, or /live all.` };
         const reach = target.attachedToolsReach();
         if (reach !== true) return { level: "warning", text: reach };
         return { level: "success", text: await start(apps, target) };

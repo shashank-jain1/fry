@@ -241,6 +241,30 @@ export function spdSpeaker(): Speaker {
   };
 }
 
+/** macOS's own voice. The text goes in on stdin, so nothing in it is read as an option. */
+export function saySpeaker(): Speaker {
+  let child: ReturnType<typeof spawn> | undefined;
+  return {
+    say(text) {
+      return new Promise<void>((resolve) => {
+        child = spawn("/usr/bin/say", ["-f", "-"], { stdio: ["pipe", "ignore", "ignore"] });
+        child.on("error", () => resolve());
+        child.on("close", () => resolve());
+        child.stdin?.on("error", () => {});
+        child.stdin?.end(text);
+      });
+    },
+    cancel() {
+      child?.kill();
+    },
+  };
+}
+
+/** The system's speech on this computer. */
+export function systemSpeaker(): Speaker {
+  return process.platform === "darwin" ? saySpeaker() : spdSpeaker();
+}
+
 /** Spoken text, shortened: code blocks and links are not read aloud. */
 export function speakable(text: string, max = 600): string {
   const plain = text

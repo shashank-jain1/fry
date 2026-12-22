@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { sandboxAvailable } from "@fry/core";
-import { liveMissing, overlayStatus } from "@fry/live";
+import { liveMissing, macHelperState, overlayStatus, startHelper } from "@fry/live";
 import { type FryConfig, loadConfig, withProjectSettings } from "./config.js";
 
 /**
@@ -67,6 +67,22 @@ export function installMethod(mainFile = fileURLToPath(import.meta.url)): { kind
   }
   if (/[\\/]node_modules[\\/]fry-agent[\\/]/.test(mainFile)) return { kind: "npm", root: resolve(dirname(mainFile), "..") };
   return { kind: "unknown", root: resolve(dirname(mainFile), "..") };
+}
+
+/** What macOS lets Fry do, asked of the driver without opening any prompt. */
+async function macLive(env: NodeJS.ProcessEnv): Promise<string> {
+  const how = "`fry live --apps safari,notes`";
+  if (!macHelperState(env).path) return `ready; its driver is compiled the first time · ${how}`;
+  try {
+    const helper = await startHelper({ env });
+    const p = await helper.permissions!();
+    await helper.stop();
+    const host = p.host ?? "your terminal";
+    if (!p.accessibility) return `needs your OK: turn on ${host} in System Settings › Privacy & Security › Accessibility`;
+    return `ready in ${host}${p.screen ? "" : " · screen images are off (Screen Recording, optional)"} · ${how}`;
+  } catch (error) {
+    return `the driver did not start: ${error instanceof Error ? error.message : String(error)}`;
+  }
 }
 
 export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
@@ -180,8 +196,9 @@ export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
     });
   }
 
-  // Fry Live (Phase 8): optional; only on Linux for now.
-  if (process.platform === "linux") {
+  // Fry Live (Phases 8 and 9): optional.
+  if (process.platform === "linux" || process.platform === "darwin") {
+    const mac = process.platform === "darwin";
     const missing = liveMissing(ctx.env);
     const desktop = ctx.env.XDG_CURRENT_DESKTOP ?? "";
     add({
@@ -189,13 +206,15 @@ export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
       status: missing.length === 0 ? "ok" : "warn",
       detail:
         missing.length === 0
-          ? `ready on ${desktop || "this desktop"}${/gnome/i.test(desktop) ? "" : " (made for GNOME; elsewhere taking over and switching apps may not work)"} · \`fry live --apps …\``
+          ? mac
+            ? await macLive(ctx.env)
+            : `ready on ${desktop || "this desktop"}${/gnome/i.test(desktop) ? "" : " (made for GNOME; elsewhere taking over and switching apps may not work)"} · \`fry live --apps …\``
           : `not available (optional): needs ${missing.join("; ")}`,
       ...(missing.length === 0 ? {} : { fix: "See docs/user/live.md." }),
     });
     if (missing.length === 0) {
       const o = overlayStatus(ctx.env);
-      add({
+      if (!mac) add({
         area: "Live overlay",
         status: "ok",
         // No state: GNOME has not seen the files yet, which on Wayland takes a new login.

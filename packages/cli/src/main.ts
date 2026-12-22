@@ -230,9 +230,11 @@ async function main(): Promise<number> {
     return 0;
   }
   if (command === "agents") return await agentsCommand(rest, { config, dataDir: paths.data, print: (l) => void print(l), style: new Theme() });
+  if (command === "live" && values.forget && process.platform === "darwin") return print("macOS keeps this permission itself: turn your terminal off in System Settings › Privacy & Security › Accessibility.");
   if (command === "live" && values.forget) {
     return print(forgetLive(paths.data) ? "Forgot the desktop's permission: the next live session asks again." : "There was no saved permission to forget.");
   }
+  if (command === "live" && (values["install-overlay"] || values["remove-overlay"]) && process.platform === "darwin") return print("On macOS the marks, the menu bar item and the hotkeys are built in: there is nothing to install.");
   if (command === "live" && values["install-overlay"]) {
     try {
       const dest = installOverlay();
@@ -613,7 +615,7 @@ async function main(): Promise<number> {
     wfContext.live = liveWorkflowHost(live);
     let liveStarted: string | undefined;
     if (isLive) {
-      if (!values.apps && !config.live?.apps) return fail("Name the apps Fry may use: fry live --apps firefox,files (or --apps all).");
+      if (!values.apps && !config.live?.apps) return fail(`Name the apps Fry may use: fry live --apps ${process.platform === "darwin" ? "safari,notes" : "firefox,files"} (or --apps all).`);
       try {
         const out = await live.command(values.apps ?? "", session);
         if (!live.running()) return fail(out.text);

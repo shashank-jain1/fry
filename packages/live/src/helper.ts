@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { macHelper } from "./macos.js";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -8,19 +9,30 @@ import type { RawTree } from "./tree.js";
 /** The helper's answers (Phase 8 §8). */
 export interface HelperApi {
   /** `shell` is the overlay extension's version, when it is running (§14.2). */
-  hello(): Promise<{ version: number; backend: "portal" | "mutter"; apps: number; shell?: string }>;
+  hello(): Promise<{ version: number; backend: "portal" | "mutter" | "macos"; apps: number; shell?: string; platform?: "macos"; permissions?: MacPermissions }>;
+  /** macOS: what the user has allowed; `prompt` opens the system's own request (Phase 9 §5). */
+  permissions?(opts?: { prompt?: boolean; screen?: boolean }): Promise<MacPermissions>;
+  /** macOS: bring a running app forward. */
+  activate?(app: string): Promise<{ ok: boolean }>;
   apps(): Promise<AppInfo[]>;
   tree(app: string, maxNodes?: number): Promise<RawTree>;
   act(req: ActRequest): Promise<{ ok: boolean; via?: string; changed?: boolean; text?: string; name?: string; value?: number }>;
   /** A combination (`repeat` taps its last key that many times with the rest held), or text. */
-  keys(req: { combo: string; repeat?: number } | { text: string }): Promise<{ ok: boolean }>;
-  pointer(req: { x: number; y: number; button?: "left" | "right" | "middle"; double?: boolean; scroll?: number }): Promise<{ ok: boolean }>;
+  /** `app` must be in front first (macOS; the Linux helper cannot see to it). */
+  keys(req: ({ combo: string; repeat?: number } | { text: string }) & { app?: string }): Promise<{ ok: boolean }>;
+  pointer(req: { x: number; y: number; button?: "left" | "right" | "middle"; double?: boolean; scroll?: number; app?: string }): Promise<{ ok: boolean }>;
   settle(app: string, quietMs?: number, maxMs?: number): Promise<{ settled: boolean; events: number; ms: number }>;
-  /** `paint`: screen rectangles painted out (blacked-out windows); `grid`: a labelled grid every 100 px. */
-  frame(maxWidth?: number, opts?: { paint?: number[][]; grid?: boolean; keepOverlay?: boolean }): Promise<{ png: string; width: number; height: number; screenWidth: number; screenHeight: number; grid?: number }>;
+  /**
+   * `paint`: screen rectangles painted out (blacked-out windows); `grid`: a labelled grid every
+   * 100 px. macOS also takes `hidePids`, apps left out of the image, and `app`, whose screen it is.
+   */
+  frame(maxWidth?: number, opts?: { paint?: number[][]; grid?: boolean; keepOverlay?: boolean; hidePids?: number[]; app?: string }): Promise<{ png: string; width: number; height: number; screenWidth: number; screenHeight: number; grid?: number }>;
   /** Where an element is, relative to its window. */
-  /** `window` is the size of the element's top-level window as the app reports it. */
-  bounds(req: Omit<ActRequest, "action">): Promise<{ bounds: [number, number, number, number] | null; window?: [number, number] }>;
+  /**
+   * `window` is the size of the element's top-level window as the app reports it. macOS knows
+   * where things are on the screen too: `screen` is the element, `windowScreen` its window.
+   */
+  bounds(req: Omit<ActRequest, "action">): Promise<{ bounds: Rect | null; window?: [number, number]; screen?: Rect; windowScreen?: Rect }>;
   /** Calls the overlay extension (§14.2). */
   shell(method: "Windows"): Promise<{ windows: ShellWindow[] }>;
   shell(method: "Version" | "Activate" | "Show" | "Status" | "Ask" | "Answered" | "Hide" | "Clear" | "Marks" | "State", args?: unknown[]): Promise<{ result: unknown }>;
@@ -38,6 +50,16 @@ export interface HelperApi {
   stop(): Promise<void>;
   /** Events: "user-input", "input-ended", "screen-locked", "exit". */
   onEvent(listener: (event: HelperEvent) => void): () => void;
+}
+
+export type Rect = [number, number, number, number];
+
+export interface MacPermissions {
+  accessibility: boolean;
+  /** Screen Recording: needed only for images. */
+  screen: boolean;
+  /** The app macOS gives these to: the terminal or editor Fry runs in. */
+  host?: string;
 }
 
 export interface ShellWindow {
@@ -63,7 +85,10 @@ export interface ListenOptions {
 export interface AppInfo {
   name: string;
   pid: number;
-  windows: { title: string; role: string; active: boolean }[];
+  /** The bundle id (macOS). */
+  id?: string;
+  /** `minimized` and `frame` (on the screen) are known on macOS. */
+  windows: { title: string; role: string; active: boolean; minimized?: boolean; frame?: Rect }[];
 }
 
 export interface ActRequest {
@@ -108,12 +133,16 @@ export function overlayExtensionPath(): string {
 }
 
 /** Start the helper as a child process speaking JSON lines. */
-export function startHelper(opts: { env?: NodeJS.ProcessEnv; python?: string } = {}): Promise<HelperApi> {
+export async function startHelper(opts: { env?: NodeJS.ProcessEnv; python?: string; onBuild?: () => void } = {}): Promise<HelperApi> {
+  if (process.platform === "darwin") {
+    const binary = await macHelper({ env: opts.env ?? process.env, ...(opts.onBuild ? { onBuild: opts.onBuild } : {}) });
+    return connectHelper(spawn(binary, [], { env: opts.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] }));
+  }
   const child = spawn(opts.python ?? "python3", ["-I", helperPath()], { env: opts.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] });
   return connectHelper(child);
 }
 
-function connectHelper(child: ChildProcess): Promise<HelperApi> {
+export function connectHelper(child: ChildProcess): Promise<HelperApi> {
   let seq = 0;
   let stderr = "";
   let exited = false;
@@ -179,6 +208,8 @@ function connectHelper(child: ChildProcess): Promise<HelperApi> {
 
   const api: HelperApi = {
     hello: () => call("hello"),
+    permissions: (opts = {}) => call("permissions", { ...opts }),
+    activate: (app) => call("activate", { app }),
     apps: () => call("apps"),
     tree: (app, maxNodes) => call("tree", { app, ...(maxNodes ? { maxNodes } : {}) }),
     bounds: (req) => call("bounds", { ...req }),

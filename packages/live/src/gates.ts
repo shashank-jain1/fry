@@ -36,12 +36,20 @@ export function gateForKeys(combo: string, focus?: Pick<Element, "role" | "name"
   const keys = combo.toLowerCase().replace(/\s+/g, "");
   if (/(^|\+)delete$/.test(keys) && focus && /list|table|tree|icon|layered pane|canvas/.test(focus.role)) return "it deletes the selection";
   if (/(^|\+)delete$/.test(keys) && keys.includes("shift")) return "it deletes for good";
-  if ((keys === "ctrl+return" || keys === "ctrl+enter") && /mail|thunderbird|evolution|geary|slack|discord|telegram|signal|teams|chat|whatsapp/i.test(`${appName} ${focus?.window ?? ""}`)) return "it sends a message";
+  // macOS: Command-Delete moves the selection to the Trash, in the Finder wherever focus is.
+  if (/^(cmd|command|super|meta)\+(option\+|alt\+|shift\+)*(delete|backspace)$/.test(keys) && (/finder/i.test(appName) || !focus || !/text|entry/.test(focus.role))) return "it deletes the selection";
+  if (/^(cmd|command|super|meta)\+shift\+d$/.test(keys) && /mail/i.test(appName)) return "it sends a message";
+  if (/^(cmd|command|super|meta)\+(shift|option|alt)\+q$|^(cmd|command|super|meta)\+(shift|option|alt)\+(shift|option|alt)\+q$/.test(keys)) return "it changes the system or ends the session";
+  if (/^(return|enter)$/.test(keys) && /^messages$/i.test(appName) && (!focus || /text|entry/.test(focus.role))) return "it sends a message";
+  if (/^(ctrl|cmd|command|super|meta)\+(return|enter)$/.test(keys) && /mail|messages|thunderbird|evolution|geary|slack|discord|telegram|signal|teams|chat|whatsapp/i.test(`${appName} ${focus?.window ?? ""}`)) return "it sends a message";
   return undefined;
 }
 
 /** Apps that are never read or captured (§10). Matched against the app's name, lower case. */
-export const BUILTIN_BLACKOUT = ["keepassxc", "keepass", "bitwarden", "1password", "proton pass", "protonpass", "seahorse", "gnome-keyring", "kwalletmanager", "enpass", "nordpass", "dashlane", "lastpass"];
+export const BUILTIN_BLACKOUT = ["keepassxc", "keepass", "bitwarden", "1password", "proton pass", "protonpass", "seahorse", "gnome-keyring", "kwalletmanager", "enpass", "nordpass", "dashlane", "lastpass", "keychain access", "passwords"];
+
+/** The same apps by macOS bundle id: names are translated there, ids are not. */
+export const BUILTIN_BLACKOUT_IDS = ["com.apple.passwords", "com.apple.keychainaccess", "com.1password.", "com.agilebits.", "com.bitwarden.", "org.keepassxc.", "in.sinew.enpass", "com.dashlane.", "com.lastpass.", "com.nordpass.", "me.proton.pass", "com.apple.securityagent"];
 
 export interface Blackout {
   /** App names (or parts of names), lower case. */
@@ -57,7 +65,9 @@ export function blackout(config: { apps?: string[]; titles?: string[] } = {}): B
   };
 }
 
-export function appBlackedOut(rules: Blackout, app: string): boolean {
+export function appBlackedOut(rules: Blackout, app: string, id?: string): boolean {
+  const bundle = id?.toLowerCase();
+  if (bundle && (BUILTIN_BLACKOUT_IDS.some((b) => bundle.startsWith(b)) || rules.apps.includes(bundle))) return true;
   const name = app.toLowerCase();
   return rules.apps.some((a) => name === a || name.includes(a));
 }

@@ -1,5 +1,5 @@
 import { appBlackedOut, type Blackout, blackout as defaultBlackout, gateForElement, gateForKeys, titleBlackedOut } from "./gates.js";
-import type { AppInfo, HelperApi, ShellWindow } from "./helper.js";
+import type { AppInfo, HelperApi, Rect, ShellWindow } from "./helper.js";
 import { diffLines, type Element, formatTree, RefTable } from "./tree.js";
 
 /** One step of a batch (Phase 8 §7.2). */
@@ -60,6 +60,11 @@ export interface ControllerOptions {
   onCommand?(command: string): void;
   /** An approval answered in the overlay's bar. */
   onAnswer?(id: string, decision: "allow" | "deny"): void;
+  /**
+   * Whether Fry is working now. The user's own keys and mouse take over only then: answering an
+   * approval or typing the next request is not taking over (Phase 9 §5).
+   */
+  working?(): boolean;
   /** Extra status for the overlay's bar, such as the session's cost. */
   extraStatus?(): { cost?: string; voice?: string };
 }
@@ -109,6 +114,8 @@ export class LiveController {
   /** The overlay extension's version, when it is running (§14.2). */
   private shellVersion: string | undefined;
   private next: string[] = [];
+  /** The macOS driver: it knows where things are on the screen and can raise apps (Phase 9). */
+  private mac = false;
   /** Takeover can be noticed on this desktop (§14.5); unknown until init. */
   takeoverAvailable = true;
 
@@ -119,7 +126,9 @@ export class LiveController {
     this.rules = opts.blackout ?? defaultBlackout();
     this.status = { state: "live", actions: 0, apps: opts.apps };
     this.off = helper.onEvent((e) => {
-      if (e.event === "user-input") this.pause("you used the mouse or keyboard");
+      if (e.event === "user-input") {
+        if (this.opts.working?.() !== false) this.pause("you used the mouse or keyboard");
+      }
       else if (e.event === "input-ended") this.stop("screen sharing was stopped from the desktop");
       else if (e.event === "screen-locked") this.pause("the screen locked");
       else if (e.event === "exit") this.stop("the helper stopped");
@@ -142,6 +151,9 @@ export class LiveController {
       hello = await this.helper.hello();
     }
     this.shellVersion = hello.shell;
+    this.mac = hello.platform === "macos";
+    // Watched from the start: pressing through accessibility needs no input of Fry's own.
+    await this.helper.watch(true).catch(() => undefined);
     this.takeoverAvailable = (await this.helper.takeover().catch(() => ({ available: true }))).available;
     this.pushStatus();
     return { overlay: this.shellVersion !== undefined, takeover: this.takeoverAvailable };
@@ -175,9 +187,14 @@ export class LiveController {
     const marks: unknown[] = [];
     const ref = "ref" in action ? action.ref : undefined;
     const el = ref ? v.elements.get(ref) : undefined;
-    const win = el ? await this.windowOf(app, el.window) : undefined;
+    const win = el && !this.mac ? await this.windowOf(app, el.window) : undefined;
     if (win) marks.push({ kind: "outline", window: win.id });
-    if (el && win) {
+    if (el && this.mac) {
+      const r = await this.helper.bounds({ app, path: el.path, role: el.role, name: el.name }).catch(() => undefined);
+      const rect = (kind: string, [x, y, w, h]: Rect) => ({ kind, x, y, w, h });
+      if (r?.windowScreen) marks.push(rect("outline", r.windowScreen));
+      if (r?.screen && r.screen[2] > 0 && r.screen[3] > 0) marks.push({ ...rect("box", r.screen), text: rest[0] ?? "" });
+    } else if (el && win) {
       const r = await this.helper.bounds({ app, path: el.path, role: el.role, name: el.name }).catch(() => ({ bounds: null }) as Awaited<ReturnType<HelperApi["bounds"]>>);
       const b = r.bounds;
       if (b && b[2] > 0 && b[3] > 0) {
@@ -186,11 +203,12 @@ export class LiveController {
       }
     } else if (action.do === "click_at" && this.lastFrame) {
       const scale = this.lastFrame.screenWidth / this.lastFrame.width;
-      marks.push({ kind: "ring", x: action.x * scale, y: action.y * scale, text: rest[0] ?? "" });
+      marks.push({ kind: "ring", x: action.x * scale, y: action.y * scale, inFrame: true, text: rest[0] ?? "" });
     }
     await this.helper.shell("Show", [JSON.stringify(marks)]).catch(() => {});
-    const ms = this.opts.previewMs ?? 150;
-    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+    const ms = this.opts.previewMs ?? (this.mac ? 80 : 150);
+    // Reading and waiting change nothing: there is nothing to stop.
+    if (ms > 0 && action.do !== "read" && action.do !== "wait") await new Promise((r) => setTimeout(r, ms));
   }
 
   private windowCache: { at: number; windows: ShellWindow[]; pids: Map<string, number> } | undefined;
@@ -314,14 +332,20 @@ export class LiveController {
 
   allowed(app: AppInfo | string): boolean {
     const name = typeof app === "string" ? app : app.name;
-    if (appBlackedOut(this.rules, name)) return false;
+    if (this.hidden(app)) return false;
     if (this.opts.apps === "all") return true;
     const titles = typeof app === "string" ? [] : app.windows.map((w) => w.title.toLowerCase());
     const low = name.toLowerCase();
+    const id = typeof app === "string" ? undefined : app.id?.toLowerCase();
     return this.opts.apps.some((a) => {
       const want = a.toLowerCase();
-      return low === want || low.includes(want) || titles.some((t) => t.includes(want));
+      return low === want || low.includes(want) || id === want || titles.some((t) => t.includes(want));
     });
+  }
+
+  /** Blacked out by name, or on macOS by bundle id, since app names there are translated. */
+  private hidden(app: AppInfo | string): boolean {
+    return typeof app === "string" ? appBlackedOut(this.rules, app) : appBlackedOut(this.rules, app.name, app.id);
   }
 
   /** Running apps, with what this session may do with each. */
@@ -330,7 +354,7 @@ export class LiveController {
     if (apps.length === 0) return "No apps with windows are running.";
     return apps
       .map((a) => {
-        if (appBlackedOut(this.rules, a.name)) return `${a.name} (blacked out: never read)`;
+        if (this.hidden(a)) return `${a.name} (blacked out: never read)`;
         const wins = a.windows.filter((w) => !titleBlackedOut(this.rules, w.title)).map((w) => `"${w.title}"${w.active ? " [active]" : ""}`);
         return `${a.name}${this.allowed(a) ? "" : " (not allowed in this session)"}: ${wins.join(", ") || "no windows"}`;
       })
@@ -343,7 +367,7 @@ export class LiveController {
     const want = app.toLowerCase();
     const found = apps.find((a) => a.name.toLowerCase() === want) ?? apps.find((a) => a.windows.some((w) => w.title.toLowerCase() === want)) ?? apps.find((a) => a.name.toLowerCase().includes(want) || a.windows.some((w) => w.title.toLowerCase().includes(want)));
     if (!found) throw new LiveError(`No running app is called "${app}". live_apps lists them; open one with live_apps open.`);
-    if (appBlackedOut(this.rules, found.name)) throw new LiveError(`${found.name} is blacked out: Fry never reads it.`);
+    if (this.hidden(found)) throw new LiveError(`${found.name} is blacked out: Fry never reads it.`);
     if (!this.allowed(found)) throw new LiveError(`${found.name} is not allowed in this live session. Ask the user to add it with /live apps.`);
     return found.name;
   }
@@ -380,22 +404,34 @@ export class LiveController {
       text = diff.length === 0 ? `${name}: no change since the last look.` : `${name}, changes since the last look:\n${diff.join("\n")}`;
     } else text = now.lines.join("\n");
     if (!opts.pixels) return { app: name, text };
-    const image = await this.frame(opts.imagesAllowed !== false, opts.pixels === "grid");
+    const image = await this.frame(name, opts.imagesAllowed !== false, opts.pixels === "grid");
     const grid = opts.pixels === "grid" ? " A grid is drawn every 100 px, labelled x,y." : "";
-    return { app: name, text: `${text}\n\nScreen image: ${image.width}×${image.height}; click_at takes coordinates in it.${grid}${image.painted ? ` ${image.painted} blacked-out window${image.painted === 1 ? " is" : "s are"} painted out.` : ""}`, image };
+    return { app: name, text: `${text}\n\nScreen image: ${image.width}×${image.height}; click_at takes coordinates in it.${grid}${image.painted ? ` ${image.painted} blacked-out ${this.mac ? "app or window" : "window"}${image.painted === 1 ? " is" : "s are"} ${this.mac ? "left out" : "painted out"}.` : ""}`, image };
   }
 
-  private async frame(imagesAllowed: boolean, grid = false): Promise<NonNullable<LookResult["image"]> & { painted: number }> {
+  private async frame(app: string, imagesAllowed: boolean, grid = false): Promise<NonNullable<LookResult["image"]> & { painted: number }> {
     if (!imagesAllowed) throw new LiveError("This model cannot see images. Work from the tree, or switch to a model that reads images.");
     const paint: number[][] = [];
+    const hidePids: number[] = [];
     if (!this.opts.pixelsDespiteBlackout) {
       const apps = await this.helper.apps();
-      const hidden = apps.filter((a) => (appBlackedOut(this.rules, a.name) && a.windows.length > 0) || a.windows.some((w) => titleBlackedOut(this.rules, w.title)));
-      if (hidden.length > 0) {
+      const hidden = apps.filter((a) => (this.hidden(a) && a.windows.length > 0) || a.windows.some((w) => titleBlackedOut(this.rules, w.title)));
+      if (this.mac) {
+        // macOS leaves an app's windows out of the image itself, wherever they are; a window
+        // hidden by its title is painted out.
+        for (const a of hidden) {
+          if (this.hidden(a)) hidePids.push(a.pid);
+          else for (const w of a.windows) {
+            if (!titleBlackedOut(this.rules, w.title) || w.minimized) continue;
+            if (!w.frame) throw new LiveError("A window matching a blackout rule is open, so Fry takes no screen image. Work from the tree, or ask the user to close it.");
+            paint.push([...w.frame]);
+          }
+        }
+      } else if (hidden.length > 0) {
         // With the overlay, Fry knows where those windows are and paints them out (§14.5).
         const wins = this.overlay ? (await this.helper.shell("Windows").catch(() => ({ windows: [] as ShellWindow[] }))).windows : [];
         for (const a of hidden) {
-          const whole = appBlackedOut(this.rules, a.name);
+          const whole = this.hidden(a);
           const theirs = wins.filter((w) => w.pid === a.pid && !w.minimized && (whole || titleBlackedOut(this.rules, w.title)));
           const expected = whole ? a.windows.length : a.windows.filter((w) => titleBlackedOut(this.rules, w.title)).length;
           if (theirs.length < expected) {
@@ -406,9 +442,9 @@ export class LiveController {
       }
     }
     await this.ensureInput();
-    const f = await this.helper.frame(1280, { ...(paint.length > 0 ? { paint } : {}), ...(grid ? { grid: true } : {}) });
+    const f = await this.helper.frame(1280, { ...(this.mac ? { app } : {}), ...(paint.length > 0 ? { paint } : {}), ...(hidePids.length > 0 ? { hidePids } : {}), ...(grid ? { grid: true } : {}) });
     this.lastFrame = { width: f.width, height: f.height, screenWidth: f.screenWidth, screenHeight: f.screenHeight };
-    return { data: f.png, mimeType: "image/png", width: f.width, height: f.height, painted: paint.length };
+    return { data: f.png, mimeType: "image/png", width: f.width, height: f.height, painted: paint.length + hidePids.length };
   }
 
   /** The element behind a reference, from the latest look at the app. */
@@ -539,6 +575,8 @@ export class LiveController {
 
   private async run(app: string, v: AppView, a: LiveAction): Promise<string> {
     const target = (el: Element) => ({ app, path: el.path, role: el.role, name: el.name });
+    // macOS puts the app in front before it types; keys go to whatever is.
+    const at = this.mac ? { app } : {};
     const label = (el: Element) => `${el.ref} ${el.role}${el.name ? ` "${el.name}"` : ""}`;
     switch (a.do) {
       case "click": {
@@ -550,8 +588,8 @@ export class LiveController {
       case "set": {
         const el = this.element$(v, a.ref);
         if (el.password) throw new LiveError("That is a password field: Fry does not type passwords. Ask the user to type it.");
-        await this.helper.act({ ...target(el), action: "set", text: a.text });
-        return `set ${label(el)} to ${JSON.stringify(a.text)}`;
+        const r = await this.helper.act({ ...target(el), action: "set", text: a.text });
+        return `set ${label(el)} to ${JSON.stringify(a.text)}${r.text !== undefined && r.text !== a.text ? `, which the app shows as ${JSON.stringify(r.text)}` : ""}`;
       }
       case "type": {
         if (a.ref) {
@@ -560,12 +598,12 @@ export class LiveController {
           await this.helper.act({ ...target(el), action: "focus" });
         }
         await this.ensureInput();
-        await this.helper.keys({ text: a.text });
+        await this.helper.keys({ text: a.text, ...at });
         return `typed ${JSON.stringify(a.text)}${a.ref ? ` into ${a.ref}` : ""}`;
       }
       case "key":
         await this.ensureInput();
-        await this.helper.keys({ combo: a.keys });
+        await this.helper.keys({ combo: a.keys, ...at });
         return `pressed ${a.keys}`;
       case "toggle": {
         const el = this.element$(v, a.ref);
@@ -579,8 +617,8 @@ export class LiveController {
       }
       case "scroll": {
         const el = this.element$(v, a.ref);
-        await this.helper.act({ ...target(el), action: "scroll" });
-        return `scrolled to ${label(el)}`;
+        const r = await this.helper.act({ ...target(el), action: "scroll" });
+        return r.changed === false ? `${label(el)} has nothing further to scroll` : `scrolled to ${label(el)}`;
       }
       case "focus": {
         const el = this.element$(v, a.ref);
@@ -599,7 +637,7 @@ export class LiveController {
         if (!f) throw new LiveError("click_at needs a screen image first: live_look with pixels.");
         await this.ensureInput();
         const scale = f.screenWidth / f.width;
-        await this.helper.pointer({ x: a.x * scale, y: a.y * scale, button: a.button ?? "left", ...(a.double ? { double: true } : {}) });
+        await this.helper.pointer({ x: a.x * scale, y: a.y * scale, button: a.button ?? "left", ...(a.double ? { double: true } : {}), ...at });
         return `clicked at ${a.x},${a.y}`;
       }
       case "wait": {
@@ -619,8 +657,9 @@ export class LiveController {
     const end = Date.now() + 10_000;
     while (Date.now() < end) {
       const apps = await this.helper.apps();
-      const found = apps.find((a) => a.windows.length > 0 && (a.name.toLowerCase().includes(name.toLowerCase()) || a.windows.some((w) => w.title.toLowerCase().includes(name.toLowerCase()) || w.title.toLowerCase().includes(r.name.toLowerCase()))));
+      const found = apps.find((a) => a.windows.length > 0 && (a.id === r.desktopId || a.name.toLowerCase().includes(name.toLowerCase()) || a.windows.some((w) => w.title.toLowerCase().includes(name.toLowerCase()) || w.title.toLowerCase().includes(r.name.toLowerCase()))));
       if (found) {
+        if (this.hidden(found)) throw new LiveError(`${found.name} is blacked out: Fry never reads it.`);
         if (!this.allowed(found) && this.opts.apps !== "all") this.opts.apps = [...this.opts.apps, found.name];
         return `Opened ${r.name}: its app is "${found.name}", window "${found.windows[0]!.title}".`;
       }
@@ -640,6 +679,10 @@ export class LiveController {
     const name = await this.resolveApp(app);
     const isActive = async () => (await this.helper.apps()).find((a) => a.name === name)?.windows.some((w) => w.active) === true;
     if (await isActive()) return `${name} is already in front.`;
+    if (this.mac && this.helper.activate) {
+      const { ok } = await this.helper.activate(name);
+      return ok ? `${name} is in front now.` : `Could not bring ${name} forward. Ask the user to click its window.`;
+    }
     // With the overlay, the window is raised directly (§14.2).
     if (this.overlay) {
       const app$ = (await this.helper.apps()).find((a) => a.name === name);

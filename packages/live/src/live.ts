@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, release } from "node:os";
 import { dirname, join } from "node:path";
 import type { AnyTool } from "@fry/core";
 import { LiveController, type LiveStatus } from "./controller.js";
 import { blackout } from "./gates.js";
 import { type HelperApi, overlayExtensionPath, startHelper } from "./helper.js";
+import { macHelperState, permissionHelp } from "./macos.js";
 import type { VoiceConfig } from "./voice.js";
 import { compileSchemas, type PrivateSession, pythonHasBindings, startPrivateSession } from "./private-session.js";
 import { liveTools } from "./tools.js";
@@ -18,7 +19,7 @@ export interface LiveConfig {
   blackout?: { apps?: string[]; titles?: string[] };
   /** Most actions in one live session; 300 when unset. */
   maxActions?: number;
-  /** How long the overlay shows each step before it happens, in ms (§14.2); 150 when unset. */
+  /** How long the overlay shows each step before it happens, in ms (§14.2); 150 when unset, 80 on macOS. */
   previewMs?: number;
   /** Voice (§14.3): mode, wake word, speech to text, spoken replies. */
   voice?: VoiceConfig;
@@ -37,6 +38,10 @@ export interface StartLiveOptions {
   onPause?(reason: string): void;
   /** A helper already running (tests). */
   helper?: HelperApi;
+  /** Whether Fry is working: only then does the user's own input take over. Always, when unset. */
+  working?(): boolean;
+  /** Said while something slow happens at the start, such as compiling the macOS driver. */
+  onProgress?(text: string): void;
   /** "talk" from the overlay. */
   onCommand?(command: string): void;
   /** An approval answered in the overlay's bar: the id is the tool call's. */
@@ -79,6 +84,15 @@ You can see and drive apps on the user's screen with live_apps, live_look and li
 - Password fields are never read or filled. Ask the user to type passwords themselves.
 - If the user takes over the mouse or keyboard, live control pauses and your turn ends. Wait for them.
 - After two batches that fail, look with pixels: true (when you can see images), ask the oracle, or ask the user.`;
+
+const MAC_PROMPT = `
+- This is a Mac. Shortcuts use cmd (cmd+s, cmd+w, cmd+q). A menu's items show once the menu is open: click its title in the menu bar, look, then click the item. Pop-up menus work the same way.
+- Long lists show only the rows in view: scroll the list itself for the next screenful, or use the app's search.`;
+
+/** The prompt for the computer Fry runs on. */
+export function livePrompt(platform: NodeJS.Platform = process.platform): string {
+  return platform === "darwin" ? LIVE_PROMPT + MAC_PROMPT : LIVE_PROMPT;
+}
 
 export function restoreTokenPath(dataDir: string): string {
   return join(dataDir, "live", "restore-token");
@@ -149,7 +163,13 @@ export function removeOverlay(env: NodeJS.ProcessEnv = process.env): boolean {
 
 /** Why live control cannot run on this desktop, or an empty list. */
 export function liveMissing(env: NodeJS.ProcessEnv = process.env): string[] {
-  if (process.platform !== "linux") return ["Fry Live runs on Linux (GNOME on Wayland) for now"];
+  if (process.platform === "darwin") {
+    // Darwin 23 is macOS 14.
+    if (Number(release().split(".")[0]) < 23) return ["macOS 14 or later"];
+    const state = macHelperState(env);
+    return state.path || state.build ? [] : ["its macOS driver, which is missing from this install"];
+  }
+  if (process.platform !== "linux") return ["macOS or Linux (GNOME on Wayland)"];
   const missing: string[] = [];
   if (!pythonHasBindings()) missing.push("python3 with gi, Atspi 2.0 and GdkPixbuf (on Debian or Ubuntu: python3-gi gir1.2-atspi-2.0)");
   if (!env.WAYLAND_DISPLAY && !env.DISPLAY) missing.push("a graphical session (no WAYLAND_DISPLAY)");
@@ -177,6 +197,7 @@ export async function startLive(opts: StartLiveOptions): Promise<FryLive> {
   if (opts.helper) {
     helper = opts.helper;
   } else if (opts.testSession) {
+    if (process.platform !== "linux") throw new Error("A private test session needs Linux with GNOME. On this computer live control uses your own desktop.");
     privateSession = await startPrivateSession({ extensions: [overlayExtensionPath()] });
     try {
       helper = await startHelper({ env: privateSession.env });
@@ -186,10 +207,16 @@ export async function startLive(opts: StartLiveOptions): Promise<FryLive> {
     }
   } else {
     const missing = liveMissing();
-    if (missing.length > 0) throw new Error(`Fry Live cannot run here: ${missing.join("; ")}.`);
-    helper = await startHelper({ env: process.env });
+    if (missing.length > 0) throw new Error(`Fry Live cannot run here: it needs ${missing.join("; ")}.`);
+    helper = await startHelper({ env: process.env, onBuild: () => opts.onProgress?.("Building Fry Live's macOS driver (once, about a minute)…") });
   }
   try {
+    if (process.platform === "darwin" && !opts.helper && helper.permissions) {
+      // macOS shows its own request; the switch is the user's to turn.
+      const allowed = await helper.permissions({ prompt: true });
+      const help = permissionHelp(allowed);
+      if (help) throw new Error(help);
+    }
     if ((await helper.locked()).locked) throw new Error("The screen is locked. Unlock it and try again.");
   } catch (error) {
     await helper.stop();
@@ -206,6 +233,7 @@ export async function startLive(opts: StartLiveOptions): Promise<FryLive> {
     ...(opts.onStatus ? { onStatus: opts.onStatus } : {}),
     ...(opts.onPause ? { onPause: opts.onPause } : {}),
     ...(opts.config?.previewMs !== undefined ? { previewMs: opts.config.previewMs } : {}),
+    ...(opts.working ? { working: opts.working } : {}),
     ...(opts.onCommand ? { onCommand: opts.onCommand } : {}),
     ...(opts.onAnswer ? { onAnswer: opts.onAnswer } : {}),
     ...(opts.extraStatus ? { extraStatus: opts.extraStatus } : {}),
@@ -231,7 +259,7 @@ export async function startLive(opts: StartLiveOptions): Promise<FryLive> {
     controller,
     helper,
     tools,
-    prompt: LIVE_PROMPT,
+    prompt: livePrompt(),
     ...(privateSession ? { privateSession } : {}),
     overlay: desk.overlay,
     takeover: desk.takeover,

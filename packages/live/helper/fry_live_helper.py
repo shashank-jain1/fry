@@ -595,6 +595,7 @@ class Helper:
         self.events = {}
         self.listener = None
         self.watching = False
+        self.polling = False
         self.last_idle = None
         self.trees = {}
         self.voice = None
@@ -781,10 +782,15 @@ class Helper:
         self.input = MutterInput(self.bus) if self.backend == "mutter" else PortalInput(self.bus)
         self.input.on_closed = lambda: send({"event": "input-ended"})
         res = self.input.start(p.get("restoreToken"))
+        self.start_watching()
+        return res
+
+    def start_watching(self):
         self.watching = True
         self.last_idle = None
-        GLib.timeout_add(50, self._poll_idle)
-        return res
+        if not self.polling:
+            self.polling = True
+            GLib.timeout_add(50, self._poll_idle)
 
     def m_keys(self, p):
         inp = self.need_input()
@@ -946,8 +952,12 @@ class Helper:
             return {"locked": False, "unknown": True}
 
     def m_watch(self, p):
-        self.watching = bool(p.get("on", True))
-        self.last_idle = None
+        # From the start of live control, not only once Fry injects input: pressing through
+        # accessibility leaves the idle time alone, so any reset then is the user (Phase 9 §5).
+        if p.get("on", True):
+            self.start_watching()
+        else:
+            self.watching = False
         return {"ok": True}
 
     def m_listen(self, p):
@@ -1016,17 +1026,17 @@ class Helper:
 
     def _poll_idle(self):
         """Takeover (Phase 8 §10): idle time reset by someone other than Fry means the user moved."""
-        if self.input is None or not self.input.started:
-            return False
         if not self.watching:
-            return True
+            self.polling = False
+            return False
         idle = self._idle_ms()
         if idle is None:
             return True
         prev = self.last_idle
         self.last_idle = idle
         if prev is not None and idle + 40 < prev:
-            since_ours = (time.monotonic() - self.input.last_injected) * 1000
+            ours = self.input.last_injected if self.input is not None else 0.0
+            since_ours = (time.monotonic() - ours) * 1000
             if since_ours > idle + 150:
                 send({"event": "user-input", "idleMs": idle})
         return True
