@@ -1,6 +1,6 @@
 # Hey Fry: talk to your computer
 
-Say **"Hey Fry"**. Light runs around the edge of your screen: Fry is listening. Say what you want, in your own words. Fry shows what it understood, does it with the apps on your computer, answers aloud, and goes back to sleep.
+Say **"Hey Fry"**. Light runs around the edge of your screen: Fry is listening. Say what you want, in your own words. Fry shows what it understood and does it with the apps on your computer. It speaks only to answer you, when something went wrong, or when it has to ask. Press **Esc** or say **"bye"** and it is gone.
 
 > *"Hey Fry, open my email and find the invoice from Ada."*
 > *"Hey Fry, set a timer for ten minutes."*
@@ -18,6 +18,8 @@ It works on macOS 14 or later, Windows 10 and 11, and Linux with GNOME on Waylan
 |---|---|
 | Which voice Fry has | You hear each one as you move to it. Or none: answers are then only shown |
 | How freely it may work | Automatic, Careful, Manual or Hands off: see [What it asks first](#what-it-asks-first) |
+| When it speaks | Only when it matters, or after everything |
+| How it understands you | On this computer, or with [Gemini Live](#gemini-live) |
 | What wakes it | "Hey Fry", "Hey Computer", a name of your own, or no name: then it listens only after the hotkey |
 | How it shows itself | Light around the whole screen, or a small orb |
 | What matters most | With Claude: fast and sure, fastest, or most thorough |
@@ -49,15 +51,44 @@ The first time, the system asks for what Fry needs:
 | Timers | "set a timer for ten minutes", "remind me in an hour to call mum", "how long is left", "cancel the timer" |
 | The computer | "how's the battery", "lock the screen" |
 | Your morning | "good morning": the time, the battery, your timers, and the scheduled jobs still to come today |
-| Itself | "what can you do", "stop", "never mind" |
+| Tabs, windows, pages | "close this tab", "new window", "minimize this", "scroll down", "zoom in", "full screen", "go back" |
+| Editing | "copy that", "paste it here", "undo", "select all", "save this" |
+| The screen, places, settings | "take a screenshot", "open my downloads", "open Bluetooth settings" |
+| Teaching it | "remember that my sister is called Meera", "when I say movie time, open Netflix", "forget everything you learned" |
+| Itself | "what can you do", "stop", "never mind", "bye" |
+
+It also understands these when a word was misheard, as in "clothes this tab". Tabs, editing and the screen need the same permission as using your apps.
 
 Several in one sentence work too: "open Spotify and turn the volume up".
 
 **Everything else goes to the model.** It can see and use all your apps, run commands, read and write files, look things up on the web, use your [MCP servers](extending.md), and remember what you tell it. That memory is the same one [Fry has everywhere](assistant.md).
 
-After an answer Fry listens for 8 more seconds, so you can go on without its name. While it works you can talk over it: *"Hey Fry, no, the other folder"* corrects it, and *"Hey Fry, stop"* ends it.
+Afterwards Fry listens for 8 more seconds, so you can give the next command without its name. If it has a question that can wait, it asks it when you pause.
+
+**You always come first.** Speak while Fry is speaking, and it stops and listens. While it works, *"Hey Fry, no, the other folder"* corrects it. **Esc**, *"stop"* and *"bye"* end whatever it does. While the light is on, Esc is Fry's and does not reach your apps. On Linux, Esc needs the newest overlay: run `fry live --install-overlay` again, then log out and in.
 
 When something is unclear, Fry asks you aloud, with at most three choices. Say one of them, "the second one", something else, or "you decide".
+
+## Gemini Live
+
+By default Fry turns your speech into text on your computer. With Google's Gemini Live, a model hears your voice itself: it understands unclear speech and other languages better, and answers in a natural voice.
+
+1. Get a free key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+2. Run `fry auth set gemini` and paste it there.
+3. Run `fry hey setup` and choose **Gemini Live**.
+
+**What you should know first:**
+
+- From Fry's name until the light goes out, what the microphone hears goes to Google. On the free plan Google may use it to improve its products, and people there may listen to it. Say nothing private. You must be 18 or older.
+- Fry's name, and your yes or no when Fry asks something, are always understood on your computer.
+- The free plan has limits, which Google can change. When it cannot be used, Fry understands you on your computer instead.
+- Bigger tasks are still done by the model you chose for Fry, with the same questions first.
+
+## What it learns
+
+Fry learns from what you say to it: words it mishears ("No, I said open Slack"), what you mean by your own phrases, what you ask it to remember, and which apps you use most. It never learns from your screen, your files, or talk that was not for it, and it keeps nothing that looks like a password, a PIN or a card number.
+
+It is all in one file on your computer. `fry hey learned` shows it, `fry hey forget 3` removes the third line, `fry hey forget all` everything.
 
 ## What it asks first
 
@@ -108,7 +139,7 @@ On macOS and Windows the hotkey works while Hey Fry runs. On GNOME it also start
 ## What it hears
 
 - **Nothing you say while Fry sleeps leaves your computer.** To hear its name Fry turns speech into text here, on your computer, and throws away what was not for it. It is not saved, logged or shown.
-- After its name, your words go to the model you chose, as if you had typed them.
+- After its name, your words go to the model you chose, as if you had typed them. With [Gemini Live](#gemini-live) your voice goes to Google, from its name until the light goes out.
 - Audio stays in memory and is never written to disk.
 - If you only set up speech to text on the internet (OpenAI, Groq), Fry does not listen for its name at all. Press the hotkey, then speak.
 - When the screen locks, the task in progress stops.
@@ -127,6 +158,8 @@ In `~/.config/fry/config.json`:
     "names": ["friday", "jarvis"],
     "look": "glow",
     "speak": true,
+    "replies": "needed",
+    "engine": "local",
     "followUpSeconds": 8,
     "model": "sonnet",
     "apps": "all"
@@ -143,6 +176,10 @@ In `~/.config/fry/config.json`:
 | `look` | `"glow"`: light around the screen. `"orb"`: a small orb |
 | `names` | What it answers to. `["fry"]` when unset. Two syllables or more are heard best. A weekday such as "Friday" only counts after "hey" |
 | `speak` | `false`: answers are shown, not spoken |
+| `replies` | `"needed"`: it speaks only when it matters. `"always"`: it also says what it did |
+| `engine` | `"local"`: it understands you on this computer. `"gemini"`: with [Gemini Live](#gemini-live) |
+| `gemini` | `{ "voice": "Kore", "model": "gemini-4-live" }`: Gemini's voice (also Puck, Charon, Aoede, Fenrir, Leda, Orus, Zephyr) and model |
+| `learn` | `false`: it learns nothing |
 | `followUpSeconds` | How long it listens on after an answer; `0` for not at all |
 | `model` | The model it uses, when it should not be Fry's usual one |
 | `apps` | `"all"`, or a list such as `["firefox", "files"]` |
@@ -152,6 +189,9 @@ Another language: download whisper's `ggml-base.bin` instead of the English mode
 ## If something is wrong
 
 - **It does not wake up.** `fry hey test` listens for 20 seconds and shows how loud your microphone is and what Fry makes of your words, then says what to change. If it hears you but not its name, another name may work better: `fry hey setup` changes it. `fry hey status` says whether it runs and what it hears with. Its log is `~/.local/share/fry/assistant/hey.log` (started from the icon on a Mac: `~/Library/Logs/hey-fry.log`).
+- **It stops in the middle of a sentence by itself.** It takes its own voice for yours. Turn the speakers down a little, or use headphones.
+- **It does not stop when you speak over it.** Speak louder than it does, or press Esc.
+- **It understood something wrong.** Say "No, I said…" with the right words: it remembers. [Gemini Live](#gemini-live) understands unclear speech better.
 - **It is slow to answer.** The time goes to the model. `fry hey setup` offers faster ones.
 - **The microphone was unplugged.** Fry says so, and listens again when it is back.
 - **It cannot use an app on Windows that runs as administrator.** Windows does not let ordinary programs do that. Do that step yourself.

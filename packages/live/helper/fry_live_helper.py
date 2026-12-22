@@ -58,7 +58,7 @@ STATES = {
 KEYSYMS = {
     "return": 0xFF0D, "enter": 0xFF0D, "tab": 0xFF09, "escape": 0xFF1B, "esc": 0xFF1B, "backspace": 0xFF08,
     "delete": 0xFFFF, "home": 0xFF50, "left": 0xFF51, "up": 0xFF52, "right": 0xFF53, "down": 0xFF54,
-    "pageup": 0xFF55, "pagedown": 0xFF56, "end": 0xFF57, "insert": 0xFF63, "space": 0x20, "menu": 0xFF67,
+    "pageup": 0xFF55, "pagedown": 0xFF56, "end": 0xFF57, "insert": 0xFF63, "printscreen": 0xFF61, "plus": 0x2B, "minus": 0x2D, "space": 0x20, "menu": 0xFF67,
     "ctrl": 0xFFE3, "control": 0xFFE3, "shift": 0xFFE1, "alt": 0xFFE9, "super": 0xFFEB, "meta": 0xFFEB,
 }
 for _n in range(1, 13):
@@ -453,6 +453,8 @@ def char_keysym(ch):
 # ── voice (§14.3) ──────────────────────────────────────────────────
 
 RATE = 16000
+# 40 ms of sound, in bytes.
+PIECE = RATE * 2 * 40 // 1000
 
 
 class Voice:
@@ -497,7 +499,11 @@ class Voice:
         self.utterance = None
         self.started_at = 0.0
         self.end_timer = None
+        self.voiced = False
         self.muted = False
+        # Sound for a listener elsewhere, in pieces of 40 ms.
+        self.streaming = False
+        self.piece = bytearray()
         self.pipeline.get_by_name("sink").connect("new-sample", self._sample)
         bus = self.pipeline.get_bus()
         bus.add_signal_watch()
@@ -514,11 +520,17 @@ class Voice:
         data = bytes(info.data)
         buf.unmap(info)
         with self.lock:
+            if self.streaming:
+                self.piece += data
+                if len(self.piece) >= PIECE:
+                    self._piece()
+            self.ring += data
+            # While Fry speaks more is kept: somebody may speak over it, and is noticed a little later.
+            keep = RATE * 2 if self.muted else self.preroll
+            if len(self.ring) > keep:
+                del self.ring[: len(self.ring) - keep]
             if self.muted:
                 return self.Gst.FlowReturn.OK
-            self.ring += data
-            if len(self.ring) > self.preroll:
-                del self.ring[: len(self.ring) - self.preroll]
             if self.utterance is not None:
                 self.utterance += data
                 if not self.partial_sent and len(self.utterance) >= RATE * 2 * self.partial_ms / 1000:
@@ -528,10 +540,27 @@ class Voice:
                     GLib.idle_add(self._finish)
         return self.Gst.FlowReturn.OK
 
+    def _piece(self):
+        send({"event": "sound", "pcm": base64.b64encode(bytes(self.piece)).decode()})
+        self.piece.clear()
+
+    def stream(self, on, back_ms):
+        with self.lock:
+            if on and not self.streaming:
+                # What is being said now, from its start; else a little of what was heard before.
+                back = int(RATE * back_ms / 1000) * 2
+                before = self.utterance if self.utterance is not None else self.ring[len(self.ring) - min(back, len(self.ring)) :]
+                self.piece = bytearray(before)
+                if self.piece:
+                    self._piece()
+            self.streaming = on
+
     def _message(self, _bus, msg):
         Gst = self.Gst
         if msg.type == Gst.MessageType.ELEMENT:
             st = msg.get_structure()
+            if st and st.get_name() == "voice-activity":
+                self.voiced = bool(st.get_value("stream-has-voice"))
             if st and st.get_name() == "voice-activity" and not self.muted:
                 if st.get_value("stream-has-voice"):
                     self._voice()
@@ -586,14 +615,78 @@ class Voice:
             w.writeframes(bytes(data))
         return base64.b64encode(out.getvalue()).decode()
 
-    def mute(self, on):
+    def mute(self, on, keep_ms=0):
         with self.lock:
             self.muted = on
-            self.ring.clear()
+            keep = int(RATE * keep_ms / 1000) * 2
+            if on or not keep:
+                self.ring.clear()
             if on:
                 self.utterance = None
+            elif keep:
+                # The user is speaking over Fry already.
+                self.utterance = bytearray(self.ring[-keep:])
+                self.started_at = time.monotonic()
+                self.partial_sent = True
+                send({"event": "speech-start"})
+        if not on and keep_ms:
+            # The detector tells only changes: when they have finished by now, it says nothing more.
+            GLib.idle_add(self._until_quiet)
+
+    def _until_quiet(self):
+        if self.utterance is not None and self.end_timer is None and not self.voiced:
+            self.end_timer = GLib.timeout_add(self.end_ms, self._finish)
+        return False
 
     def stop(self):
+        self.pipeline.set_state(self.Gst.State.NULL)
+
+
+class Player:
+    """Plays what it is given, one piece after another, until it is told to stop."""
+
+    def __init__(self, rate):
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+
+        self.Gst = Gst
+        Gst.init(None)
+        self.rate = rate
+        # Tests play into nothing, in the time it would take.
+        sink = os.environ.get("FRY_LIVE_SINK") or "autoaudiosink"
+        self.pipeline = Gst.parse_launch(f"appsrc name=in format=time is-live=true do-timestamp=false caps=audio/x-raw,format=S16LE,rate={rate},channels=1,layout=interleaved ! audioconvert ! audioresample ! {sink}")
+        self.src = self.pipeline.get_by_name("in")
+        self.at = 0
+        self.timer = None
+        if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise Fail("Sound could not be played.")
+        self.started = time.monotonic()
+
+    def _now(self):
+        clock, base = self.pipeline.get_clock(), self.pipeline.get_base_time()
+        return max(0, clock.get_time() - base) if clock and base else int((time.monotonic() - self.started) * 1e9)
+
+    def play(self, data):
+        # After a pause the next piece begins now, not in the past.
+        begin = max(self.at, self._now() + 30_000_000)
+        length = len(data) // 2 * 1_000_000_000 // self.rate
+        buf = self.Gst.Buffer.new_wrapped(data)
+        buf.pts, buf.duration = begin, length
+        self.at = begin + length
+        self.src.emit("push-buffer", buf)
+        if self.timer is not None:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(max(1, (self.at - self._now()) // 1_000_000 + 20), self._played)
+
+    def _played(self):
+        self.timer = None
+        send({"event": "played"})
+        return False
+
+    def stop(self):
+        if self.timer is not None:
+            GLib.source_remove(self.timer)
+            self.timer = None
         self.pipeline.set_state(self.Gst.State.NULL)
 
 
@@ -614,6 +707,7 @@ class Helper:
         self.last_idle = None
         self.trees = {}
         self.voice = None
+        self.player = None
         # Commands and answers from the overlay extension, whenever it is there.
         for signal in ("Command", "Answer"):
             self.bus.signal_subscribe(SHELL_NAME, SHELL_NAME, signal, SHELL_PATH, None, Gio.DBusSignalFlags.NONE, self._on_shell, None)
@@ -988,13 +1082,37 @@ class Helper:
         return {"ok": True}
 
     def m_mute(self, p):
-        if self.voice is not None:
-            self.voice.mute(bool(p.get("on", True)))
+        if self.voice:
+            self.voice.mute(bool(p.get("on", True)), int(p.get("keepMs", 0)))
+        return {"ok": True}
+
+    def m_stream(self, p):
+        if self.voice is None:
+            raise Fail("Fry is not listening.")
+        self.voice.stream(bool(p.get("on", True)), int(p.get("backMs", 0)))
+        return {"ok": True}
+
+    def m_play(self, p):
+        rate = int(p["rate"])
+        if self.player is not None and self.player.rate != rate:
+            self.player.stop()
+            self.player = None
+        if self.player is None:
+            self.player = Player(rate)
+        self.player.play(base64.b64decode(p["pcm"]))
+        return {"ok": True}
+
+    def m_hush(self, _p):
+        if self.player is not None:
+            self.player.stop()
+            self.player = None
         return {"ok": True}
 
     def m_stop(self, _p):
         if self.voice is not None:
             self.voice.stop()
+        if self.player is not None:
+            self.player.stop()
         if self.input:
             self.input.stop()
         GLib.idle_add(lambda: loop.quit())

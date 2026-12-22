@@ -135,7 +135,7 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
       { text: "It's sent." },
     );
     const log = new EventLog(":memory:");
-    const states: { state: AssistantState; at: number }[] = [];
+    const states: { state: AssistantState; text?: string; at: number }[] = [];
     const said: { text: string; at: number }[] = [];
     const assistant = new Assistant({
       config: { followUpSeconds: 1 },
@@ -154,13 +154,13 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
       },
       notify: () => {},
       log: (l) => console.log(l),
-      onState: (state) => void states.push({ state, at: Date.now() }),
+      onState: (state, text) => void states.push({ state, ...(text ? { text } : {}), at: Date.now() }),
     });
     const orbs = new Set<string>();
     const t0 = Date.now();
     await assistant.start();
     try {
-      for (const end = Date.now() + 40_000; Date.now() < end && !said.some((s) => s.text === "It's sent."); ) {
+      for (const end = Date.now() + 40_000; Date.now() < end && !states.some((s) => s.text === "It's sent."); ) {
         const { orb } = JSON.parse((await helper.shell("Marks")).result as string) as { orb: { state: string; frames: number } | null };
         if (orb && !orbs.has(orb.state)) {
           orbs.add(orb.state);
@@ -168,7 +168,9 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
         }
         await wait(200);
       }
-      expect(said.map((s) => s.text)).toEqual([expect.stringMatching(/^It's \d+:\d\d [AP]M\.$/), expect.stringMatching(/"Send".*it sends or publishes something\. Shall I\?$/), "It's sent."]);
+      expect(said.map((s) => s.text)).toEqual([expect.stringMatching(/^It's \d+:\d\d [AP]M\.$/), expect.stringMatching(/"Send".*it sends or publishes something\. Shall I\?$/)]);
+      // An order that was carried out is shown, not said.
+      expect(states.map((s) => s.text)).toContain("It's sent.");
       expect(printed).toMatch(/Sent: Porto agree=false/);
       expect(states[0]!.state).toBe("listening");
       expect(states[0]!.at).toBeGreaterThan(t0 + PHRASES[1]!.at * 1000);

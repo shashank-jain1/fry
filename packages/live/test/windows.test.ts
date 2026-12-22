@@ -283,6 +283,22 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
     expect(await orb()).toBeNull();
   });
 
+  it("sends the assistant away with Escape, and gives the key back", async () => {
+    const pressed = async (state: Record<string, unknown>) => {
+      await helper.shell("Orb", [JSON.stringify(state)]);
+      await wait(300);
+      events.length = 0;
+      await helper.keys({ combo: "Escape" });
+      await wait(400);
+      return events.filter((e) => e.event === "shell-command").map((e) => (e as { command: string }).command);
+    };
+    expect(await pressed({ state: "listening", look: "glow" })).toEqual(["dismiss"]);
+    // Fry's own Escape is for the app it works in.
+    expect(await pressed({ state: "working", look: "glow", esc: false })).toEqual([]);
+    expect(await pressed({ state: "speaking", look: "glow" })).toEqual(["dismiss"]);
+    expect(await pressed({ state: "asleep", look: "glow" })).toEqual([]);
+  });
+
   it("tells the user's input from its own", async () => {
     await helper.watch(true);
     await wait(300);
@@ -377,8 +393,12 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
     sayToFile(wav, '<break time="700ms"/>Fry, open the settings.<break time="1200ms"/>Yes.<break time="900ms"/>');
     events.length = 0;
     await helper.listen({ source: `file:${wav}`, partialMs: 700 });
+    await helper.stream!(true);
     await waitFor(() => events.some((e) => e.event === "listen-ended"), "the end of the recording", 15_000);
     await helper.unlisten();
+    const streamed = events.reduce((n, e) => n + (e.event === "sound" ? Buffer.from(e.pcm, "base64").length : 0), 0) / 32_000;
+    console.log("streamed:", streamed, "s");
+    expect(streamed).toBeGreaterThan(2);
     const kinds = events.filter((e) => e.event.startsWith("speech")).map((e) => (e.event === "speech-end" ? `${e.event} ${e.ms}` : e.event));
     console.log("speech:", kinds.join(", "));
     expect(kinds.filter((k) => k.startsWith("speech-end"))).toHaveLength(2);
@@ -396,5 +416,31 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
     const mic = await helper.listen({}).then(() => "a microphone", (e: Error) => e.message);
     console.log("listen:", mic);
     await helper.unlisten();
+  });
+
+  it("plays sound piece after piece, says when it is over, and is silent when told", async () => {
+    // Quiet enough not to matter. GitHub's machines may have nothing to play it on.
+    const piece = Buffer.alloc(9600).toString("base64");
+    events.length = 0;
+    const can = await helper.play!(piece, 24_000).then(() => true, (e: Error) => (console.log("play:", e.message), false));
+    if (!can) return;
+    await helper.play!(piece, 24_000);
+    const played = () => events.filter((e) => e.event === "played").length;
+    await waitFor(() => played() > 0, "the end of it", 5000);
+    await wait(300);
+    const before = played();
+    await helper.play!(Buffer.alloc(24_000 * 4).toString("base64"), 24_000);
+    await helper.hush!();
+    await wait(300);
+    expect(played()).toBe(before);
+  });
+
+  it("makes its words into sound", async () => {
+    const { pcm, rate } = await helper.synth!("Hello there.");
+    expect(rate).toBe(24_000);
+    // More than half a second of it, and not silence.
+    const sound = Buffer.from(pcm, "base64");
+    expect(sound.length).toBeGreaterThan(24_000);
+    expect(sound.some((b) => b !== 0)).toBe(true);
   });
 });

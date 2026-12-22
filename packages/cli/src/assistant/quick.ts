@@ -1,5 +1,6 @@
 import { normalizeSpeech } from "@fry/live";
 import type { MediaKey } from "./system.js";
+import { findTask } from "./tasks.js";
 
 /**
  * Commands understood without a model (Phase 10 §5). A rule must match the whole sentence, so
@@ -11,7 +12,14 @@ export type Quick =
   | { do: "media"; key: MediaKey }
   | { do: "open"; what: string }
   | { do: "search"; query: string }
-  | { do: "timer"; ms: number; about?: string };
+  | { do: "timer"; ms: number; about?: string }
+  /** One of tasks.ts, by its id. */
+  | { do: "task"; task: string }
+  /** A web address the model opened before for the same words. */
+  | { do: "url"; url: string }
+  | { do: "remember"; what: string }
+  | { do: "teach"; said: string; means: string }
+  | { do: "learned" | "forget-all" };
 
 const NUMBERS: Record<string, number> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20, thirty: 30, forty: 40, "forty five": 45, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90, hundred: 100, "a hundred": 100, "one hundred": 100 };
 const NUMBER = `\\d+|${Object.keys(NUMBERS).sort((a, b) => b.length - a.length).join("|")}`;
@@ -32,6 +40,7 @@ const POLITE = /^(?:please |can you |could you |would you |will you |i want you 
 /** "Open Spotify and turn the volume up": each part must be one, else the model gets the whole. */
 export function quickCommands(text: string): Quick[] | undefined {
   const whole = quickCommand(text);
+  // "Remember that..." and "when I say..." take the rest of the sentence, whatever is in it.
   if (whole) return [whole];
   const parts = text.split(/\s*(?:,\s*(?:and\s+)?(?:then\s+)?|;\s*|\s+and\s+(?:then\s+)?|\s+then\s+)/i).filter((p) => p.trim());
   if (parts.length < 2 || parts.length > 4) return undefined;
@@ -39,7 +48,7 @@ export function quickCommands(text: string): Quick[] | undefined {
   const all: Quick[] = [];
   for (const part of parts) {
     const q = quickCommand(part) ?? (all.at(-1)?.do === "open" ? quickCommand(`open ${part}`) : undefined);
-    if (!q || q.do === "sleep" || q.do === "briefing" || q.do === "help") return undefined;
+    if (!q || ["sleep", "briefing", "help", "learned", "forget-all", "teach", "remember"].includes(q.do)) return undefined;
     all.push(q);
   }
   return all;
@@ -81,6 +90,12 @@ export function quickCommand(text: string): Quick | undefined {
   if ((m = new RegExp(`^remind me (?:to|about|that) (.+) in (${LENGTH})$`).exec(s))) return { do: "timer", ms: length(m[2]!), about: m[1]! };
 
   if ((m = /^(?:search|google|look up|search (?:the web|online|google|the internet))(?: for)? (.+)$/.exec(s))) return { do: "search", query: m[1]! };
+  if (/^(?:what (?:have you learned|do you know|do you remember) about me|what have you learned)$/.test(s)) return { do: "learned" };
+  if (/^forget everything (?:you (?:have )?learned|about me)$/.test(s)) return { do: "forget-all" };
+  if ((m = /^(?:when|whenever|if) i say (.+?),? (?:then |you should |i mean |i want you to |that means |it means )?((?:open|play|turn|set|go|search|start|launch|show|close|mute|pause|make|create|write|find|take|lock|put|switch|stop|remind|google|look)\b.+)$/.exec(s))) return { do: "teach", said: m[1]!, means: m[2]! };
+  if ((m = /^remember (?:that )?(?!to )(.{4,})$/.exec(s))) return { do: "remember", what: text.replace(/^[\s\S]*?\bremember\s+(?:that\s+)?/i, "").trim() };
+  const task = findTask(s);
+  if (task) return { do: "task", task: task.id };
   // One thing with a short name. "open firefox and find me a flight" needs a model.
   if ((m = /^(?:open|launch|start|open up|bring up|go to)(?: the| my)? (.+?)(?: app| application| website)?$/.exec(s)) && m[1]!.split(" ").length <= 3 && !/\b(?:and|then|file|folder|document|email|tab|window|with|in|on|a|new)\b/.test(m[1]!)) return { do: "open", what: m[1]! };
   return undefined;

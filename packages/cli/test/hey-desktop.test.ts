@@ -64,7 +64,7 @@ describe.skipIf(skip)("Hey Fry in a private GNOME session", () => {
       { text: "It's sent." },
     );
     const log = new EventLog(":memory:");
-    const states: { state: AssistantState; at: number }[] = [];
+    const states: { state: AssistantState; text?: string; at: number }[] = [];
     const said: { text: string; at: number }[] = [];
     const assistant = new Assistant({
       config: { followUpSeconds: 1 },
@@ -83,14 +83,16 @@ describe.skipIf(skip)("Hey Fry in a private GNOME session", () => {
       },
       notify: () => {},
       log: (l) => console.log(l),
-      onState: (state) => void states.push({ state, at: Date.now() }),
+      onState: (state, text) => void states.push({ state, ...(text ? { text } : {}), at: Date.now() }),
     });
     const t0 = Date.now();
     await assistant.start();
     const since = (i: number, edge: "start" | "end") => t0 + made.phrases[i]![edge] * 1000;
     try {
-      for (let i = 0; i < 280 && !said.some((s) => s.text === "It's sent."); i++) await new Promise((r) => setTimeout(r, 100));
-      expect(said.map((s) => s.text)).toEqual([expect.stringMatching(/^It's \d+:\d\d [AP]M\.$/), expect.stringMatching(/"Send".*it sends or publishes something\. Shall I\?$/), "It's sent."]);
+      for (let i = 0; i < 280 && !states.some((s) => s.text === "It's sent."); i++) await new Promise((r) => setTimeout(r, 100));
+      expect(said.map((s) => s.text)).toEqual([expect.stringMatching(/^It's \d+:\d\d [AP]M\.$/), expect.stringMatching(/"Send".*it sends or publishes something\. Shall I\?$/)]);
+      // An order that was carried out is shown, not said.
+      expect(states.map((s) => s.text)).toContain("It's sent.");
       expect(sent.trim()).toBe("Sent: Porto agree=False");
       // Nothing at all while others talked.
       const first = states[0]!;

@@ -14,6 +14,7 @@ let work = DispatchQueue(label: "work", qos: .userInitiated)
 let side = DispatchQueue(label: "side", qos: .userInitiated, attributes: .concurrent)
 let voiceQueue = DispatchQueue(label: "listen", qos: .userInitiated)
 var voice: Voice?
+var player: Player?
 
 func needsAccessibility() throws {
   if !AXIsProcessTrusted() { throw Fail("Fry needs Accessibility permission: System Settings › Privacy & Security › Accessibility, then turn on \(hostName() ?? "your terminal").") }
@@ -21,6 +22,7 @@ func needsAccessibility() throws {
 
 func cleanUp() {
   voice?.stop()
+  player?.stop()
   waking.undo()
 }
 
@@ -48,7 +50,23 @@ func handle(_ method: String, _ p: JSON) throws -> JSON {
     voice = nil
     return ["ok": true]
   case "mute":
-    voice?.mute(p.bool("on") ?? true)
+    voice?.mute(p.bool("on") ?? true, keepMs: p.int("keepMs") ?? 0)
+    return ["ok": true]
+  case "stream":
+    guard let voice else { throw Fail("Fry is not listening.") }
+    voice.stream(p.bool("on") ?? true, backMs: p.int("backMs") ?? 0)
+    return ["ok": true]
+  case "play":
+    let rate = p.int("rate") ?? 24000
+    guard let sound = Data(base64Encoded: p.string("pcm") ?? "") else { throw Fail("The sound could not be read.") }
+    if player?.rate != rate {
+      player?.stop()
+      player = try Player(rate: rate)
+    }
+    try player?.play(sound)
+    return ["ok": true]
+  case "hush":
+    player?.stop()
     return ["ok": true]
   case "open_app": return try openApp(p.string("name") ?? "")
   default: break
@@ -105,7 +123,7 @@ func dispatch(_ line: String) {
       do { send(["id": id, "result": try overlay.call(p.string("method") ?? "", p["args"] as? [Any] ?? [])]) }
       catch { send(["id": id, "error": (error as? Fail)?.message ?? error.localizedDescription]) }
     }
-  case "listen", "unlisten", "mute": voiceQueue.async { answer(id, method, p) }
+  case "listen", "unlisten", "mute", "stream", "play", "hush": voiceQueue.async { answer(id, method, p) }
   case "hello", "permissions", "takeover", "watch", "locked", "apps", "open_app": side.async { answer(id, method, p) }
   default: work.async { answer(id, method, p) }
   }

@@ -287,9 +287,22 @@ final class Overlay: NSObject {
     InstallEventHandler(GetEventDispatcherTarget(), { _, event, _ in
       var id = EventHotKeyID()
       GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-      overlay.command(["toggle", "stop", "talk"][Int(min(id.id, 2))])
+      overlay.command(["toggle", "stop", "talk", "dismiss"][Int(min(id.id, 3))])
       return noErr
     }, 1, &kind, nil, nil)
+  }
+
+  private var escapeKey: EventHotKeyRef?
+
+  /// While the assistant is there, Escape sends it away; the apps do not get the key then.
+  private func escape(_ on: Bool) {
+    if on == (escapeKey != nil) { return }
+    if let key = escapeKey {
+      UnregisterEventHotKey(key)
+      escapeKey = nil
+    } else {
+      RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: 0x4652_594C, id: 3), GetEventDispatcherTarget(), 0, &escapeKey)
+    }
   }
 
   fileprivate func command(_ c: String) {
@@ -359,6 +372,7 @@ final class Overlay: NSObject {
       refresh()
     case "Orb":
       let s = object(args.first) as? JSON ?? [:]
+      escape((s.string("state") ?? "asleep") != "asleep" && s.bool("esc") != false)
       let wanted = s.string("look") ?? "orb"
       if orb == nil || look != wanted {
         orb?.show("asleep", nil, hidden: true)

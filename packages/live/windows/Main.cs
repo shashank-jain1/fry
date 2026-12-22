@@ -26,6 +26,7 @@ static class Driver {
   static readonly Hands hands = new Hands();
   static Worker work, listen, side;
   static Voice voice;
+  static Player player;
 
   [STAThread]
   static int Main(string[] args) {
@@ -64,6 +65,7 @@ static class Driver {
 
   static void Leave() {
     if (voice != null) voice.Stop();
+    if (player != null) player.Stop();
     Mouth.Hush();
     try { Ui.Do(delegate { Ui.Overlay.Call("Clear", new List<object>()); }); } catch (Exception) { }
     Environment.Exit(0);
@@ -90,8 +92,8 @@ static class Driver {
     switch (method) {
       case "stop": Wire.Send(new Json { { "id", id }, { "result", new Json { { "ok", true } } } }); Leave(); return;
       case "shell": side.Add(delegate { Answer(id, method, p); }); return;
-      case "listen": case "unlisten": case "mute": case "say": case "hush": listen.Add(delegate { Answer(id, method, p); }); return;
-      case "hello": case "takeover": case "watch": case "locked": case "apps": case "open_app": ThreadPool.QueueUserWorkItem(delegate { Answer(id, method, p); }); return;
+      case "listen": case "unlisten": case "mute": case "stream": case "play": case "say": case "hush": listen.Add(delegate { Answer(id, method, p); }); return;
+      case "hello": case "takeover": case "watch": case "locked": case "apps": case "open_app": case "synth": ThreadPool.QueueUserWorkItem(delegate { Answer(id, method, p); }); return;
       default: work.Add(delegate { Answer(id, method, p); }); return;
     }
   }
@@ -120,8 +122,17 @@ static class Driver {
       case "start_input": Ui.Do(delegate { Input.StartWatching(); }); return new Json();
       case "listen": if (voice != null) voice.Stop(); voice = null; voice = new Voice(p); return ok;
       case "unlisten": if (voice != null) voice.Stop(); voice = null; return ok;
-      case "mute": if (voice != null) voice.Mute(p.Bool("on") != false); return ok;
-      case "hush": Mouth.Hush(); return ok;
+      case "mute": if (voice != null) voice.Mute(p.Bool("on") != false, p.Int("keepMs", 0)); return ok;
+      case "stream": if (voice == null) throw new Fail("Fry is not listening."); voice.Stream(p.Bool("on") != false, p.Int("backMs", 0)); return ok;
+      case "play": {
+        int rate = p.Int("rate", 24000);
+        if (player != null && player.Rate != rate) { player.Stop(); player = null; }
+        if (player == null) player = new Player(rate);
+        player.Play(Convert.FromBase64String(p.Str("pcm", "")));
+        return ok;
+      }
+      case "synth": return new Json { { "pcm", Convert.ToBase64String(Mouth.Make(p.Str("text", ""), p.Str("voice"), p.Int("rate", 1), 24000)) }, { "rate", 24000 } };
+      case "hush": Mouth.Hush(); if (player != null) player.Stop(); player = null; return ok;
       case "open_app": return Apps.Open(p.Str("name", ""));
       case "apps": return Apps.List();
       case "shell": { object r = null; Ui.Do(delegate { r = Ui.Overlay.Call(p.Str("method", ""), p.List("args")); }); return new Json { { "result", r } }; }

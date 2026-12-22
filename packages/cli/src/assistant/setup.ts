@@ -34,6 +34,8 @@ export interface SetupHost {
   local: boolean;
   /** Whether starting at login is offered. */
   login: boolean;
+  /** Whether there is a Gemini key; undefined where Gemini Live cannot be used. */
+  gemini?: boolean;
 }
 
 export interface SetupAnswers {
@@ -107,6 +109,32 @@ export async function askSetup(host: SetupHost): Promise<SetupAnswers | undefine
     if (!sure) level = "risky";
   }
   next.ask = level;
+
+  // ── how much it says ──
+  if (next.speak !== false) {
+    const replies: Choice<"needed" | "always">[] = [
+      { label: "Only when it matters", hint: "answers, problems and questions; what you order is just done", value: "needed" },
+      { label: "After everything", hint: "it also says what it did", value: "always" },
+    ];
+    const much = await ask.choose("When should it speak?", replies, { at: at(replies, config.replies ?? "needed") });
+    if (much === undefined) return undefined;
+    next.replies = much;
+  }
+
+  // ── who understands ──
+  if (host.local && host.gemini !== undefined) {
+    const engines: Choice<"local" | "gemini">[] = [
+      { label: "On this computer", hint: "nothing you say leaves it", value: "local" },
+      { label: "Gemini Live", hint: `understands better, answers in a natural voice${host.gemini ? "" : "; needs a free key"}`, value: "gemini" },
+    ];
+    const engine = await ask.choose("How should Fry understand you?", engines, {
+      at: at(engines, config.engine ?? "local"),
+      note: "Fry's name is always listened for on this computer. With Gemini Live, what the microphone hears from its name until the light goes out is sent to Google. On Google's free plan people there may listen to it and it may be used to improve their products, so say nothing private; you must be 18 or older.",
+    });
+    if (engine === undefined) return undefined;
+    next.engine = engine;
+    if (engine === "gemini" && !host.gemini) host.print("Get a free key at aistudio.google.com/apikey, then run `fry auth set gemini` and paste it there. Until then Fry understands you on this computer.\n");
+  }
 
   // ── when it listens ──
   delete next.listen;

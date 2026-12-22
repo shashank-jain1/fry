@@ -335,6 +335,25 @@ describe.skipIf(skip)("Fry Live in a private GNOME session", () => {
     animations(false);
   }, 20_000);
 
+  it("sends the assistant away with Escape, and gives the key back", async () => {
+    const commands: string[] = [];
+    const off = helper.onEvent((e) => e.event === "shell-command" && commands.push(e.command));
+    const pressed = async (state: Record<string, unknown>) => {
+      await helper.shell("Orb", [JSON.stringify(state)]);
+      await new Promise((r) => setTimeout(r, 200));
+      commands.length = 0;
+      await helper.keys({ combo: "Escape" });
+      await new Promise((r) => setTimeout(r, 300));
+      return [...commands];
+    };
+    expect(await pressed({ state: "listening", look: "glow" })).toEqual(["dismiss"]);
+    // Fry's own Escape is for the app it works in.
+    expect(await pressed({ state: "working", look: "glow", esc: false })).toEqual([]);
+    expect(await pressed({ state: "speaking", look: "glow" })).toEqual(["dismiss"]);
+    expect(await pressed({ state: "asleep", look: "glow" })).toEqual([]);
+    off();
+  }, 20_000);
+
   it("takes a frame of the private screen", async () => {
     const app = await appFor("Fry GTK4 form");
     const controller = new LiveController(helper, { apps: [app] });

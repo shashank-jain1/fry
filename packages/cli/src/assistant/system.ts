@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { hostname, loadavg, uptime } from "node:os";
+import { homedir, hostname, loadavg, uptime } from "node:os";
 import { join } from "node:path";
 
 /**
@@ -19,7 +19,11 @@ export interface SystemControl {
   power(action: PowerAction): Promise<void>;
   /** Open an http or https address in the browser. */
   openUrl(url: string): Promise<void>;
+  /** Open one of Fry's own places (tasks.ts): a folder, or a page of the system's settings. Never what a model or a user named. */
+  openPlace?(place: string): Promise<void>;
 }
+
+const place = (p: string) => p.replace(/^~/, homedir());
 
 export type Run = (file: string, args: string[]) => Promise<string>;
 
@@ -95,6 +99,14 @@ function linux(exec: Run): SystemControl {
     async openUrl(url) {
       await exec("xdg-open", [webAddress(url)]);
     },
+    async openPlace(p) {
+      const page = /^settings:(.*)$/.exec(p)?.[1];
+      if (page === undefined) return void (await exec("xdg-open", [place(p)]));
+      // The settings stay open for as long as the program runs, so its end is not waited for.
+      const started = exec("gnome-control-center", page ? [page] : []);
+      await Promise.race([started, new Promise((r) => setTimeout(r, 1500).unref())]);
+      started.catch(() => {});
+    },
   };
 }
 
@@ -134,6 +146,9 @@ function mac(exec: Run): SystemControl {
     async openUrl(url) {
       await exec("open", [webAddress(url)]);
     },
+    async openPlace(p) {
+      await exec("open", [place(p)]);
+    },
   };
 }
 
@@ -166,6 +181,10 @@ function windows(exec: Run): SystemControl {
     },
     async openUrl(url) {
       await exec("rundll32.exe", ["url.dll,FileProtocolHandler", webAddress(url)]);
+    },
+    async openPlace(p) {
+      // Explorer answers 1 also when it opened what was asked.
+      await exec("explorer.exe", [place(p).replaceAll("/", "\\")]).catch(() => {});
     },
   };
 }

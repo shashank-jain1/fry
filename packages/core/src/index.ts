@@ -71,7 +71,7 @@ export * from "./tools/validate.js";
 export * from "./trust.js";
 export * from "./untrusted.js";
 
-export const FRY_VERSION = "0.3.0";
+export const FRY_VERSION = "0.4.0";
 export * from "./agents/types.js";
 export * from "./models/resolve.js";
 export * from "./models/fallback.js";

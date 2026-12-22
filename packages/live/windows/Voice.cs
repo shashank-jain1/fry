@@ -37,6 +37,9 @@ class Voice {
   // The levels of the last two seconds: the quietest of them is the room, not speech.
   readonly Queue<double> lately = new Queue<double>();
   long heardFrames = 0;
+  // Sound for a listener elsewhere, in pieces of 40 ms.
+  readonly List<short> piece = new List<short>();
+  bool streaming;
   bool partialSent = true, muted;
   volatile bool stopped;
   readonly object gate = new object();
@@ -164,7 +167,14 @@ class Voice {
 
   void Hear(short[] samples) {
     lock (gate) {
-      if (muted || stopped) return;
+      if (stopped) return;
+      if (streaming) { piece.AddRange(samples); if (piece.Count >= RATE / 25) SendPiece(); }
+      if (muted) {
+        // While Fry speaks, only the last second is kept: somebody may speak over it.
+        ring.AddRange(samples);
+        if (ring.Count > RATE) ring.RemoveRange(0, ring.Count - RATE);
+        return;
+      }
       pending.AddRange(samples);
       while (pending.Count >= FRAME) {
         var frame = pending.GetRange(0, FRAME);
@@ -240,11 +250,40 @@ class Voice {
     }
   }
 
-  public void Mute(bool on) {
+  void SendPiece() {
+    if (piece.Count == 0) return;
+    var bytes = new byte[piece.Count * 2];
+    Buffer.BlockCopy(piece.ToArray(), 0, bytes, 0, bytes.Length);
+    piece.Clear();
+    Wire.Event("sound", "pcm", Convert.ToBase64String(bytes));
+  }
+
+  static List<short> Last(List<short> all, int count) { int n = Math.Min(all.Count, Math.Max(0, count)); return all.GetRange(all.Count - n, n); }
+
+  public void Stream(bool on, int backMs) {
+    lock (gate) {
+      if (on && !streaming) {
+        // What is being said now, from its start; else a little of what was heard before.
+        piece.Clear();
+        piece.AddRange(utterance ?? Last(ring, RATE * backMs / 1000));
+        SendPiece();
+      }
+      streaming = on;
+    }
+  }
+
+  public void Mute(bool on, int keepMs) {
     lock (gate) {
       muted = on;
+      var keep = on ? new List<short>() : Last(ring, RATE * keepMs / 1000);
       ring.Clear(); pending.Clear(); recent.Clear();
       if (on) utterance = null;
+      if (keep.Count == 0) return;
+      // The user is speaking over Fry already.
+      utterance = keep;
+      quiet = 0;
+      partialSent = true;
+      Wire.Event("speech-start");
     }
   }
 
@@ -278,5 +317,89 @@ static class Mouth {
     }
   }
 
+  /// The same as sound: 16-bit mono samples, not played.
+  public static byte[] Make(string text, string name, int rate, int hz) {
+    using (var maker = new System.Speech.Synthesis.SpeechSynthesizer())
+    using (var s = new MemoryStream()) {
+      maker.Rate = Math.Max(-10, Math.Min(10, rate));
+      if (!string.IsNullOrEmpty(name)) try { maker.SelectVoice(name); } catch (ArgumentException) { }
+      maker.SetOutputToAudioStream(s, new System.Speech.AudioFormat.SpeechAudioFormatInfo(hz, System.Speech.AudioFormat.AudioBitsPerSample.Sixteen, System.Speech.AudioFormat.AudioChannel.Mono));
+      maker.Speak(text);
+      maker.SetOutputToNull();
+      return s.ToArray();
+    }
+  }
+
   public static void Hush() { lock (gate) if (voice != null) voice.SpeakAsyncCancelAll(); }
+}
+
+/// Plays what it is given, one piece after another, until it is told to stop.
+class Player {
+  [StructLayout(LayoutKind.Sequential, Pack = 1)] struct WAVEFORMATEX { public ushort tag, channels; public uint rate, bytes; public ushort align, bits, extra; }
+  [StructLayout(LayoutKind.Sequential)] struct WAVEHDR { public IntPtr data; public uint length, recorded; public IntPtr user; public uint flags, loops; public IntPtr next, reserved; }
+  [DllImport("winmm.dll")] static extern int waveOutOpen(out IntPtr h, uint device, ref WAVEFORMATEX f, IntPtr callback, IntPtr user, uint flags);
+  [DllImport("winmm.dll")] static extern int waveOutPrepareHeader(IntPtr h, IntPtr hdr, int size);
+  [DllImport("winmm.dll")] static extern int waveOutUnprepareHeader(IntPtr h, IntPtr hdr, int size);
+  [DllImport("winmm.dll")] static extern int waveOutWrite(IntPtr h, IntPtr hdr, int size);
+  [DllImport("winmm.dll")] static extern int waveOutReset(IntPtr h);
+  [DllImport("winmm.dll")] static extern int waveOutClose(IntPtr h);
+
+  public readonly int Rate;
+  readonly IntPtr device;
+  readonly Queue<IntPtr> playing = new Queue<IntPtr>();
+  readonly object gate = new object();
+  readonly int size = Marshal.SizeOf(typeof(WAVEHDR)), flagsAt = (int)Marshal.OffsetOf(typeof(WAVEHDR), "flags");
+  bool stopped;
+
+  public Player(int rate) {
+    Rate = rate;
+    var f = new WAVEFORMATEX { tag = 1, channels = 1, rate = (uint)rate, bytes = (uint)rate * 2, align = 2, bits = 16 };
+    if (waveOutOpen(out device, 0xFFFFFFFF, ref f, IntPtr.Zero, IntPtr.Zero, 0) != 0) throw new Fail("Sound could not be played: Windows has no speakers to play it on.");
+    var t = new Thread(Watch);
+    t.IsBackground = true;
+    t.Start();
+  }
+
+  public void Play(byte[] pcm) {
+    if (pcm.Length < 2) return;
+    lock (gate) {
+      if (stopped) return;
+      IntPtr data = Marshal.AllocHGlobal(pcm.Length), hdr = Marshal.AllocHGlobal(size);
+      Marshal.Copy(pcm, 0, data, pcm.Length);
+      Marshal.StructureToPtr(new WAVEHDR { data = data, length = (uint)pcm.Length }, hdr, false);
+      waveOutPrepareHeader(device, hdr, size);
+      waveOutWrite(device, hdr, size);
+      playing.Enqueue(hdr);
+    }
+  }
+
+  void Free(IntPtr hdr) {
+    waveOutUnprepareHeader(device, hdr, size);
+    Marshal.FreeHGlobal(Marshal.ReadIntPtr(hdr));
+    Marshal.FreeHGlobal(hdr);
+  }
+
+  void Watch() {
+    while (true) {
+      Thread.Sleep(10);
+      bool empty = false;
+      lock (gate) {
+        if (stopped) return;
+        int before = playing.Count;
+        while (playing.Count > 0 && (Marshal.ReadInt32(playing.Peek(), flagsAt) & 1) != 0) Free(playing.Dequeue());
+        empty = before > 0 && playing.Count == 0;
+      }
+      if (empty) Wire.Event("played");
+    }
+  }
+
+  public void Stop() {
+    lock (gate) {
+      if (stopped) return;
+      stopped = true;
+      waveOutReset(device);
+      while (playing.Count > 0) Free(playing.Dequeue());
+      waveOutClose(device);
+    }
+  }
 }

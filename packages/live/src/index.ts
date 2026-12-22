@@ -9,3 +9,5 @@ export * from "./live.js";
 export * from "./stats.js";
 export * from "./voice.js";
 export * from "./windows.js";
+export * from "./echo.js";
+export * from "./mouth.js";

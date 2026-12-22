@@ -42,10 +42,17 @@ export interface HelperApi {
   /** Start listening (§14.3): the default microphone, or `file:<wav>` played in real time. */
   listen(opts: ListenOptions): Promise<{ ok: boolean; microphone?: string }>;
   unlisten(): Promise<{ ok: boolean }>;
-  /** Drop audio while Fry speaks. */
-  mute(on: boolean): Promise<{ ok: boolean }>;
+  /** Cut no utterances while Fry speaks. Turned off with `keepMs`, one begins that far back: the user spoke over Fry. */
+  mute(on: boolean, keepMs?: number): Promise<{ ok: boolean }>;
+  /** Send the microphone's sound as "sound" events, also while muted; from the start of an utterance that is going on, or `backMs` back. */
+  stream?(on: boolean, backMs?: number): Promise<{ ok: boolean }>;
+  /** Play 16-bit mono sound after what is already playing. "played" comes when there is nothing left. */
+  play?(pcm: string, rate: number): Promise<{ ok: boolean }>;
   /** Windows: read text aloud; answers when it has been said or was hushed. */
   say?(text: string, how?: { voice?: string; rate?: number }): Promise<{ ok: boolean }>;
+  /** Windows: the same as sound, without playing it. */
+  synth?(text: string, how?: { voice?: string; rate?: number }): Promise<{ pcm: string; rate: number }>;
+  /** Stop playing and reading aloud. */
   hush?(): Promise<{ ok: boolean }>;
   openApp(name: string): Promise<{ ok: boolean; desktopId: string; name: string }>;
   startInput(restoreToken?: string): Promise<{ restoreToken?: string }>;
@@ -121,6 +128,10 @@ export type HelperEvent =
   /** The start of an utterance that is still going on, when `partialMs` was asked for. */
   | { event: "speech-partial"; ms: number; wav: string }
   | { event: "speech-dropped"; ms: number }
+  /** A piece of the microphone's sound, after `stream`: 16 kHz, 16-bit, mono. */
+  | { event: "sound"; pcm: string }
+  /** Everything given to `play` has been played. */
+  | { event: "played" }
   /** The loudest moment since the last one, and the room's own noise, in dB. */
   | { event: "level"; db: number; floor: number }
   | { event: "listen-ended"; error?: string };
@@ -233,8 +244,11 @@ export function connectHelper(child: ChildProcess): Promise<HelperApi> {
     takeover: () => call("takeover"),
     listen: (opts) => call("listen", { ...opts }),
     unlisten: () => call("unlisten"),
-    mute: (on) => call("mute", { on }),
+    mute: (on, keepMs) => call("mute", { on, ...(keepMs ? { keepMs } : {}) }),
+    stream: (on, backMs) => call("stream", { on, ...(backMs ? { backMs } : {}) }),
+    play: (pcm, rate) => call("play", { pcm, rate }),
     say: (text, how = {}) => call("say", { text, ...how }, 120_000),
+    synth: (text, how = {}) => call("synth", { text, ...how }, 30_000),
     hush: () => call("hush"),
     act: (req) => call("act", { ...req }),
     keys: (req) => call("keys", { ...req }),

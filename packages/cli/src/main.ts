@@ -444,9 +444,10 @@ async function main(): Promise<number> {
         print: (l) => void print(l),
         notify: desktopNotifier(() => {}),
         transcriber: () => voiceTranscriber(config.live?.voice?.stt, (p) => process.env[KEY_PROVIDERS[p] ?? ""] || auth.get(p)),
-        openSession: (dir, own) => {
+        geminiKey: () => process.env.GEMINI_API_KEY || auth.get("google"),
+        openSession: (dir, own, about) => {
           const use = values.model ?? own ?? assistantModel;
-          return host.open({ cwd: dir, mode: "ask", questions: true, systemPromptAppend: PERSONA, ...(use ? { model: use } : {}) });
+          return host.open({ cwd: dir, mode: "ask", questions: true, systemPromptAppend: [PERSONA, about].filter(Boolean).join("\n\n"), ...(use ? { model: use } : {}) });
         },
         ...(process.stdin.isTTY && process.stdout.isTTY ? { ask: terminalAsker() } : {}),
         save: (assistant) => void updateUserConfig(paths.config, { assistant }),

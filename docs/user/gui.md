@@ -118,7 +118,7 @@ The Fry extension adds a Fry view to VS Code's side bar. It runs `fry acp` in th
 
 ```bash
 node scripts/package-vscode.mjs
-code --install-extension dist-release/fry-vscode-0.3.0.vsix
+code --install-extension dist-release/fry-vscode-0.4.0.vsix
 ```
 
 **Using it.** Click Fry in the activity bar.

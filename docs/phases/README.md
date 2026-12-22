@@ -15,6 +15,7 @@
 | 8. Live computer control | Stages A–E built and tested in a private GNOME session (overlay, voice, stats, workflows, gateway, GUI); realtime spike and Windows not done; macOS is Phase 9 | [phase-8-live-control.md](phase-8-live-control.md) |
 | 9. macOS and install | Built and released as v0.1.0; tests pass on GitHub's Macs; a person's own Mac and a real microphone are still to try | [phase-9-macos-and-install.md](phase-9-macos-and-install.md) |
 | 10. Hey Fry | Built, released in 0.2.0 | [phase-10-hey-fry.md](phase-10-hey-fry.md) |
+| Hey Fry 2 (quiet, interruptible, Gemini Live, learning) | Built, not released; Mac and Windows drivers not compiled yet | [hey-fry-2.md](hey-fry-2.md) |
 | 11. Working together | Built, released in 0.3.0; tested with real Claude; 11b items listed | [phase-11-working-together.md](phase-11-working-together.md) |
 | 12. Better code | Planned | [phase-12-better-code.md](phase-12-better-code.md) |
 | 13. Tools | Planned | [phase-13-tools.md](phase-13-tools.md) |

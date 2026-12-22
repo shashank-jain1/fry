@@ -60,6 +60,9 @@ final class Voice {
   private var high = Biquad(highPass: true, 200)
   private var low = Biquad(highPass: false, 3800)
   private var muted = false
+  /// Sound for a listener elsewhere, in pieces of 40 ms.
+  private var streaming = false
+  private var piece: [Int16] = []
 
   /// The microphone in use, by its name in System Settings.
   static var microphoneName: String { AVCaptureDevice.default(for: .audio)?.localizedName ?? "none" }
@@ -179,7 +182,16 @@ final class Voice {
   }
 
   private func hear(_ samples: [Int16]) {
-    if muted { return }
+    if streaming {
+      piece += samples
+      if piece.count >= RATE / 25 { sendPiece() }
+    }
+    if muted {
+      // While Fry speaks, only the last second is kept: somebody may speak over it.
+      ring += samples
+      if ring.count > RATE { ring.removeFirst(ring.count - RATE) }
+      return
+    }
     pending += samples
     while pending.count >= FRAME {
       let frame = Array(pending.prefix(FRAME))
@@ -264,13 +276,38 @@ final class Voice {
     return d
   }
 
-  func mute(_ on: Bool) {
+  private func sendPiece() {
+    let data = piece.withUnsafeBytes { Data($0) }
+    piece = []
+    if !data.isEmpty { send(["event": "sound", "pcm": data.base64EncodedString()]) }
+  }
+
+  func stream(_ on: Bool, backMs: Int) {
+    queue.sync {
+      if on && !streaming {
+        // What is being said now, from its start; else a little of what was heard before.
+        piece = utterance ?? Array(ring.suffix(RATE * backMs / 1000))
+        sendPiece()
+      }
+      streaming = on
+    }
+  }
+
+  func mute(_ on: Bool, keepMs: Int = 0) {
     queue.sync {
       muted = on
+      let keep = on ? [] : Array(ring.suffix(RATE * keepMs / 1000))
       ring = []
       pending = []
       recent = []
       if on { utterance = nil }
+      if !keep.isEmpty {
+        // The user is speaking over Fry already.
+        utterance = keep
+        quiet = 0
+        partialSent = true
+        send(["event": "speech-start"])
+      }
     }
   }
 
@@ -280,6 +317,61 @@ final class Voice {
     NotificationCenter.default.removeObserver(self)
     if engine.isRunning {
       engine.inputNode.removeTap(onBus: 0)
+      engine.stop()
+    }
+  }
+}
+
+/// Plays what it is given, one piece after another, until it is told to stop.
+final class Player {
+  private let engine = AVAudioEngine()
+  private let node = AVAudioPlayerNode()
+  private let format: AVAudioFormat
+  private let queue = DispatchQueue(label: "player")
+  private var waiting = 0
+  /// Counts the stops: a piece from before one tells nothing any more.
+  private var round = 0
+  let rate: Int
+
+  init(rate: Int) throws {
+    self.rate = rate
+    guard let format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1) else { throw Fail("Sound could not be played.") }
+    self.format = format
+    engine.attach(node)
+    engine.connect(node, to: engine.mainMixerNode, format: format)
+  }
+
+  func play(_ data: Data) throws {
+    let count = data.count / 2
+    guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)), let to = buffer.floatChannelData else { return }
+    buffer.frameLength = AVAudioFrameCount(count)
+    data.withUnsafeBytes { raw in
+      for i in 0..<count { to[0][i] = Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))) / 32768 }
+    }
+    try queue.sync {
+      // Other speakers or headphones were chosen since: the engine stopped by itself.
+      if !engine.isRunning {
+        do { try engine.start() } catch { throw Fail("Sound could not be played: \(error.localizedDescription)") }
+      }
+      waiting += 1
+      let mine = round
+      node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+        self?.queue.async {
+          guard let self, self.round == mine else { return }
+          self.waiting -= 1
+          if self.waiting == 0 { send(["event": "played"]) }
+        }
+      }
+      if !node.isPlaying { node.play() }
+    }
+  }
+
+  func stop() {
+    queue.sync {
+      round += 1
+      waiting = 0
+      node.stop()
+      // Not left running: it would keep the Mac's speakers awake.
       engine.stop()
     }
   }

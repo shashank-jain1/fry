@@ -185,13 +185,20 @@ class AskBox : Form {
 
 /// Hears the hotkeys.
 class Keys_ : NativeWindow {
-  static readonly string[] commands = { "toggle", "stop", "talk" };
+  static readonly string[] commands = { "toggle", "stop", "talk", "dismiss" };
+  bool escape;
   public Keys_() {
     CreateHandle(new CreateParams());
     // Ctrl+Alt+P, Ctrl+Alt+Escape, Ctrl+Alt+Space; held down counts once.
     uint[] keys = { 0x50, 0x1B, 0x20 };
     for (int i = 0; i < 3; i++) Native.RegisterHotKey(Handle, i + 1, 0x1 | 0x2 | 0x4000, keys[i]);
   }
+  /// While the assistant is there, Escape sends it away; the apps do not get the key then.
+  public void Escape(bool on) {
+    if (on == escape) return;
+    if (on) escape = Native.RegisterHotKey(Handle, 4, 0x4000, 0x1B); else { UnregisterHotKey(Handle, 4); escape = false; }
+  }
+  [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
   protected override void WndProc(ref Message m) {
     if (m.Msg == 0x0312) { Ui.Overlay.Command(commands[(int)m.WParam - 1]); return; }
     base.WndProc(ref m);
@@ -252,6 +259,7 @@ class Overlay {
       case "Status": status = ObjectOf(args); ShowStatus(); return null;
       case "Orb": {
         var s = ObjectOf(args);
+        keys.Escape(s.Str("state", "asleep") != "asleep" && s.Bool("esc") != false);
         bool glow = s.Str("look") == "glow";
         if (glow && light == null) light = new Light();
         if (light != null) light.Show(glow ? s.Str("state", "asleep") : "asleep", s.Str("text"));

@@ -16,7 +16,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const VERSION = '3';
+const VERSION = '4';
 const NAME = 'dev.fry.Live.Shell';
 const PATH = '/dev/fry/Live/Shell';
 const XML = `<node><interface name="${NAME}">
@@ -140,6 +140,7 @@ export default class FryLiveExtension extends Extension {
     disable() {
         for (const [key] of KEYS)
             Main.wm.removeKeybinding(key);
+        this._escape(false);
         this._dbus.unexport();
         this._dbus = null;
         Gio.bus_unown_name(this._owner);
@@ -287,6 +288,7 @@ export default class FryLiveExtension extends Extension {
         } catch {
             return;
         }
+        this._escape(Boolean(ORB[s.state]) && s.esc !== false);
         if (!ORB[s.state]) {
             this._orbLeave();
             return;
@@ -309,6 +311,27 @@ export default class FryLiveExtension extends Extension {
         if (look === 'orb')
             this._orbArt.queue_repaint();
         this._orbPlace();
+    }
+
+    /** While the assistant is there, Escape sends it away; the apps do not get the key then. */
+    _escape(on) {
+        if (on === Boolean(this._escAction))
+            return;
+        if (!on) {
+            global.display.ungrab_accelerator(this._escAction);
+            global.display.disconnect(this._escSignal);
+            this._escAction = 0;
+            return;
+        }
+        const action = global.display.grab_accelerator('Escape', Meta.KeyBindingFlags.NONE);
+        if (action === Meta.KeyBindingAction.NONE)
+            return;
+        this._escAction = action;
+        Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action), Shell.ActionMode.ALL);
+        this._escSignal = global.display.connect('accelerator-activated', (_d, id) => {
+            if (id === this._escAction)
+                this._dbus?.emit_signal('Command', new GLib.Variant('(s)', ['dismiss']));
+        });
     }
 
     Clear() {

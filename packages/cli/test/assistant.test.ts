@@ -1,38 +1,18 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EventLog, type PermissionRequest, Session } from "@fry/core";
-import { addressed, interpretSpeech, type Speaker } from "@fry/live";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
-import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
-import { type FakeApp, FakeHelper, mailApp } from "../../live/test/fake-helper.js";
-import { Assistant, type AssistantConfig, type AssistantState } from "../src/assistant/assistant.js";
+import type { PermissionRequest } from "@fry/core";
+import { addressed, interpretSpeech } from "@fry/live";
+import { afterAll, describe, expect, it } from "vitest";
+import { FakeHelper } from "../../live/test/fake-helper.js";
 import { ears, heyCommand, runningHey } from "../src/assistant/command.js";
 import { type AskAbout, mayGoAhead, question } from "../src/assistant/policy.js";
 import { quickCommand, sayLength } from "../src/assistant/quick.js";
 import { type SystemControl, systemControl, webAddress } from "../src/assistant/system.js";
 import { staysLocal } from "../src/assistant/whisper.js";
+import { folder, setup, wait } from "./hey-harness.js";
 
 // Phase 10: Hey Fry, with an in-memory driver, scripted speech and a scripted model.
-
-const dirs: string[] = [];
-const closers: (() => Promise<void>)[] = [];
-afterEach(async () => {
-  for (const c of closers.splice(0)) await c();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-});
-const folder = () => {
-  const d = mkdtempSync(join(tmpdir(), "fry-hey-"));
-  dirs.push(d);
-  return d;
-};
-const wait = async (check: () => boolean, what: string) => {
-  for (let i = 0; i < 300; i++) {
-    if (check()) return;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  throw new Error(`timed out: ${what}`);
-};
 
 describe("its name", () => {
   const names = ["fry"];
@@ -75,10 +55,14 @@ describe("quick commands", () => {
     ["lock my computer", { do: "lock" }],
     ["Good morning", { do: "briefing" }],
     ["never mind", { do: "sleep" }],
+    ["open a new tab", { do: "task", task: "new-tab" }],
+    ["clothes this tab", { do: "task", task: "close-tab" }],
+    ["Remember that my sister is called Meera.", { do: "remember", what: "my sister is called Meera." }],
+    ["when I say movie time, open Netflix and turn the volume up", { do: "teach", said: "movie time", means: "open netflix and turn the volume up" }],
   ])("%s", (said, means) => expect(quickCommand(said)).toEqual(means));
 
   it("leaves everything else to the model", () => {
-    for (const t of ["write that the volume went down", "open firefox and find me a flight", "open the file I saved yesterday", "what time is it in Tokyo", "play something calm", "delete my timer notes file", "lock the door", "open a new tab"]) expect(quickCommand(t), t).toBeUndefined();
+    for (const t of ["write that the volume went down", "open firefox and find me a flight", "open the file I saved yesterday", "what time is it in Tokyo", "play something calm", "delete my timer notes file", "lock the door", "close all tabs", "remember to call Meera"]) expect(quickCommand(t), t).toBeUndefined();
   });
 
   it("says lengths", () => {
@@ -201,64 +185,6 @@ describe("the computer", () => {
   });
 });
 
-/** An assistant whose microphone, voice and model are played by the test. */
-function setup(opts: { config?: AssistantConfig; apps?: FakeApp[]; standby?: boolean } = {}) {
-  const dir = folder();
-  const helper = new FakeHelper(opts.apps ?? [mailApp()]);
-  helper.overlay = true;
-  const said: string[] = [];
-  const did: string[] = [];
-  const states: AssistantState[] = [];
-  const notes: string[] = [];
-  let words = "";
-  const speaker: Speaker = { say: async (t) => void said.push(t), cancel: () => {} };
-  const system: SystemControl = {
-    volume: async (c) => (did.push(`volume ${JSON.stringify(c)}`), 40),
-    media: async (k) => void did.push(`media ${k}`),
-    battery: async () => ({ percent: 20, charging: false }),
-    power: async (a) => void did.push(`power ${a}`),
-    openUrl: async (u) => void did.push(`open ${u}`),
-  };
-  const provider = new ScriptedProvider();
-  const log = new EventLog(":memory:");
-  const heard: string[] = [];
-  const assistant = new Assistant({
-    config: { followUpSeconds: 0.2, ...opts.config },
-    dataDir: dir,
-    timersFile: join(dir, "timers.json"),
-    cwd: dir,
-    helper,
-    transcriber: { name: "test", transcribe: async () => (heard.push(words), words) },
-    speaker,
-    system,
-    standby: opts.standby ?? true,
-    openSession: async () => {
-      const session = Session.create({ log, provider, model: TEST_MODEL, cwd: dir, version: "test", snapshot: () => ({ cwd: dir }), instructions: false, mode: "ask", questions: "normal" });
-      return { session, dispose: async () => session.close() };
-    },
-    notify: (_t, b) => void notes.push(b),
-    log: () => {},
-    onState: (s) => void states.push(s),
-    now: () => new Date(2026, 11, 22, 9, 5),
-  });
-  closers.push(async () => {
-    await assistant.close();
-    log.close();
-  });
-  const speech = (text: string, partial?: string) => {
-    helper.emit({ event: "speech-start" });
-    if (partial !== undefined) {
-      words = partial;
-      helper.emit({ event: "speech-partial", ms: 1300, wav: "" });
-    }
-    return new Promise<void>((r) => setTimeout(r, partial === undefined ? 0 : 15)).then(() => {
-      words = text;
-      helper.emit({ event: "speech-end", ms: 1500, wav: "" });
-    });
-  };
-  return { dir, helper, said, did, states, notes, provider, log, assistant, speech, heard };
-}
-
 describe("the assistant", () => {
   it("sleeps through talk that is not for it, and keeps nothing of it", async () => {
     const t = setup();
@@ -286,11 +212,13 @@ describe("the assistant", () => {
     // Without the name, right after a reply.
     await t.speech("turn the volume down");
     await wait(() => t.did.length === 1, "the volume");
+    // It is done, and shown; there is nothing to say about it.
+    expect(t.said).toHaveLength(1);
     await wait(() => t.assistant.state === "asleep", "sleep");
     await t.speech("turn the volume down");
     await new Promise((r) => setTimeout(r, 40));
     expect(t.did).toEqual(['volume {"do":"volume","by":-10}']);
-    expect(t.helper.shellCalls.filter((c) => c.method === "Orb").map((c) => JSON.parse(c.args[0] as string).state)).toEqual(["asleep", "listening", "speaking", "listening", "speaking", "listening", "asleep"]);
+    expect(t.helper.shellCalls.filter((c) => c.method === "Orb").map((c) => JSON.parse(c.args[0] as string).state)).toEqual(["asleep", "listening", "speaking", "listening", "listening", "asleep"]);
   });
 
   it("does ordinary work in apps at once, and asks aloud before a gate", async () => {
@@ -310,8 +238,9 @@ describe("the assistant", () => {
     expect(app.state?.sent).toBeFalsy();
     await new Promise((r) => setTimeout(r, 20));
     await t.speech("Yes.");
-    await wait(() => t.said.includes("It's sent."), "the reply");
-    expect(app.state?.sent).toBe(true);
+    await wait(() => app.state?.sent === true, "the mail");
+    await wait(() => t.shown().some((o) => o.text === "It's sent."), "the reply, on the screen");
+    expect(t.said).toHaveLength(1);
     const asked = t.helper.shellCalls.filter((c) => c.method === "Ask" || c.method === "Answered").map((c) => c.method);
     expect(asked).toEqual(["Ask", "Answered"]);
   });
@@ -320,8 +249,9 @@ describe("the assistant", () => {
     const t = setup();
     await t.assistant.start();
     await t.speech("Hey Fry, open YouTube and set the volume to 40, then pause the music");
-    await wait(() => t.said.length === 1, "the reply");
-    expect(t.said[0]).toBe("Opening youtube. Volume 40 percent.");
+    await wait(() => t.did.length === 2, "the music");
+    await wait(() => t.shown().some((o) => o.text === "Opening youtube. Volume 40 percent."), "what it did, on the screen");
+    expect(t.said).toEqual([]);
     expect(t.did).toEqual(['volume {"do":"volume","to":40}', "media pause"]);
     expect(t.provider.requests).toHaveLength(0);
   });
@@ -344,7 +274,7 @@ describe("the assistant", () => {
     await t.assistant.start();
     const q = (question: string) => ({ question, options: [{ label: "Lisbon" }, { label: "Porto" }] });
     t.provider.queue({ calls: [{ name: "ask_user", args: { questions: [q("Which city?"), q("And after that?"), q("And last?")] } }] }, { text: "Booked." });
-    await t.speech("Hey Fry, plan my trip");
+    await t.speech("Hey Fry, what would be a good trip?");
     await wait(() => t.said.length === 1, "the first question");
     expect(t.said[0]).toBe("Which city? Lisbon, or Porto?");
     await new Promise((r) => setTimeout(r, 20));
@@ -365,12 +295,12 @@ describe("the assistant", () => {
   it("does nothing on a no, and tells the model", async () => {
     const t = setup({ config: { ask: "everything" } });
     await t.assistant.start();
-    t.provider.queue({ calls: [{ name: "bash", args: { command: "touch made" } }] }, { text: "Okay, I left it." });
+    t.provider.queue({ calls: [{ name: "bash", args: { command: "touch made" } }] }, { text: "Okay, I didn't make it." });
     await t.speech("Fry, make a file");
     await wait(() => t.assistant.state === "asking" && t.said.length === 1, "the question");
     await new Promise((r) => setTimeout(r, 20));
     await t.speech("no");
-    await wait(() => t.said.includes("Okay, I left it."), "the reply");
+    await wait(() => t.said.includes("Okay, I didn't make it."), "the reply");
     expect(existsSync(join(t.dir, "made"))).toBe(false);
   });
 

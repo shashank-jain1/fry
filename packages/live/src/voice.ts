@@ -1,8 +1,10 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ownWords } from "./echo.js";
 import type { HelperApi, HelperEvent } from "./helper.js";
+import { Mouth, type Sound } from "./mouth.js";
 
 /**
  * Voice for Fry Live (Phase 8 §14.3). The helper listens and cuts speech into utterances;
@@ -134,6 +136,8 @@ export type VoiceIntent =
   | { kind: "ignore"; why: "not addressed" | "empty" }
   | { kind: "wake" }
   | { kind: "approve"; decision: "allow" | "deny" }
+  /** "Bye": it is to go. */
+  | { kind: "dismiss" }
   | { kind: "command"; command: "pause" | "resume" | "stop" }
   | { kind: "message"; text: string };
 
@@ -149,6 +153,30 @@ const COMMANDS: Record<string, "pause" | "resume" | "stop"> = {
   stop: "stop",
   "stop live": "stop",
 };
+
+const POLITE_BEFORE = "(?:(?:ok|okay|alright|all right|no|thanks|thank you|great|perfect|cool) )*";
+const GO = "bye(?: bye)?|good ?bye|see you(?: later)?|go (?:back )?to sleep|go away|never ?mind|that's all|that is all|that will be all|good night|we're done|we are done|dismiss(?:ed)?|you can go(?: now)?|leave me alone";
+/** Said to Fry, these end it too; overheard, they could be about anything. */
+const GO_TO_FRY = `${GO}|that's it|nothing(?: else)?|i'm done|i am done|exit|quit|close|cancel|thanks|thank you|thank you very much`;
+const HUSH = "stop|stop (?:it|that|talking|there)|be quiet|quiet|shut up|enough|hush|silence";
+
+/** Whether these words send Fry away, or tell it to stop. `toFry`: they are certainly meant for it. */
+export function dismissal(text: string, names: readonly string[], toFry: boolean): "dismiss" | "stop" | undefined {
+  const plain = normalizeSpeech(text);
+  const after = `(?: (?:${[...names.map(normalizeSpeech).map(escaped), "now", "then", "for now", "please"].join("|")}))*`;
+  if (new RegExp(`^${POLITE_BEFORE}(?:${toFry ? GO_TO_FRY : GO})${after}$`, "u").test(plain)) return "dismiss";
+  return new RegExp(`^${POLITE_BEFORE}(?:${HUSH})${after}$`, "u").test(plain) ? "stop" : undefined;
+}
+
+/**
+ * Whether a sentence stops in the middle: "open the", "send it to". People pause to think, and half
+ * a request is easily taken for another one.
+ */
+export function unfinished(text: string): boolean {
+  if (/[?!]\s*$/.test(text)) return false;
+  const s = normalizeSpeech(text);
+  return /(?:^| )(?:and|or|the|a|an|my|to|for|with|from|about|then|because|called|named|um|uh|erm|hmm)$/.test(s) ? !/(?:what|who|which|where) .*(?:for|to|with|from|about)$/.test(s) : /^(?:please |can you |could you )*(?:open|launch|search|search for|look up|set|turn|call|send|write|find|go to|remind me|tell|move|delete|create|make|change|show me|switch to)$/.test(s);
+}
 
 /** Lower case, no punctuation, single spaces: the form the word lists are in. */
 export function normalizeSpeech(text: string): string {
@@ -220,7 +248,7 @@ function withoutMisheardName(text: string): string {
  *   taken without the wake word too.
  * - In talk mode only an armed utterance counts. Open mode takes everything.
  */
-export function interpretSpeech(said: string, ctx: { heardName?: boolean; mode: VoiceMode; wakeWord?: string; wakeWords?: readonly string[]; armed?: boolean; approvalPending?: boolean }): VoiceIntent {
+export function interpretSpeech(said: string, ctx: { heardName?: boolean; mode: VoiceMode; wakeWord?: string; wakeWords?: readonly string[]; armed?: boolean; approvalPending?: boolean; awake?: boolean }): VoiceIntent {
   const names = ctx.wakeWords?.length ? ctx.wakeWords : [ctx.wakeWord ?? "fry"];
   const text = ctx.heardName && !wakePattern(names, " ").test(normalizeSpeech(said)) ? withoutMisheardName(said) : said;
   const plain = normalizeSpeech(text);
@@ -234,6 +262,9 @@ export function interpretSpeech(said: string, ctx: { heardName?: boolean; mode: 
     if (!rest) return { kind: "wake" };
   }
   if (ctx.approvalPending && (YES.has(rest) || NO.has(rest))) return { kind: "approve", decision: YES.has(rest) ? "allow" : "deny" };
+  // While Fry is there, "bye" and "stop" need no name.
+  const ends = ctx.awake !== undefined && (addressed || ctx.awake) ? dismissal(rest, names, addressed) : undefined;
+  if (ends && !(ctx.approvalPending && ends === "stop")) return ends === "dismiss" ? { kind: "dismiss" } : { kind: "command", command: "stop" };
   if (!addressed) return { kind: "ignore", why: "not addressed" };
   const command = COMMANDS[rest];
   if (command && !(ctx.approvalPending && command === "stop")) return { kind: "command", command };
@@ -256,6 +287,16 @@ export interface VoiceTarget {
   /** A message from the user, as if typed. */
   send(text: string): void;
   command(command: "pause" | "resume" | "stop"): void;
+  /** Whether Fry is there: what ends it needs no name then. Without this, "bye" is a message like others. */
+  awake?(): boolean;
+  /** The user sent it away. */
+  dismiss?(): void;
+  /** Words that are likely now, for speech to text. */
+  vocabulary?(): string;
+  /** Somebody else hears the user at the moment: utterances are only kept, for when that fails. */
+  elsewhere?(): boolean;
+  /** The sound of a request for Fry, with the words as they were understood here. True when somebody else takes it. */
+  takes?(sound: Sound, text: string): boolean;
 }
 
 export interface VoiceEvents {
@@ -269,6 +310,12 @@ export interface VoiceEvents {
   speechStarted?(): void;
   /** Speech started while Fry was working, and new actions were held. */
   bargeIn?(at: number): void;
+  /** The user spoke over Fry, which stopped speaking. */
+  interrupted?(): void;
+  /** That was not the user but Fry's own voice: it was cut off in the middle of `text`. */
+  mistaken?(text: string): void;
+  /** The user stopped in the middle of a sentence and says nothing more. What comes next is added to it. */
+  trailedOff?(text: string): void;
 }
 
 export interface VoiceStatus {
@@ -282,8 +329,10 @@ export interface VoiceStatus {
   lastSttMs?: number;
 }
 
-/** Reads text aloud; listening is muted meanwhile so Fry does not hear itself. */
+/** Reads text aloud. */
 export interface Speaker {
+  /** The text as sound, so that Fry knows its own voice when it hears it; undefined when this voice cannot. */
+  render?(text: string): Promise<Sound | undefined>;
   say(text: string): Promise<void>;
   cancel(): void;
 }
@@ -298,7 +347,43 @@ export function spdSpeaker(opts: VoiceChoice = {}): Speaker {
 export function saySpeaker(opts: VoiceChoice = {}): Speaker {
   // Words a minute; without it, each voice keeps its own.
   const rate = opts.pace && opts.pace !== 1 ? ["-r", String(Math.max(90, Math.min(400, Math.round(185 * opts.pace))))] : [];
-  return programSpeaker("/usr/bin/say", [...(opts.voice ? ["-v", opts.voice] : []), ...rate, "-f", "-"]);
+  const how = [...(opts.voice ? ["-v", opts.voice] : []), ...rate];
+  return {
+    ...programSpeaker("/usr/bin/say", [...how, "-f", "-"]),
+    render(text) {
+      const dir = mkdtempSync(join(tmpdir(), "fry-say-"));
+      const file = join(dir, "said.wav");
+      return new Promise<Sound | undefined>((resolve) => {
+        const child = spawn("/usr/bin/say", [...how, "-o", file, "--file-format=WAVE", "--data-format=LEI16@24000", "-f", "-"], { stdio: ["pipe", "ignore", "ignore"], timeout: 20_000 });
+        child.on("error", () => resolve(undefined));
+        child.on("close", (code) => {
+          try {
+            resolve(code === 0 ? readWav(readFileSync(file)) : undefined);
+          } catch {
+            resolve(undefined);
+          }
+        });
+        child.stdin.on("error", () => {});
+        child.stdin.end(text);
+      }).finally(() => rmSync(dir, { recursive: true, force: true }));
+    },
+  };
+}
+
+/** The samples of a 16-bit mono WAV file. */
+export function readWav(b: Buffer): Sound | undefined {
+  if (b.length < 44 || b.toString("latin1", 0, 4) !== "RIFF") return undefined;
+  let rate = 0;
+  for (let at = 12; at + 8 <= b.length; ) {
+    const id = b.toString("latin1", at, at + 4);
+    const size = b.readUInt32LE(at + 4);
+    if (id === "fmt ") {
+      if (b.readUInt16LE(at + 10) !== 1 || b.readUInt16LE(at + 22) !== 16) return undefined;
+      rate = b.readUInt32LE(at + 12);
+    } else if (id === "data") return rate > 0 ? { rate, pcm: b.subarray(at + 8, Math.min(b.length, at + 8 + size) & ~1) } : undefined;
+    at += 8 + size + (size & 1);
+  }
+  return undefined;
 }
 
 /** Windows' voice without the driver, for trying voices out in setup. */
@@ -339,7 +424,11 @@ export interface VoiceChoice {
 /** The system's speech on this computer. */
 export function systemSpeaker(helper?: HelperApi, opts: VoiceChoice = {}): Speaker {
   // On Windows the driver has the voice: starting a program for each sentence takes a second there.
-  if (process.platform === "win32" && helper?.say) return { say: async (text) => void (await helper.say!(text, { ...(opts.voice ? { voice: opts.voice } : {}), rate: windowsRate(opts.pace) }).catch(() => {})), cancel: () => void helper.hush?.().catch(() => {}) };
+  const how = { ...(opts.voice ? { voice: opts.voice } : {}), rate: windowsRate(opts.pace) };
+  if (process.platform === "win32" && helper?.say) return { render: async (text) => {
+    const made = await helper.synth?.(text, how).catch(() => undefined);
+    return made && { pcm: Buffer.from(made.pcm, "base64"), rate: made.rate };
+  }, say: async (text) => void (await helper.say!(text, how).catch(() => {})), cancel: () => void helper.hush?.().catch(() => {}) };
   return process.platform === "win32" ? windowsSpeaker(opts) : process.platform === "darwin" ? saySpeaker(opts) : spdSpeaker(opts);
 }
 
@@ -398,6 +487,11 @@ export function speakable(text: string, max = 600): string {
   return plain.length > max ? `${plain.slice(0, max).replace(/\s+\S*$/, "")}…` : plain;
 }
 
+/** Speech that begins this soon after the last is more of the same sentence. */
+const GOES_ON_MS = 900;
+/** How long to wait for the rest of a sentence before asking for it. */
+const TRAIL_MS = 3500;
+
 /**
  * The voice loop (§14.3). Speech while Fry works holds its next action at once (barge-in);
  * when the words are in, they answer an approval, run a live command, become a message that
@@ -417,6 +511,18 @@ export class VoiceControl {
   private again: NodeJS.Timeout | undefined;
   private queue: Promise<void> = Promise.resolve();
   private readonly abort = new AbortController();
+  /** What it speaks through, where the driver can be spoken over. */
+  readonly mouth: Mouth | undefined;
+  /** What Fry was saying when it was cut off. */
+  private cut: string | undefined;
+  /** The beginning of a sentence that goes on in the next utterance. */
+  private carry: string | undefined;
+  private trailing: NodeJS.Timeout | undefined;
+  /** When speech last ended, and whether more began right after it. */
+  private endedAt = 0;
+  private goesOn = false;
+  /** What somebody else is hearing, for when they fail. */
+  private skipped: Buffer | undefined;
 
   constructor(
     private readonly helper: HelperApi,
@@ -425,6 +531,7 @@ export class VoiceControl {
     private readonly opts: VoiceConfig & VoiceEvents & { speaker?: Speaker; partialMs?: number } = {},
   ) {
     this.mode = opts.mode ?? "wake";
+    this.mouth = opts.interrupted && Mouth.fits(helper) ? new Mouth(helper, () => this.spokenOver()) : undefined;
   }
 
   async start(): Promise<void> {
@@ -469,14 +576,33 @@ export class VoiceControl {
     this.offEvents?.();
     this.offEvents = undefined;
     this.letGo();
-    this.opts.speaker?.cancel();
+    clearTimeout(this.trailing);
+    this.hush();
     await this.helper.unlisten().catch(() => {});
   }
 
-  close(): Promise<void> {
+  async close(): Promise<void> {
     this.abort.abort();
-    return this.stop();
+    await this.stop();
+    this.mouth?.close();
   }
+
+  /** Stop speaking, at once. */
+  hush(): void {
+    this.opts.speaker?.cancel();
+    void this.mouth?.stop();
+  }
+
+  /** The user spoke while Fry did. What they say is for Fry. */
+  private spokenOver(): void {
+    this.opts.speaker?.cancel();
+    this.cut = this.saying;
+    this.armed = true;
+    this.opts.interrupted?.();
+  }
+
+  /** What is being said now. */
+  private saying: string | undefined;
 
   setMode(mode: VoiceMode): void {
     this.mode = mode;
@@ -486,13 +612,34 @@ export class VoiceControl {
   /** The Talk hotkey or /voice talk: the next utterance is for Fry. */
   talk(): void {
     this.armed = true;
-    if (this.speaking) this.opts.speaker?.cancel();
+    if (this.speaking) this.hush();
     this.opts.woke?.();
   }
 
   /** Whether the next utterance is for Fry without its name: after a reply, and while it asks. */
   arm(on: boolean): void {
     this.armed = on;
+    if (!on) this.forget();
+  }
+
+  /** The beginning of a sentence no longer counts. */
+  private forget(): void {
+    clearTimeout(this.trailing);
+    this.carry = undefined;
+  }
+
+  /** What somebody else heard was understood: it is not needed here any more. */
+  taken(): void {
+    this.skipped = undefined;
+  }
+
+  /** Who was to hear the last utterance could not: understand it here. */
+  takeBack(): void {
+    const wav = this.skipped;
+    this.skipped = undefined;
+    if (!wav) return;
+    this.armed = true;
+    this.queue = this.queue.then(() => this.utterance(wav)).catch(() => {});
   }
 
   private get names(): readonly string[] {
@@ -518,12 +665,33 @@ export class VoiceControl {
     const words = speakable(text);
     if (!words) return;
     this.speaking = true;
-    await this.helper.mute(true).catch(() => {});
+    this.saying = words;
+    this.cut = undefined;
     try {
-      await speaker.say(words);
+      if (this.mouth) await this.speakOpenly(this.mouth, speaker, words);
+      else {
+        await this.helper.mute(true).catch(() => {});
+        await speaker.say(words);
+      }
     } finally {
       this.speaking = false;
-      await this.helper.mute(false).catch(() => {});
+      this.saying = undefined;
+      if (!this.mouth) await this.helper.mute(false).catch(() => {});
+    }
+  }
+
+  /** Speak so that the user can speak over it. */
+  private async speakOpenly(mouth: Mouth, speaker: Speaker, words: string): Promise<void> {
+    const sound = await speaker.render?.(words);
+    // Hushed while the sound was made.
+    if (!this.speaking) return;
+    await mouth.begin(sound !== undefined);
+    if (sound) {
+      mouth.push(sound);
+      await mouth.end();
+    } else {
+      await speaker.say(words);
+      await mouth.end();
     }
   }
 
@@ -536,6 +704,8 @@ export class VoiceControl {
   private event(e: HelperEvent): void {
     if (e.event === "speech-start") {
       this.heardName = false;
+      this.goesOn = Date.now() - this.endedAt < GOES_ON_MS;
+      clearTimeout(this.trailing);
       this.opts.speechStarted?.();
       // Hold before the words are known: the next action waits, at most until they are.
       if (this.target.busy() && !this.release) {
@@ -543,12 +713,17 @@ export class VoiceControl {
         this.opts.bargeIn?.(Date.now());
       }
     } else if (e.event === "speech-partial") {
-      if (this.mode !== "wake" || this.armed) return;
+      if (this.mode !== "wake" || this.armed || this.target.elsewhere?.()) return;
       const wav = Buffer.from(e.wav, "base64");
       this.queue = this.queue.then(() => this.early(wav)).catch(() => {});
     } else if (e.event === "speech-dropped") {
+      this.goesOn = false;
       this.letGo();
+      // It was not more of the sentence.
+      if (this.carry !== undefined) this.queue = this.queue.then(() => this.act({ kind: "message", text: this.carry ?? "" })).catch(() => {});
     } else if (e.event === "speech-end") {
+      this.endedAt = Date.now();
+      this.goesOn = false;
       const wav = Buffer.from(e.wav, "base64");
       // One utterance at a time, in order.
       this.queue = this.queue.then(() => this.utterance(wav)).catch(() => {});
@@ -573,6 +748,12 @@ export class VoiceControl {
   }
 
   private async utterance(wav: Buffer): Promise<void> {
+    if (this.target.elsewhere?.()) {
+      this.skipped = wav;
+      this.heardName = false;
+      this.letGo();
+      return;
+    }
     // In talk mode what was not asked for is not even transcribed: speech to text may be a cloud service.
     if (this.mode === "talk" && !this.armed && this.target.pendingApproval() === undefined) {
       this.letGo();
@@ -581,7 +762,9 @@ export class VoiceControl {
     const t0 = Date.now();
     let text: string;
     try {
-      text = await this.transcriber.transcribe(wav, this.abort.signal);
+      // For Fry, and Fry knows which words are likely. Not for the rest: hints make speech to text hear them everywhere.
+      const likely = (this.armed || this.heardName) && this.transcriber.hints ? this.target.vocabulary?.() : undefined;
+      text = await this.transcriber.transcribe(wav, this.abort.signal, likely || undefined);
       // Only what would be ignored is listened to again. With the name in it, the rest is easier to take apart too.
       if (this.mode === "wake" && !this.armed && this.target.pendingApproval() === undefined && !addressed(text, this.names)) text = (await hearName(this.transcriber, wav, text, this.names, this.abort.signal)) ?? text;
     } catch (error) {
@@ -591,7 +774,15 @@ export class VoiceControl {
     }
     this.lastSttMs = Date.now() - t0;
     const pending = this.target.pendingApproval();
-    const intent = interpretSpeech(text, { mode: this.mode, wakeWords: this.names, armed: this.armed, heardName: this.heardName, approvalPending: pending !== undefined });
+    const cut = this.cut;
+    this.cut = undefined;
+    if (cut && ownWords(text, cut) && !dismissal(text, this.names, true)) {
+      this.armed = false;
+      this.letGo();
+      this.opts.mistaken?.(cut);
+      return;
+    }
+    const intent = interpretSpeech(text, { mode: this.mode, wakeWords: this.names, armed: this.armed, heardName: this.heardName, approvalPending: pending !== undefined, ...(this.target.awake ? { awake: this.target.awake() } : {}) });
     if (intent.kind !== "ignore") this.heardCount++;
     if (text.trim()) this.opts.heard?.(text, intent);
     this.heardName = false;
@@ -601,8 +792,37 @@ export class VoiceControl {
       this.letGo();
       return;
     }
+    const sound = intent.kind === "message" && !pending && this.target.takes ? readWav(wav) : undefined;
+    if (sound && intent.kind === "message" && this.target.takes!(sound, intent.text)) {
+      this.skipped = wav;
+      this.forget();
+      this.letGo();
+      return;
+    }
+    if (this.opts.trailedOff && !pending && intent.kind === "message") {
+      const text = this.carry !== undefined ? `${this.carry} ${intent.text}` : intent.text;
+      const middle = unfinished(text);
+      // The user is still speaking, or stopped to think: wait for the rest.
+      if (middle || this.goesOn) {
+        this.carry = text;
+        this.armed = true;
+        if (middle && !this.goesOn) this.trailing = setTimeout(() => this.opts.trailedOff?.(text), TRAIL_MS);
+        this.letGo();
+        return;
+      }
+      intent.text = text;
+    }
+    this.act(intent);
+  }
+
+  private act(intent: VoiceIntent): void {
+    const pending = this.target.pendingApproval();
+    this.forget();
     if (intent.kind !== "ignore") this.armed = false;
     switch (intent.kind) {
+      case "dismiss":
+        this.target.dismiss?.();
+        break;
       case "ignore":
         break;
       case "approve":

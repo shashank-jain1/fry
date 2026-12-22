@@ -8,6 +8,8 @@ import { join } from "node:path";
 import type { Session } from "@fry/core";
 import { addressed, commandTranscriber, hearName, type HelperApi, type LiveConfig, liveMissing, type Speaker, startHelper, systemSpeaker, systemVoices, type Transcriber } from "@fry/live";
 import { Assistant, type AssistantConfig, type AssistantState } from "./assistant.js";
+import { installedApps } from "./apps.js";
+import { Learned } from "./learn.js";
 import { type Asker, askSetup, downloadModel, MODEL_URL, runShown, title } from "./setup.js";
 import { type SystemControl, systemControl } from "./system.js";
 import { findWhisper, onPath, staysLocal, type WhisperServer, whisperServer } from "./whisper.js";
@@ -21,6 +23,8 @@ fry hey talk            Listen now, without the name
 fry hey status          Whether it is running, and what it hears with
 fry hey stop            Stop it
 fry hey test            Show what Fry hears for 20 seconds, to find out why it does not wake
+fry hey learned         What it has learned from what you say to it
+fry hey forget <n|all>  Forget one line of that, or everything
 fry hey setup           Choose its voice, how much it asks, its name and its look, and get what it needs to hear`;
 
 interface HeyInfo {
@@ -34,6 +38,7 @@ interface HeyInfo {
 }
 
 const infoFile = (dataDir: string) => join(dataDir, "assistant", "hey.json");
+const learnedFile = (dataDir: string) => join(dataDir, "assistant", "learned.json");
 export const heyLog = (dataDir: string) => join(dataDir, "assistant", "hey.log");
 
 /** The running assistant, if its process is still there. */
@@ -109,8 +114,10 @@ export interface HeyContext {
   notify(title: string, body: string): void;
   /** Speech to text when there is none on this computer; throws to say what is missing. */
   transcriber(): Transcriber;
-  openSession(cwd: string, model?: string): Promise<{ session: Session; dispose(): Promise<void> }>;
+  openSession(cwd: string, model?: string, about?: string): Promise<{ session: Session; dispose(): Promise<void> }>;
   jobsToday?(): string[];
+  /** The Gemini key, when there is one. */
+  geminiKey?(): string | undefined;
   /** Options for the background process, such as --profile. */
   argv?: string[];
   /** Asks in the terminal; unset when nobody is there to answer. */
@@ -138,6 +145,16 @@ export async function heyCommand(args: readonly string[], ctx: HeyContext): Prom
   }
   if (rest.length === 0 && sub === "setup") return ctx.ask ? guided(ctx, ctx.ask) : parts(ctx);
   if (rest.length === 0 && sub === "test") return hearingTest(ctx);
+  if (rest.length === 0 && sub === "learned") {
+    const lines = new Learned(learnedFile(ctx.dataDir)).list();
+    print(lines.length > 0 ? `${lines.map((l, i) => `${String(i + 1).padStart(3)}  ${l}`).join("\n")}\n\n\`fry hey forget <number>\` forgets one, \`fry hey forget all\` everything. It is all in ${learnedFile(ctx.dataDir)}.` : "It has learned nothing yet.");
+    return 0;
+  }
+  if (sub === "forget" && rest.length === 1 && /^(?:all|\d+)$/.test(rest[0]!)) {
+    const forgot = new Learned(learnedFile(ctx.dataDir)).forget(rest[0] === "all" ? "all" : Number(rest[0]));
+    print(forgot ? "Forgotten." : "There is no such line. `fry hey learned` shows them.");
+    return forgot ? 0 : 1;
+  }
   if (rest.length === 0 && sub === "status") {
     if (!running) {
       print("The assistant is not running. Start it with `fry hey start`.");
@@ -201,6 +218,7 @@ async function choose(ctx: HeyContext, ask: Asker): Promise<AssistantConfig | un
     ...(ctx.model ? { model: ctx.model } : {}),
     local: canHear(ctx),
     login: ctx.startAtLogin !== undefined,
+    ...(ctx.geminiKey ? { gemini: Boolean(ctx.geminiKey()) } : {}),
   });
   if (!answers) return undefined;
   ctx.save?.(answers.config);
@@ -302,6 +320,8 @@ async function run(ctx: HeyContext): Promise<number> {
   const loaded = heard.server?.start();
   loaded?.catch(() => {});
   const helper = ctx.helper ?? (await startHelper({ onBuild: () => print("Building Fry's driver for this computer (once)…") }));
+  const key = ctx.config.engine === "gemini" ? ctx.geminiKey?.() : undefined;
+  if (ctx.config.engine === "gemini") print(key ? "After its name, Gemini Live hears you: what you say then goes to Google." : "Gemini Live is chosen, but there is no key for it. `fry auth set gemini` takes one, free at aistudio.google.com/apikey. Until then it understands you on this computer.");
   let assistant: Assistant | undefined;
   let door: Server | undefined;
   try {
@@ -317,7 +337,10 @@ async function run(ctx: HeyContext): Promise<number> {
       speaker: ctx.speaker ?? systemSpeaker(helper, { ...(ctx.config.voice ? { voice: ctx.config.voice } : {}), ...(ctx.config.pace ? { pace: ctx.config.pace } : {}) }),
       system: ctx.system ?? systemControl(),
       standby,
-      openSession: () => ctx.openSession(work, ctx.config.model),
+      openSession: (about) => ctx.openSession(work, ctx.config.model, about),
+      learnedFile: learnedFile(ctx.dataDir),
+      apps: () => installedApps(),
+      ...(key ? { gemini: { key } } : {}),
       notify: ctx.notify,
       log,
       ...(ctx.jobsToday ? { jobsToday: ctx.jobsToday } : {}),

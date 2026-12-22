@@ -181,7 +181,7 @@ function movesSafely(args: string[], cwd: string, home: string): boolean {
 }
 
 /** Apps that run what is typed in them. */
-const TERMINALS = /\b(terminal|console|konsole|ptyxis|kitty|alacritty|wezterm|ghostty|iterm2?|warp|tilix|terminator|xterm|hyper|powershell|pwsh|command prompt|cmd|bash|wsl|ubuntu|run dialog|windows command processor|script editor|automator|registry editor)\b/i;
+export const TERMINALS = /\b(terminal|console|konsole|ptyxis|kitty|alacritty|wezterm|ghostty|iterm2?|warp|tilix|terminator|xterm|hyper|powershell|pwsh|command prompt|cmd|bash|wsl|ubuntu|run dialog|windows command processor|script editor|automator|registry editor)\b/i;
 /** Keys that open a place to type a command: Run on Windows and GNOME, an editor's own terminal. */
 const RUN_KEYS = /^((win|super|meta|cmd|command)\+r|alt\+f2|ctrl\+(shift\+)?[`~]|ctrl\+alt\+t|(win|super|meta)\+x)$/i;
 

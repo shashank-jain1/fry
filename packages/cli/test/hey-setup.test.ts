@@ -33,16 +33,16 @@ function answers(...list: (string | undefined)[]) {
   return { ask, asked };
 }
 
-const run = (config: AssistantConfig, list: (string | undefined)[], more: { model?: string; local?: boolean; login?: boolean } = {}) => {
+const run = (config: AssistantConfig, list: (string | undefined)[], more: { model?: string; local?: boolean; login?: boolean; gemini?: boolean } = {}) => {
   const { ask, asked } = answers(...list);
-  return askSetup({ ask, print: () => {}, config, voices: async () => [{ name: "Ava (Premium)", about: "American" }, { name: "Daniel", about: "British" }], speaker: () => ({ say: async () => {}, cancel: () => {} }), local: more.local ?? true, login: more.login ?? true, ...(more.model ? { model: more.model } : {}) }).then((got) => ({ got, asked }));
+  return askSetup({ ask, print: () => {}, config, voices: async () => [{ name: "Ava (Premium)", about: "American" }, { name: "Daniel", about: "British" }], speaker: () => ({ say: async () => {}, cancel: () => {} }), local: more.local ?? true, login: more.login ?? true, ...(more.model ? { model: more.model } : {}), ...(more.gemini !== undefined ? { gemini: more.gemini } : {}) }).then((got) => ({ got, asked }));
 };
 
 describe("fry hey setup", () => {
   it("is done with Enter alone", async () => {
-    const { got, asked } = await run({}, ["", "", "", "", "", ""], { model: "agent/claude" });
-    expect(got).toEqual({ config: { voice: "Ava (Premium)", ask: "risky", look: "glow", model: "agent/claude/sonnet", setUp: true }, login: true });
-    expect(asked).toHaveLength(6);
+    const { got, asked } = await run({}, ["", "", "", "", "", "", ""], { model: "agent/claude" });
+    expect(got).toEqual({ config: { voice: "Ava (Premium)", ask: "risky", replies: "needed", look: "glow", model: "agent/claude/sonnet", setUp: true }, login: true });
+    expect(asked).toHaveLength(7);
   });
 
   it("keeps what was chosen, and marks it the next time", async () => {
@@ -50,21 +50,28 @@ describe("fry hey setup", () => {
     expect(first.got).toEqual({ config: { followUpSeconds: 4, speak: false, ask: "everything", names: ["jarvis"], look: "orb", setUp: true }, login: false });
     const again = await run(first.got!.config, ["", "", "", "", "No"]);
     expect(again.got!.config).toEqual(first.got!.config);
-    const key = await run(first.got!.config, ["The computer's", "Automatic", "No name", "Light", "No"]);
-    expect(key.got!.config).toEqual({ followUpSeconds: 4, ask: "risky", listen: "hotkey", names: ["jarvis"], look: "glow", setUp: true });
+    const key = await run(first.got!.config, ["The computer's", "Automatic", "After", "No name", "Light", "No"]);
+    expect(key.got!.config).toEqual({ followUpSeconds: 4, ask: "risky", replies: "always", listen: "hotkey", names: ["jarvis"], look: "glow", setUp: true });
   });
 
   it("asks twice before it never asks again", async () => {
-    expect((await run({}, ["", "Hands off", "No, ask", "", "", "No"])).got!.config.ask).toBe("risky");
-    expect((await run({}, ["", "Hands off", "Yes, never", "", "", "No"])).got!.config.ask).toBe("nothing");
+    expect((await run({}, ["", "Hands off", "No, ask", "", "", "", "No"])).got!.config.ask).toBe("risky");
+    expect((await run({}, ["", "Hands off", "Yes, never", "", "", "", "No"])).got!.config.ask).toBe("nothing");
   });
 
   it("changes nothing when the user leaves, at any question", async () => {
-    for (let i = 0; i < 5; i++) expect((await run({}, [...Array<string>(i).fill(""), undefined])).got, `question ${i + 1}`).toBeUndefined();
+    for (let i = 0; i < 6; i++) expect((await run({}, [...Array<string>(i).fill(""), undefined])).got, `question ${i + 1}`).toBeUndefined();
   });
 
   it("does not ask for a name where it cannot listen for one", async () => {
-    expect((await run({}, ["", "", "", "No"], { local: false })).asked).not.toContain("What do you say to wake it?");
+    expect((await run({}, ["", "", "", "", "No"], { local: false })).asked).not.toContain("What do you say to wake it?");
+  });
+
+  it("offers Gemini Live only where it can be used, and says where the sound goes", async () => {
+    expect((await run({}, ["", "", "", "", "", "No"])).asked).not.toContain("How should Fry understand you?");
+    expect((await run({}, ["", "", "", "", "", "", "No"], { gemini: false })).got!.config.engine).toBe("local");
+    const chosen = await run({}, ["", "", "", "Gemini", "", "", "No"], { gemini: true });
+    expect(chosen.got!.config.engine).toBe("gemini");
   });
 
   it("is steered with the arrow keys, and plays what is marked", async () => {
