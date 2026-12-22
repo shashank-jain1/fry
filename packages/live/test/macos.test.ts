@@ -309,7 +309,7 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
   });
 
   it("compiles the driver once in a git checkout", async () => {
-    const env = { ...process.env, XDG_DATA_HOME: mkdtempSync(join(tmpdir(), "fry-build-")) };
+    const env: NodeJS.ProcessEnv = { ...process.env, XDG_DATA_HOME: mkdtempSync(join(tmpdir(), "fry-build-")) };
     delete env.FRY_LIVE_HELPER;
     let builds = 0;
     const path = await timed("compile", () => macHelper({ env, onBuild: () => builds++ }));
