@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -18,7 +18,7 @@ function tempBase(): string {
   for (const dir of ["/var/tmp", tmpdir()]) {
     try {
       accessSync(dir, constants.W_OK);
-      return mkdtempSync(join(dir, "fry-sbx-"));
+      return realpathSync(mkdtempSync(join(dir, "fry-sbx-")));
     } catch {
       // try the next one
     }

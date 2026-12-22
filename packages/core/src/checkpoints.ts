@@ -616,7 +616,9 @@ function isDirectory(path: string): boolean {
 /** Size of the file itself (a symlink is not followed); 0 when it is gone. */
 function sizeOf(path: string): number {
   try {
-    return lstatSync(path).size;
+    // A folder has a size of its own on most disks, which says nothing about what is in it.
+    const s = lstatSync(path);
+    return s.isDirectory() ? 0 : s.size;
   } catch {
     return 0;
   }

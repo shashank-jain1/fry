@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -388,6 +388,14 @@ describe("agent loop", () => {
     const r = results(session.events())[0];
     expect(r).toMatchObject({ isError: false });
     expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("new\n");
+
+    // Attached through a link: it is the same file.
+    symlinkSync(cwd, `${cwd}-link`);
+    writeFileSync(join(cwd, "b.txt"), "old\n");
+    session.markRead([join(`${cwd}-link`, "b.txt")]);
+    provider.queue({ calls: [{ name: "edit", args: { path: "b.txt", old_string: "old", new_string: "new" } }] }, { text: "done" });
+    await session.prompt("change that too");
+    expect(readFileSync(join(cwd, "b.txt"), "utf8")).toBe("new\n");
   });
 
   it("keeps the system prompt and tool schemas under the token budget", () => {

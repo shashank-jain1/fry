@@ -5,10 +5,33 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  # Fry Live's macOS driver (Phase 9): built and tried on a Mac, for both processors.
+  mac-driver:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: packages/live/macos/build.sh "$RUNNER_TEMP/fry-live-helper" arm64 x86_64
+      - name: Drive real apps
+        env:
+          FRY_MAC_DESKTOP_TESTS: "1"
+          FRY_LIVE_HELPER: ${{ runner.temp }}/fry-live-helper
+        run: pnpm exec vitest run packages/live/test/macos.test.ts --testTimeout 30000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fry-live-helper
+          path: ${{ runner.temp }}/fry-live-helper
+
+  package:
+    needs: mac-driver
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -18,14 +41,46 @@ jobs:
           node-version: 24
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build
       - name: Check the tag matches the version
         run: test "v$(node -p "require('./packages/cli/package.json').version")" = "$GITHUB_REF_NAME"
-      - run: node scripts/package.mjs --skip-build --out dist-release
-      - name: Smoke-test the tarball
-        run: |
-          HOME="$RUNNER_TEMP/home" FRY_TARBALL="$PWD/dist-release/fry.tar.gz" sh install.sh
-          "$RUNNER_TEMP/home/.local/bin/fry" --version
+      - uses: actions/download-artifact@v4
+        with:
+          name: fry-live-helper
+          path: ${{ runner.temp }}/mac
+      - run: node scripts/package.mjs --out "$RUNNER_TEMP/rel" --mac-helper "$RUNNER_TEMP/mac/fry-live-helper"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/rel
+
+  # Nothing is published before the install works on every system, from these very files.
+  install:
+    needs: package
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/rel
+      - run: sh scripts/check-install.sh "$RUNNER_TEMP/rel/fry.tar.gz"
+
+  publish:
+    needs: install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist-release
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

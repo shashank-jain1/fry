@@ -233,7 +233,8 @@ shift
 [ -n "$op" ] && exit 0
 cd '${home}' || exit 255
 # sshd starts the command as a session leader; so does this.
-exec setsid -w sh -c "$*"
+if command -v setsid >/dev/null; then exec setsid -w sh -c "$*"; fi
+exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c "$*"
 `,
   );
   chmodSync(ssh, 0o755);

@@ -10,7 +10,7 @@ import type { MemoryStore } from "./memory/store.js";
 import { type EventLog, SessionBusyError } from "./log.js";
 import { AGENT_TOOL, checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "./permissions.js";
 import { flaggedBecause, Guardian, GUARDIAN_MAX_BLOCKS, type GuardianContext } from "./guardian.js";
-import { isInside } from "./tools/files.js";
+import { isInside, realPath } from "./tools/files.js";
 import { createExecBackend } from "./exec/index.js";
 import type { ExecConfig } from "./exec/types.js";
 import { lastSnapshot, projectConversation, type SessionStats, sessionStats } from "./projection.js";
@@ -655,7 +655,8 @@ export class Session {
    * reading them again. Files that change afterwards still need a fresh read.
    */
   markRead(paths: readonly string[]): void {
-    for (const p of paths) this.state.files.mark(p);
+    // The tools know files by their real path (on a Mac, /tmp is itself a link).
+    for (const p of paths) this.state.files.mark(realPath(p));
   }
 
   // ── turns ──────────────────────────────────────────────────────
