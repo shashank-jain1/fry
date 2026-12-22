@@ -82,7 +82,14 @@
     try { & $command shortcuts remove } catch { }
     if (Test-Path "$app\current") { [IO.Directory]::Delete("$app\current") }
     if (Test-Path "$app\node\current") { [IO.Directory]::Delete("$app\node\current") }
-    try { Remove-Item -Recurse -Force -LiteralPath $app } catch { throw "Some files in $app are in use. Stop Fry (fry hey stop) and run this again." }
+    # Windows keeps the files of a program for a moment after it has ended.
+    for ($try = 1; Test-Path -LiteralPath $app; $try++) {
+      try { Remove-Item -Recurse -Force -LiteralPath $app -ErrorAction Stop }
+      catch {
+        if ($try -ge 20) { throw "Some files in $app are in use. Stop Fry (fry hey stop) and run this again." }
+        Start-Sleep -Milliseconds 500
+      }
+    }
     Remove-Item -Force -LiteralPath $command
     if (-not (Get-ChildItem $bin)) { Remove-Item -LiteralPath $bin }
     # Taken out the way it was put in, so the rest is exactly as it was.
