@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.fry.live-helper</string>
+  <key>CFBundleName</key><string>Fry Live</string>
+  <key>CFBundleExecutable</key><string>fry-live-helper</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Fry listens for your requests while voice is on.</string>
+  <key>NSScreenCaptureUsageDescription</key><string>Fry looks at the screen when an app's controls are not enough.</string>
+</dict>
+</plist>
