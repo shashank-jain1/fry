@@ -1,81 +1,249 @@
 #!/bin/sh
-# Install Fry from a GitHub release (Phase 6 §7). No sudo; everything goes under $FRY_PREFIX.
+# Install Fry with one command (Phase 9 §7). No sudo, and nothing needed beforehand: without a
+# recent Node.js it brings its own, kept in Fry's folder and used by Fry alone.
 #
 #   curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh
 #
+# To remove it again (settings and sessions stay):
+#
+#   curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh -s -- --uninstall
+#
 # Environment:
-#   FRY_VERSION   a version such as 0.1.0 (default: the latest release)
-#   FRY_PREFIX    where to install (default: ~/.local): the app goes in $FRY_PREFIX/share/fry/app,
-#                 the command in $FRY_PREFIX/bin/fry
-#   FRY_TARBALL   a local fry-*.tar.gz to install instead of downloading (offline installs, tests)
-#   FRY_REPO      the GitHub repository (default: shashank-jain1/fry)
+#   FRY_VERSION          a version such as 0.1.0 (default: the latest release)
+#   FRY_PREFIX           where to install (default: ~/.local): the app goes in
+#                        $FRY_PREFIX/share/fry/app, the command in $FRY_PREFIX/bin/fry
+#   FRY_NO_MODIFY_PATH   set to 1 to leave your shell's settings alone
+#   FRY_NODE             "own" to use Fry's own Node.js even when a recent one is installed
+#   FRY_TARBALL          a local fry-*.tar.gz to install instead of downloading (offline, tests)
+#   FRY_REPO             the GitHub repository (default: shashank-jain1/fry)
+#   FRY_NODE_MIRROR      where Node.js comes from (default: https://nodejs.org/dist)
 set -eu
 
-REPO="${FRY_REPO:-shashank-jain1/fry}"
-PREFIX="${FRY_PREFIX:-$HOME/.local}"
-APP="$PREFIX/share/fry/app"
-BIN="$PREFIX/bin"
+# Everything is in functions, and the last line starts it: a download cut short does nothing.
+# Removals name their folder as ${VAR:?}, so an empty variable stops the script.
+
+NODE_MAJOR=24
+NODE_MINOR=11
+MARK="# Added by the Fry installer"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'fry install: %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
 
-# Node 24.11 or newer: Fry needs node:sqlite. The installer does not install Node itself.
-command -v node >/dev/null 2>&1 || die "Node.js 24.11 or newer is needed and was not found. Install it from https://nodejs.org (or with nvm, fnm or your package manager), then run this again."
-node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>24||(a===24&&b>=11)?0:1)' \
-  || die "Fry needs Node.js 24.11 or newer; this is $(node --version). Upgrade it, then run this again."
+fetch() { # url file
+  if have curl; then curl -fsSL --retry 3 "$1" -o "$2"
+  elif have wget; then wget -q "$1" -O "$2"
+  else die "curl or wget is needed to download Fry."; fi
+}
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/fry-install.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT INT TERM
+sha256() {
+  if have sha256sum; then sha256sum "$1" | cut -d' ' -f1
+  elif have shasum; then shasum -a 256 "$1" | cut -d' ' -f1
+  elif have openssl; then openssl dgst -sha256 "$1" | sed 's/^.* //'
+  else die "sha256sum, shasum or openssl is needed to check the download."; fi
+}
 
-if [ -n "${FRY_TARBALL:-}" ]; then
-  [ -f "$FRY_TARBALL" ] || die "FRY_TARBALL=$FRY_TARBALL is not a file."
-  cp "$FRY_TARBALL" "$tmp/fry.tar.gz"
-  sums="$(dirname "$FRY_TARBALL")/SHA256SUMS"
-  if [ -f "$sums" ]; then
-    want=$(grep " $(basename "$FRY_TARBALL")\$" "$sums" | cut -d' ' -f1)
-    [ -n "$want" ] || die "$(basename "$FRY_TARBALL") is not listed in $sums."
-  else
-    want=""
-    say "No SHA256SUMS next to $FRY_TARBALL: installing it without a checksum."
+check() { # file, checksum list, name in the list
+  want=$(awk -v f="$3" '$2 == f || $2 == "*" f { print $1; exit }' "$2")
+  [ -n "$want" ] || die "$3 is not listed in the published checksums."
+  got=$(sha256 "$1")
+  [ "$got" = "$want" ] || die "Checksum mismatch for $3: expected $want, got $got. Nothing was installed."
+}
+
+recent() { # is this Node.js new enough? Fry needs node:sqlite
+  "$1" -e "const [a,b]=process.versions.node.split('.').map(Number); process.exit(a>$NODE_MAJOR||(a===$NODE_MAJOR&&b>=$NODE_MINOR)?0:1)" >/dev/null 2>&1
+}
+
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+platform() {
+  os=$(uname -s)
+  arch=$(uname -m)
+  case "$os" in
+    Darwin)
+      os=darwin
+      # A terminal running under Rosetta says x86_64 on an Apple silicon Mac.
+      if [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then arch=arm64; fi ;;
+    Linux) os=linux ;;
+    MINGW* | MSYS* | CYGWIN*) die "On Windows, Fry runs in WSL: run \`wsl --install\` in PowerShell, open the Linux terminal it adds, and run this command there." ;;
+    *) die "Fry runs on macOS and Linux; this is $os." ;;
+  esac
+  case "$arch" in
+    x86_64 | amd64) arch=x64 ;;
+    arm64 | aarch64) arch=arm64 ;;
+    *) die "Fry has no build for this processor ($arch). With Node.js $NODE_MAJOR.$NODE_MINOR or newer installed, run this again." ;;
+  esac
+}
+
+own_node() { # put Node.js in Fry's folder; sets NODE
+  platform
+  if [ "$os" = linux ] && { [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; }; then
+    die "Node.js publishes no build for this Linux (musl). Install Node.js $NODE_MAJOR.$NODE_MINOR or newer with its package manager (on Alpine: apk add nodejs), then run this again."
   fi
-else
-  command -v curl >/dev/null 2>&1 || die "curl is needed to download Fry."
-  if [ -n "${FRY_VERSION:-}" ]; then base="https://github.com/$REPO/releases/download/v$FRY_VERSION"; file="fry-$FRY_VERSION.tar.gz"
-  else base="https://github.com/$REPO/releases/latest/download"; file="fry.tar.gz"; fi
-  say "Downloading $base/$file"
-  curl -fsSL "$base/$file" -o "$tmp/fry.tar.gz" || die "Could not download $base/$file."
-  curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" || die "Could not download the checksums."
-  want=$(grep " $file\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)
-  [ -n "$want" ] || die "$file is not listed in SHA256SUMS."
-fi
+  mirror="${FRY_NODE_MIRROR:-https://nodejs.org/dist}/latest-v$NODE_MAJOR.x"
+  fetch "$mirror/SHASUMS256.txt" "$tmp/node.sums" || die "Could not reach $mirror."
+  file=$(awk -v s="-$os-$arch.tar.gz" 'index($2, s) { print $2; exit }' "$tmp/node.sums")
+  [ -n "$file" ] || die "Node.js has no build for $os $arch."
+  name=${file%.tar.gz}
+  if [ ! -x "$APP/node/$name/bin/node" ]; then
+    say "Downloading Node.js ($name), for Fry's own use"
+    fetch "$mirror/$file" "$tmp/$file" || die "Could not download $mirror/$file."
+    check "$tmp/$file" "$tmp/node.sums" "$file"
+    mkdir -p "$tmp/node"
+    tar -xzf "$tmp/$file" -C "$tmp/node"
+    # Headers and manuals are not needed to run anything.
+    rm -rf "${tmp:?}/node/${name:?}/include" "${tmp:?}/node/${name:?}/share"
+    recent "$tmp/node/$name/bin/node" || die "The downloaded Node.js does not run here. It needs macOS 13.5 or later, or Linux with glibc 2.28 or later."
+    mkdir -p "$APP/node"
+    rm -rf "${APP:?}/node/${name:?}"
+    mv "$tmp/node/$name" "$APP/node/$name"
+  fi
+  ln -sfn "$name" "$APP/node/current"
+  NODE="$APP/node/current/bin/node"
+}
 
-if [ -n "$want" ]; then
-  if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$tmp/fry.tar.gz" | cut -d' ' -f1)
-  else got=$(shasum -a 256 "$tmp/fry.tar.gz" | cut -d' ' -f1); fi
-  [ "$got" = "$want" ] || die "Checksum mismatch: expected $want, got $got. Nothing was installed."
-fi
+is_ours() { # is this command file one an installer wrote?
+  if [ -L "$1" ]; then
+    case "$(readlink "$1")" in "$APP"/*) return 0 ;; *) return 1 ;; esac
+  fi
+  grep -q "^# Fry's launcher" "$1" 2>/dev/null
+}
 
-mkdir -p "$tmp/x"
-tar -xzf "$tmp/fry.tar.gz" -C "$tmp/x"
-dir=$(find "$tmp/x" -mindepth 1 -maxdepth 1 -type d -name 'fry-*' | head -n 1)
-[ -n "$dir" ] && [ -f "$dir/RELEASE.json" ] || die "The tarball does not look like a Fry release."
-version=$(node -p "require('$dir/RELEASE.json').version")
+launcher() {
+  if { [ -e "$BIN/fry" ] || [ -L "$BIN/fry" ]; } && ! is_ours "$BIN/fry"; then
+    say "Replacing $BIN/fry, which was not put there by this installer. The old one is now $BIN/fry.old."
+    mv -f "$BIN/fry" "$BIN/fry.old"
+  fi
+  system=$NODE
+  [ "$NODE" = "$APP/node/current/bin/node" ] && system=
+  {
+    say '#!/bin/sh'
+    say "# Fry's launcher, written by install.sh. It names its Node.js, so a project that uses an"
+    say "# older one does not get in the way."
+    say "app=$(quote "$APP")"
+    say "system=$(quote "$system")"
+    # shellcheck disable=SC2016
+    say 'for node in "$system" "$app/node/current/bin/node"; do
+  [ -n "$node" ] && [ -x "$node" ] && exec "$node" "$app/current/dist/main.js" "$@"
+done
+if command -v node >/dev/null 2>&1; then exec node "$app/current/dist/main.js" "$@"; fi
+echo "fry: the Node.js it was installed with is gone. Run the install command again." >&2
+exit 1'
+  } > "$tmp/fry"
+  chmod 755 "$tmp/fry"
+  # Moved into place, never written through a link an older installer left.
+  mv -f "$tmp/fry" "$BIN/fry"
+}
 
-mkdir -p "$APP" "$BIN"
-rm -rf "$APP/$version.new"
-mv "$dir" "$APP/$version.new"
-previous=""
-[ -L "$APP/current" ] && previous=$(basename "$(readlink "$APP/current")")
-printf '{ "version": "%s", "prefix": "%s", "repo": "%s", "previous": "%s", "installedAt": "%s" }\n' \
-  "$version" "$PREFIX" "$REPO" "$previous" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$APP/$version.new/.fry-install.json"
-rm -rf "$APP/$version"
-mv "$APP/$version.new" "$APP/$version"
-ln -sfn "$version" "$APP/current"
-chmod +x "$APP/$version/dist/main.js"
-ln -sfn "$APP/current/dist/main.js" "$BIN/fry"
+rc_files() { # the settings files of the user's shell
+  case "$(basename "${SHELL:-sh}")" in
+    zsh) say "${ZDOTDIR:-$HOME}/.zshrc" ;;
+    bash)
+      say "$HOME/.bashrc"
+      # Terminals on a Mac open login shells, which read only this one.
+      if [ "$(uname -s)" = Darwin ]; then say "$HOME/.bash_profile"; fi ;;
+    fish) say "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/fry.fish" ;;
+    *) say "$HOME/.profile" ;;
+  esac
+}
 
-say "Installed Fry $version in $APP/$version."
-case ":$PATH:" in
-  *":$BIN:"*) say "Run: fry" ;;
-  *) say "Add $BIN to your PATH, e.g. echo 'export PATH=\"$BIN:\$PATH\"' >> ~/.profile, then run: fry" ;;
-esac
+on_path() {
+  case ":$PATH:" in *":$BIN:"*) return 0 ;; *) return 1 ;; esac
+}
+
+add_path() {
+  on_path && { say "Run: fry"; return; }
+  shown=$(printf '%s' "$BIN" | sed "s|^$HOME/|\$HOME/|")
+  line="export PATH=\"$shown:\$PATH\""
+  [ "$(basename "${SHELL:-sh}")" = fish ] && line="fish_add_path \"$shown\""
+  if [ "${FRY_NO_MODIFY_PATH:-}" = 1 ]; then
+    say "$BIN is not on your PATH. Add it with: $line"
+    say "Then run: fry"
+    return
+  fi
+  rc_files | while IFS= read -r f; do
+    grep -qF "$MARK" "$f" 2>/dev/null && continue
+    mkdir -p "$(dirname "$f")"
+    printf '\n%s\n%s\n' "$MARK" "$line" >> "$f" && say "Added $BIN to your PATH in $f."
+  done
+  say "Open a new terminal and run: fry"
+  say "Or in this one: $line && fry"
+}
+
+uninstall() {
+  [ -d "$APP" ] || [ -e "$BIN/fry" ] || { say "Fry is not installed in $PREFIX."; return; }
+  if { [ -e "$BIN/fry" ] || [ -L "$BIN/fry" ]; } && is_ours "$BIN/fry"; then rm -f "${BIN:?}/fry"; fi
+  # The app and its Node.js only: sessions are in the folder above, and stay.
+  rm -rf "${PREFIX:?}/share/fry/app"
+  rc_files | while IFS= read -r f; do
+    grep -qF "$MARK" "$f" 2>/dev/null || continue
+    awk -v m="$MARK" '$0 == m { skip = 1; next } skip { skip = 0; next } { print }' "$f" > "$tmp/rc"
+    # Written through, so a settings file that is a link stays one.
+    cat "$tmp/rc" > "$f"
+  done
+  say "Fry is removed. Your settings (${XDG_CONFIG_HOME:-$HOME/.config}/fry) and sessions (${XDG_DATA_HOME:-$HOME/.local/share}/fry) are still there."
+}
+
+main() {
+  REPO="${FRY_REPO:-shashank-jain1/fry}"
+  [ -n "${HOME:-}" ] || die "HOME is not set."
+  PREFIX="${FRY_PREFIX:-$HOME/.local}"
+  APP="$PREFIX/share/fry/app"
+  BIN="$PREFIX/bin"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fry-install.XXXXXX")
+  trap 'rm -rf "${tmp:?}"' EXIT
+  trap 'exit 130' INT TERM
+
+  case "${1:-}" in
+    --uninstall) uninstall; return ;;
+    "") ;;
+    *) die "Unknown option $1. The only one is --uninstall." ;;
+  esac
+  have tar || die "tar is needed to unpack Fry."
+
+  if [ -n "${FRY_TARBALL:-}" ]; then
+    [ -f "$FRY_TARBALL" ] || die "FRY_TARBALL=$FRY_TARBALL is not a file."
+    cp "$FRY_TARBALL" "$tmp/fry.tar.gz"
+    sums="$(dirname "$FRY_TARBALL")/SHA256SUMS"
+    if [ -f "$sums" ]; then check "$tmp/fry.tar.gz" "$sums" "$(basename "$FRY_TARBALL")"
+    else say "No SHA256SUMS next to $FRY_TARBALL: installing it without a checksum."; fi
+  else
+    if [ -n "${FRY_VERSION:-}" ]; then base="https://github.com/$REPO/releases/download/v${FRY_VERSION#v}"; file="fry-${FRY_VERSION#v}.tar.gz"
+    else base="https://github.com/$REPO/releases/latest/download"; file="fry.tar.gz"; fi
+    say "Downloading Fry from $base/$file"
+    fetch "$base/$file" "$tmp/fry.tar.gz" || die "Could not download $base/$file."
+    fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "Could not download the checksums."
+    check "$tmp/fry.tar.gz" "$tmp/SHA256SUMS" "$file"
+  fi
+  mkdir -p "$tmp/x"
+  tar -xzf "$tmp/fry.tar.gz" -C "$tmp/x"
+  dir=$(find "$tmp/x" -mindepth 1 -maxdepth 1 -type d -name 'fry-*' | head -n 1)
+  { [ -n "$dir" ] && [ -f "$dir/RELEASE.json" ]; } || die "The tarball does not look like a Fry release."
+
+  NODE=
+  if [ "${FRY_NODE:-}" != own ] && have node && recent "$(command -v node)"; then
+    # The program itself, not a version manager's stand-in for it.
+    NODE=$(node -p process.execPath)
+  else own_node; fi
+  version=$("$NODE" -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version' "$dir/RELEASE.json")
+  [ -n "$version" ] || die "The tarball does not say which version it is."
+
+  mkdir -p "$APP" "$BIN"
+  previous=""
+  [ -L "$APP/current" ] && previous=$(basename "$(readlink "$APP/current")")
+  [ "$previous" = "$version" ] && previous=""
+  "$NODE" -e 'const [f, version, prefix, repo, previous] = process.argv.slice(1); require("fs").writeFileSync(f, JSON.stringify({ version, prefix, repo, ...(previous ? { previous } : {}), installedAt: new Date().toISOString() }) + "\n")' \
+    "$dir/.fry-install.json" "$version" "$PREFIX" "$REPO" "$previous"
+  rm -rf "${APP:?}/${version:?}.new"
+  mv "$dir" "$APP/$version.new"
+  rm -rf "${APP:?}/${version:?}"
+  mv "$APP/$version.new" "$APP/$version"
+  ln -sfn "$version" "$APP/current"
+  launcher
+  "$BIN/fry" --version >/dev/null 2>&1 || die "Fry was installed in $APP/$version but did not start. Run $BIN/fry --version to see why."
+
+  say "Installed Fry $version in $APP/$version."
+  add_path
+}
+
+main "$@"

@@ -153,31 +153,56 @@ final class Hands {
       guard let v = value(e), v != before, !letters(wanted).isEmpty, letters(v) == letters(wanted) else { return nil }
       return v
     }
-    func done() -> JSON? {
-      if until(0.15, { took() }) { return ["ok": true] }
-      if let v = formatted() { return ["ok": true, "text": v] }
+    func done(_ via: String) -> JSON? {
+      if until(0.15, { took() }) { return ["ok": true, "via": via] }
+      if let v = formatted() { return ["ok": true, "via": via, "text": v] }
       return nil
     }
-    // 1. As typing does: replace everything through the cursor, so the app reacts to it.
-    if settable(e, kAXSelectedTextAttribute), set(e, kAXFocusedAttribute, true) == .success, until(0.2, { (attribute(e, kAXFocusedAttribute) as? NSNumber)?.boolValue == true }) {
-      var all = CFRange(location: 0, length: (attribute(e, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue ?? before.utf16.count)
-      if let range = AXValueCreate(.cfRange, &all), before.isEmpty || set(e, kAXSelectedTextRangeAttribute, range) == .success, set(e, kAXSelectedTextAttribute, wanted) == .success, let r = done() { return r }
+    /// The value itself. A web page hears about it; a Mac app's own field shows the text and may
+    /// never tell the app, so there it comes last.
+    func byValue() -> JSON? {
+      settable(e, kAXValueAttribute) && set(e, kAXValueAttribute, wanted) == .success ? done("value") : nil
     }
-    // 2. The value itself.
-    if settable(e, kAXValueAttribute), set(e, kAXValueAttribute, wanted) == .success, let r = done() { return r }
-    // 3. Real keys. Not with line breaks: in a chat box Return sends.
-    if !wanted.contains("\n"), bringForward(app, window: window(of: e)) {
+    /// As typing does: replace everything through the cursor, so the app reacts to it.
+    func byCursor() -> JSON? {
+      guard settable(e, kAXSelectedTextAttribute) else { return nil }
+      set(e, kAXFocusedAttribute, true)
+      guard until(0.2, { (attribute(e, kAXFocusedAttribute) as? NSNumber)?.boolValue == true }) else { return nil }
+      var all = CFRange(location: 0, length: (attribute(e, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue ?? before.utf16.count)
+      guard let range = AXValueCreate(.cfRange, &all), before.isEmpty || set(e, kAXSelectedTextRangeAttribute, range) == .success, set(e, kAXSelectedTextAttribute, wanted) == .success else { return nil }
+      return done("cursor")
+    }
+    let web = inWebPage(e)
+    if web, let r = byValue() { return r }
+    if let r = byCursor() { return r }
+    // A field takes the cursor only in the front window of some apps.
+    let front = bringForward(app, window: window(of: e))
+    if front, let r = byCursor() { return r }
+    // Real keys. Not with line breaks: in a chat box Return sends.
+    if front, !wanted.contains("\n") {
       set(e, kAXFocusedAttribute, true)
       let focused = until(0.3) { focusedElement().map { CFEqual($0, e) || within($0, e, 4) } ?? false }
       if focused, !secureFieldFocused() {
         _ = try input.keys(["combo": "cmd+a"])
         if wanted.isEmpty { _ = try input.keys(["combo": "backspace"]) } else { try input.type(wanted, app) }
         until(0.6, every: 0.02) { took() }
-        if let r = done() { return r }
+        if let r = done("keys") { return r }
       }
     }
+    if !web, let r = byValue() { return r }
     if let v = value(e), v != before { return ["ok": true, "text": v] }
     throw Fail("\(app.name) did not take the text.")
+  }
+
+  private func inWebPage(_ element: AXUIElement) -> Bool {
+    var e = element
+    for _ in 0..<60 {
+      guard let parent = isElement(attribute(e, kAXParentAttribute)), let role = attribute(parent, kAXRoleAttribute) as? String else { return false }
+      if role == "AXWebArea" { return true }
+      if role == "AXWindow" || role == "AXApplication" { return false }
+      e = parent
+    }
+    return false
   }
 
   private func read(_ node: Node) -> JSON {
@@ -280,6 +305,15 @@ final class Hands {
     to = max(0, min(1, to))
     guard abs(to - at) > 0.0001 else { return ["ok": true, "changed": false] }
     guard set(bar, kAXValueAttribute, NSNumber(value: to)) == .success else { throw Fail("\(app.name) did not scroll.") }
+    // The move is animated: done when the bar has stopped.
+    var last = at
+    var still = 0
+    until(1.0, every: 0.02) {
+      let v = (attribute(bar, kAXValueAttribute) as? NSNumber)?.doubleValue ?? to
+      still = abs(v - last) < 1e-7 && v != at ? still + 1 : 0
+      last = v
+      return still >= 3
+    }
     return ["ok": true, "changed": true]
   }
 

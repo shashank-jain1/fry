@@ -51,7 +51,9 @@ final class Node {
     var out: [String] = []
     func walk(_ n: Node) {
       for c in n.children where out.count < limit {
-        if (c.role == "label" || c.role == "link" || c.role == "text"), !c.name.isEmpty || c.data["text"] != nil {
+        if c.axRole == "AXCell", !c.name.isEmpty {
+          if !out.contains(c.name) { out.append(c.name) }
+        } else if (c.role == "label" || c.role == "link" || c.role == "text"), !c.name.isEmpty || c.data["text"] != nil {
           let t = c.role == "text" ? (c.data["text"] as? String ?? c.name) : c.name
           if !t.isEmpty, !out.contains(t) { out.append(t) }
         } else { walk(c) }
@@ -99,6 +101,10 @@ final class TreeReader {
       if let c = read(child, path: path + [i], window: origin, depth: depth + 1) { node.children.append(c) }
     }
     nameFromChildren(node)
+    // A row with one cell is that cell: its contents are shown once.
+    if axRole == "AXRow", node.children.count == 1, let cell = node.children.first, cell.axRole == "AXCell" { node.children = cell.children }
+    // Every cell of a list that has the focus says it has it.
+    if axRole == "AXCell", let states = node.data["states"] as? [String] { node.data["states"] = states.filter { $0 != "focused" } }
     labelFields(node)
     return node
   }
@@ -244,7 +250,7 @@ func stillThere(_ node: Node) -> Bool {
   switch node.source {
   case .own: return directName(a) == node.name
   case .label(let label):
-    guard let t = text(attribute(label, kAXValueAttribute))?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+    guard let t = text(attribute(label, kAXValueAttribute)).map(tidy) else { return false }
     return directName(a).isEmpty && (t == node.name || t == node.name + ":")
   case .contents: return TreeReader(budget: 60, seconds: 0.5).read(node.element, path: node.path, window: nil, depth: 1)?.name == node.name
   }

@@ -25,6 +25,13 @@ func isElement(_ value: AnyObject?) -> AXUIElement? {
   return (value as! AXUIElement)
 }
 
+/// Without surrounding space and the invisible marks some apps put around numbers.
+func tidy(_ s: String) -> String {
+  let marks: Set<Unicode.Scalar> = ["\u{200E}", "\u{200F}", "\u{2068}", "\u{2069}", "\u{FEFF}"]
+  let kept = s.unicodeScalars.contains(where: marks.contains) ? String(String.UnicodeScalarView(s.unicodeScalars.filter { !marks.contains($0) })) : s
+  return kept.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 /// An element's attributes as read at one moment.
 struct Attributes {
   private let values: [AnyObject]
@@ -44,7 +51,7 @@ struct Attributes {
     return v
   }
 
-  func string(_ name: String) -> String { ((self[name] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+  func string(_ name: String) -> String { tidy((self[name] as? String) ?? "") }
   func bool(_ name: String) -> Bool? { (self[name] as? NSNumber)?.boolValue }
 
   var frame: CGRect? {
@@ -180,10 +187,10 @@ func directName(_ a: Attributes) -> String {
   let title = a.string(kAXTitleAttribute)
   if !title.isEmpty { return title }
   let description = a.string(kAXDescriptionAttribute)
-  if role == "AXStaticText" || role == "AXHeading", let value = text(a[kAXValueAttribute])?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty { return value }
+  if role == "AXStaticText" || role == "AXHeading", let value = text(a[kAXValueAttribute]).map(tidy), !value.isEmpty { return value }
   if !description.isEmpty { return description }
   if let label = isElement(a[kAXTitleUIElementAttribute]), let value = text(attribute(label, kAXValueAttribute)) ?? text(attribute(label, kAXTitleAttribute)) {
-    let t = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    let t = tidy(value)
     if !t.isEmpty { return t.hasSuffix(":") ? String(t.dropLast()) : t }
   }
   let placeholder = a.string("AXPlaceholderValue")
@@ -192,7 +199,8 @@ func directName(_ a: Attributes) -> String {
     if let known = buttonNames[a.string(kAXSubroleAttribute)] { return known }
     let help = a.string(kAXHelpAttribute)
     if !help.isEmpty { return help }
-    return role == "AXButton" || role == "AXMenuButton" ? a.string("AXIdentifier") : ""
+    let id = a.string("AXIdentifier")
+    return (role == "AXButton" || role == "AXMenuButton") && !id.hasPrefix("_NS:") ? id : ""
   }
   return ""
 }

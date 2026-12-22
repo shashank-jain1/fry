@@ -523,7 +523,8 @@ export class LiveController {
         const summary = await this.run(name, v, action);
         this.setStatus({ actions: this.status.actions + 1, current: name });
         done++;
-        if (action.do !== "wait") await this.helper.settle(name);
+        // macOS announces a change as it happens, so a shorter silence is enough there.
+        if (action.do !== "wait") await this.helper.settle(name, this.mac ? 70 : undefined);
         if (action.expect) {
           // Some apps update a moment later: check again for a while before calling it unmet.
           let miss: string | undefined;

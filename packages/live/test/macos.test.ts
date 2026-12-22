@@ -120,7 +120,9 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
   });
 
   it("works in SwiftUI", async () => {
-    await helper.act({ ...target(await find("text", "City")), action: "set", text: "Porto" });
+    const set = await helper.act({ ...target(await find("text", "City")), action: "set", text: "Porto" });
+    // Not by writing the value: the field would show it and the app would never know.
+    expect(set.via).not.toBe("value");
     const all = walk((await helper.tree("form")).root);
     const fast = all.find((n) => n.name === "Fast delivery" && n.actions?.includes("click"));
     expect(fast, all.map((n) => `${n.role} "${n.name}"`).join("\n")).toBeDefined();

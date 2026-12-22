@@ -81,6 +81,16 @@ describe("live control on a terminal", () => {
       aborted++;
       abort();
     };
+    // Fry is not working: this is the user typing the next request, not taking over (Phase 9 §5).
+    helper.emit({ event: "user-input", idleMs: 2 });
+    expect(aborted).toBe(0);
+    let approvals: { callId: string }[] = [{ callId: "c1" }];
+    Object.defineProperty(first, "busy", { configurable: true, get: () => true });
+    Object.defineProperty(first, "pendingApprovals", { configurable: true, get: () => approvals });
+    // Nor is answering an approval.
+    helper.emit({ event: "user-input", idleMs: 2 });
+    expect(aborted).toBe(0);
+    approvals = [];
     helper.emit({ event: "user-input", idleMs: 2 });
     expect(aborted).toBe(1);
     expect(notices.at(-1)).toMatch(/paused: you used the mouse or keyboard/);
