@@ -40,6 +40,29 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
 
+  # The parts a person on Windows relies on. The other test files use shell scripts, Unix file
+  # modes or systems that Windows does not have as their fixtures.
+  test-windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: >-
+          pnpm exec vitest run
+          --exclude "**/dist/**" --exclude "**/node_modules/**"
+          --exclude "packages/core/test/{agents,checkpoints,exec,hooks,leases,manager,mcp,sandbox,trust,worktree}.test.ts"
+          --exclude "packages/cli/test/{agents,evals,gateway,gui-server,live,models,release,shortcuts,worker}.test.ts"
+          --exclude "packages/tui/test/customize.test.ts" --exclude "packages/vscode/**"
+      # Not a gate: what still fails here is a test's own fixture, but it is worth reading.
+      - run: pnpm exec vitest run packages/core/test/hooks.test.ts packages/core/test/agents.test.ts
+        continue-on-error: true
+
   # Fry Live's macOS driver (Phase 9): built for both processors, then driving real apps.
   mac-driver:
     runs-on: macos-15

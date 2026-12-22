@@ -37,6 +37,12 @@ It checks Node, the install, your config file (syntax and unknown keys), project
 
 **The Telegram bot does not answer.** Is `fry gateway` running (`fry gateway status`)? A new user must be approved: `fry gateway pending`, then `fry gateway pair <code>`.
 
+**Hey Fry does not hear its name.** `fry doctor` says what is missing. Its name is only heard with speech to text on this computer: `fry hey setup` shows the commands. On a Mac, allow the microphone for Hey Fry (or your terminal) in System Settings, Privacy & Security. Meanwhile the hotkey, or `fry hey talk`, makes it listen.
+
+**Hey Fry shows no orb on Linux.** The orb is part of the GNOME overlay. Run `fry live --install-overlay` (again, if an earlier Fry installed it), then log out and in. Other desktops have no orb.
+
+**Windows: "There is no shell here".** Fry runs commands in the bash of Git for Windows: `winget install Git.Git`, then start Fry again.
+
 ## Undoing changes
 
 `/undo` reverts the last turn's file changes; `/rewind` picks an earlier point. Both work from Fry's own snapshots, not your git history.

@@ -40,14 +40,14 @@ describe("starting commands on Windows", () => {
   });
 
   it("starts other batch files through cmd.exe, and refuses what it could misread", () => {
-    const l = launchable("other", ["a b", "c&d"], env, "win32");
-    expect(l).toEqual({ file: env.ComSpec, args: ["/d", "/s", "/c", `""${join(bin, "other.cmd")}" "a b" "c&d""`], windowsVerbatimArguments: true });
-    for (const bad of ['a" & calc', "%PATH%", "a\nb"]) expect(() => launchable("other", [bad], env, "win32"), bad).toThrow(/safely/);
+    const l = launchable("other", ["a b", "c=d"], env, "win32");
+    expect(l).toEqual({ file: env.ComSpec, args: ["/d", "/s", "/c", `""${join(bin, "other.cmd")}" "a b" "c=d""`], windowsVerbatimArguments: true });
+    for (const bad of ['a" b', "a & calc", "a|b", "a > b", "%PATH%", "a\nb"]) expect(() => launchable("other", [bad], env, "win32"), bad).toThrow(/safely/);
   });
 
   it.runIf(process.platform === "win32")("runs such a batch file for real", () => {
-    const { file, args, ...how } = launchable("other", ["a b", "c&d"], { ...process.env, PATH: bin });
-    expect(spawnSync(file, args, { ...how, encoding: "utf8" }).stdout.trim()).toBe("[a b] [c&d]");
+    const { file, args, ...how } = launchable("other", ["a b", "c-d"], { ...process.env, PATH: bin });
+    expect(spawnSync(file, args, { ...how, encoding: "utf8" }).stdout.trim()).toBe("[a b] [c-d]");
     const npm = launchable("npm", ["--version"]);
     expect(spawnSync(npm.file, npm.args, { windowsVerbatimArguments: npm.windowsVerbatimArguments ?? false, encoding: "utf8" }).stdout).toMatch(/^\d+\./);
   });

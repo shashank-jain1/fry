@@ -23,7 +23,8 @@ function script(dir: string, name: string, body: string): string {
   const file = join(dir, name);
   writeFileSync(file, `#!/bin/sh\n${body}\n`);
   chmodSync(file, 0o755);
-  return file;
+  // As a person writes it on Windows: bash eats backslashes.
+  return process.platform === "win32" ? file.replaceAll("\\", "/") : file;
 }
 
 /** One event, one matcher, the given commands. */

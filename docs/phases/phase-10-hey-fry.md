@@ -175,6 +175,12 @@ What the hosted machines showed that this computer could not:
 - UI Automation once left a question about a new window unanswered. Each read has a time limit and is asked again.
 - An editor that puts a star in its window's title made every element in it new. A window that only changed its title keeps its references, on every system.
 
+**Fry's other tests on Windows.** They had never run there. The first run failed 83 of 1,272. Most failures belong to the tests (shell scripts as fixtures, Unix file modes); these were faults in Fry, now fixed:
+- Agents installed by npm (Codex, some Claude Code installs) are batch files, which Node does not start by name, so Fry could not use them as its model. The program inside is now started directly.
+- Background jobs wrote nothing to their log.
+- Path rules such as `read(~/.ssh/**)` and `read(.env*)` missed the same file in other letters or slashes.
+- `fry trust` accepted nothing, and stopping an agent left what it had started running.
+
 Added on the way: typing that runs a command (a terminal, also as a panel in an editor; Explorer's address bar) is a gate in every mode, and "Don't save" counts as deleting.
 
 **Not checked:**

@@ -609,7 +609,7 @@ describe("Session on an agent backend", () => {
     session.subscribe((e) => {
       if (e.type !== "permission.requested") return;
       // A write inside the folder that the agent never asked about is asked here; allow that one.
-      const allow = e.request.tool === "read" || e.request.title.endsWith(join("sub", "new.txt"));
+      const allow = e.request.tool === "read" || e.request.title.endsWith("sub/new.txt");
       session.respond(e.request.callId, { decision: allow ? "allow-once" : "deny" });
     });
     await session.prompt("files");

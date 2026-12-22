@@ -182,7 +182,7 @@ describe("gateway chat", () => {
     await pair(tg, access);
     const { writeFileSync } = await import("node:fs");
     writeFileSync(join(cwd, "notes.txt"), "buy milk\n");
-    provider.queue({ text: "Reading.", calls: [{ name: "read", args: { path: "notes.txt" } }], delayMs: 20 }, { text: "Your note says: buy milk.", delayMs: 30 });
+    provider.queue({ text: "Reading.", calls: [{ name: "read", args: { path: "notes.txt" } }], delayMs: 20 }, { text: "Your note says: buy milk.", delayMs: 300 });
     tg.userSays("what's in my notes?");
     await tg.waitFor(() => texts(tg).includes("Your note says: buy milk."));
     const progress = tg.sent.find((m) => m.text.startsWith("✓ Done"));

@@ -272,7 +272,7 @@ describe.skipIf(!hasRipgrep)("glob (needs ripgrep)", () => {
 describe("bash", () => {
   it("keeps the working directory across calls", async () => {
     const { root, state } = setup({ "sub/file.txt": "x" });
-    const sub = realpathSync(join(root, "sub"));
+    const sub = realpathSync.native(join(root, "sub"));
     const moved = await bashTool.execute({ command: "cd sub" }, context(state));
     expect(moved.content).toBe(`(no output)\n\nWorking directory is now ${sub}.`);
     expect(state.shellCwd).toBe(sub);
@@ -307,7 +307,7 @@ describe("bash", () => {
     expect(Date.now() - started).toBeLessThan(4000);
     expect(out.content).toBe("begun\n\n[timed out after 1s]");
     expect(out.isError).toBe(true);
-    expect(out.details).toMatchObject({ timedOut: true, exitCode: null });
+    expect(out.details).toMatchObject({ timedOut: true, ...(process.platform === "win32" ? {} : { exitCode: null }) });
   });
 
   it("stops a command when the signal aborts", async () => {

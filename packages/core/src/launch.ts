@@ -25,8 +25,9 @@ export function launchable(command: string, args: readonly string[], env: NodeJS
     const beside = join(dirname(found), "node.exe");
     return { file: existsSync(beside) ? beside : (findOnPath("node", env, platform) ?? process.execPath), args: [inner, ...args] };
   }
-  // cmd.exe reads the line again: inside quotes only these can still change what it means.
-  const unsafe = [found, ...args].find((a) => /["%!\r\n]/.test(a));
+  // cmd.exe reads the line, and the file may use an argument without its quotes: then these run
+  // or change something. No quoting is right for every file, so they are refused.
+  const unsafe = args.find((a) => /["%!&|<>^\r\n]/.test(a)) ?? (/["%!\r\n]/.test(found) ? found : undefined);
   if (unsafe !== undefined) throw new Error(`Fry cannot pass ${JSON.stringify(unsafe)} to ${found} safely.`);
   const line = [found, ...args].map((a) => `"${a}"`).join(" ");
   return { file: env.ComSpec ?? env.COMSPEC ?? join(env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe"), args: ["/d", "/s", "/c", `"${line}"`], windowsVerbatimArguments: true };
