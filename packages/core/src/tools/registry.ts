@@ -52,6 +52,7 @@ export function createToolState(root: string, spillDir: string): ToolSessionStat
     files: new FileTracker(),
     spill: new Spill(spillDir),
     jobs: new Map(),
+    detachable: new Map(),
     todos: [],
   };
 }

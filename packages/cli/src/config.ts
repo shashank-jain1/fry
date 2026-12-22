@@ -16,6 +16,8 @@ export interface FryConfig {
   /** Permission mode to start in. */
   mode?: PermissionMode;
   permissions?: PermissionRules;
+  /** How freely the model may ask you things: "normal", "few" (one round in a turn), or "never". */
+  questions?: "normal" | "few" | "never";
   /** Model calls allowed in one turn. */
   maxSteps?: number;
   /** A cheap model for session titles (and summaries, with context.summaryModel "small"). */

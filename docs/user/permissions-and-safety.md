@@ -113,6 +113,17 @@ Skills, commands and agents load anywhere, because they can only ask the model t
 
 **Changes made during a session.** A command or tool could rewrite a trusted project's `.mcp.json`, hook settings or script workflows, and the next session would run them. So when a Fry session changes one of those files, Fry says so, and the file is not loaded again until you have read it and run `fry trust` again. Your own later edits load as usual.
 
+## Answering an approval
+
+Besides yes, yes for this session and no, you can:
+
+- **change the command**, then run it. Fry's model is told what really ran, and a forbidden command stays forbidden;
+- say **yes to all** when several wait. Actions Fry always asks about are still answered one by one.
+
+Each request says whether `/undo` can bring the change back. That comes from Fry's code, not from the model.
+
+MCP servers may ask you for input in the same way as Fry does, with the server's name on the card. Requests for passwords, keys and tokens are refused.
+
 ## Undo
 
 File tools follow symbolic links to where they really point, so a link inside the project that points outside it counts as outside.

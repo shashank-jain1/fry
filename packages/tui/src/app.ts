@@ -22,11 +22,11 @@ import {
   type WorkflowEvent,
   type WorkflowRun,
 } from "@fry/core";
-import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, launchable, type MemoryStore, providerRecipe, shellText } from "@fry/core";
+import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, launchable, type MemoryStore, providerRecipe, shellText, workText } from "@fry/core";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { CONTEXT_COMMANDS, runContextCommand } from "./context-commands.js";
-import { COMMANDS, INIT_PROMPT, withAttachments } from "./shared.js";
+import { COMMANDS, INIT_PROMPT, pauseWork, withAttachments } from "./shared.js";
 import {
   CombinedAutocompleteProvider,
   type Component,
@@ -42,9 +42,10 @@ import {
   VStack,
 } from "@earendil-works/pi-tui";
 import { type ApprovalAnswer, ApprovalPanel } from "./approval.js";
+import { QuestionPanel } from "./question.js";
 import { Banner } from "./banner.js";
 import { copyToClipboard } from "./clipboard.js";
-import { MODE_DESCRIPTIONS, modeBadge, type NoticeLevel, NoticeView, StatusBar, splitAttachments, WorkingIndicator } from "./components.js";
+import { MODE_DESCRIPTIONS, modeBadge, type NoticeLevel, NoticeView, StatusBar, type QueuedLine, splitAttachments, WorkingIndicator } from "./components.js";
 import { Picker, SecretPrompt } from "./picker.js";
 import { formatCost, formatPercent, formatTokens, modelLabel, prettyModel, relativeTime, shortenPath } from "./format.js";
 import { Theme, type ThemeColors } from "./theme.js";
@@ -197,6 +198,9 @@ export interface WorkflowLauncher {
 
 const EFFORTS: Effort[] = ["off", "low", "medium", "high", "max"];
 
+/** While Fry works: at its next step, after its current work, or at once. */
+type SendWhen = "steer" | "next" | "now";
+
 /** The interactive chat screen. All state comes from session events; the UI only draws them. */
 export class ChatApp {
   private readonly opts: ChatAppOptions;
@@ -214,6 +218,7 @@ export class ChatApp {
   private readonly inputSlot = new Container();
   private readonly editor: Editor;
   private readonly approval: ApprovalPanel;
+  private readonly question: QuestionPanel;
   private readonly status: StatusBar;
   /** The built-in status line plus the user's status-line command, if any. */
   private readonly statusArea: StatusArea;
@@ -234,6 +239,8 @@ export class ChatApp {
   private agentReported?: { agent: string; model: string };
   private showThinking = false;
   private lastCtrlC = 0;
+  /** How the message being sent is delivered while Fry works. */
+  private sendWhen: SendWhen = "steer";
   private exit?: () => void;
 
   constructor(opts: ChatAppOptions) {
@@ -277,6 +284,11 @@ export class ChatApp {
     this.editor.onSubmit = (text) => this.submit(text);
     this.approval = new ApprovalPanel(this.theme, { armDelayMs: opts.approvalDelayMs ?? 300 });
     this.approval.onDecision = (callId, answer) => this.decide(callId, answer);
+    this.approval.onAllowAll = () => {
+      for (const r of [...this.approvals]) if (!r.gate) this.decide(r.callId, { decision: "allow-once" });
+    };
+    this.question = new QuestionPanel(this.theme, { armDelayMs: opts.approvalDelayMs ?? 300 });
+    this.question.onAnswer = (id, answers) => this.session.answer(id, answers);
     this.inputSlot.addChild(this.editor);
 
     if (isViewportTUI(this.tui)) {
@@ -335,10 +347,11 @@ export class ChatApp {
    * "/name" runs a command, "!command" runs a shell command without the model, and each
    * "@path" naming a file in the working directory attaches that file to the message.
    */
-  submit(text: string): void {
+  submit(text: string, when: SendWhen = "steer"): void {
     const trimmed = text.trim();
     if (!trimmed) return;
     this.editor.addToHistory(trimmed);
+    this.sendWhen = when;
     if (trimmed.startsWith("/")) {
       void this.command(trimmed);
       return;
@@ -349,7 +362,21 @@ export class ChatApp {
     }
     const { text: message, read } = this.withAttachments(trimmed);
     this.session.markRead(read);
-    void this.session.prompt(message);
+    this.send(message, when);
+  }
+
+  private send(message: string, when: SendWhen): void {
+    if (when === "now") void this.session.promptNow(message);
+    else void this.session.prompt(message, { when });
+  }
+
+  /** Put messages that will not be sent back into the input, ahead of what is typed there. */
+  private giveBack(messages: readonly string[]): void {
+    if (messages.length === 0) return;
+    const typed = this.editor.getExpandedText();
+    this.editor.setText([...messages.map((m) => splitAttachments(m).text), ...(typed.trim() ? [typed] : [])].join("\n\n"));
+    this.working.setQueued(this.queuedLines());
+    this.tui.requestRender();
   }
 
   /** Built-in commands, then the user's commands and skills that do not clash with them. */
@@ -377,7 +404,7 @@ export class ChatApp {
     const { text: withFiles, read } = this.withAttachments(expanded);
     const files = withFiles.slice(expanded.length);
     this.session.markRead(read);
-    void this.session.prompt(`${typed}\n\n<command-expansion name="${name}">\n${expanded}\n</command-expansion>${files}`);
+    this.send(`${typed}\n\n<command-expansion name="${name}">\n${expanded}\n</command-expansion>${files}`, this.sendWhen);
   }
 
   stop(): void {
@@ -478,6 +505,11 @@ export class ChatApp {
     this.updateTodos();
     this.banner.update({ model: this.modelText(), session: shortId(session.id) });
     this.unsubscribe = session.subscribe((event) => this.onEvent(event));
+    const unsent = session.takeLeftover();
+    if (unsent.length > 0) {
+      this.giveBack(unsent);
+      this.notice("info", `${unsent.length === 1 ? "A message was" : `${unsent.length} messages were`} still waiting when this session ended. ${unsent.length === 1 ? "It is" : "They are"} back in the input: press enter to send.`);
+    }
     this.refreshStatus();
     this.setTitle();
     this.tui.requestRender();
@@ -488,7 +520,7 @@ export class ChatApp {
     if (isLogged(event)) this.builder.logged(event);
     switch (event.type) {
       case "user.message":
-        this.working.setQueued(this.queuedTexts());
+        this.working.setQueued(this.queuedLines());
         this.setTitle();
         break;
       case "assistant.started":
@@ -552,8 +584,15 @@ export class ChatApp {
       case "permission.resolved":
         this.removeApproval(event.callId);
         break;
+      case "question.asked":
+      case "question.closed":
+        this.syncInput();
+        break;
+      case "assumption.made":
+        this.notice("info", `Fry assumes: ${event.assumption.assumed}\n${event.assumption.question} If you want something else (${event.assumption.options.join(", ")}): /change <what you want>`);
+        break;
       case "turn.queued":
-        this.working.setQueued(this.queuedTexts());
+        this.working.setQueued(this.queuedLines());
         break;
       case "turn.idle":
         if (!this.workflow) {
@@ -597,8 +636,9 @@ export class ChatApp {
   }
 
   /** Waiting messages as typed, without attached files. */
-  private queuedTexts(): string[] {
-    return this.session.queued.map((q) => splitAttachments(q).text);
+  private queuedLines(): QueuedLine[] {
+    const edit = this.keymap.label("app.takeBack");
+    return this.session.waiting.map((m) => ({ text: splitAttachments(m.text).text, steer: m.when === "steer" && this.session.steerable, ...(edit === "unbound" ? {} : { hint: `${edit === "up" ? "↑" : edit} to edit` }) }));
   }
 
   private startTicker(): void {
@@ -796,8 +836,11 @@ export class ChatApp {
     const next = this.approvals[0];
     if (next) this.approval.show(next, { index: 1, total: this.approvals.length });
     else this.approval.clear();
+    const asked = this.session.pendingQuestions?.[0];
+    if (asked) this.question.show(asked);
+    else this.question.clear();
     // An approval comes first; a picker waits under it and comes back after.
-    const target: Component = next ? this.approval : (this.panel ?? this.editor);
+    const target: Component = next ? this.approval : (this.panel ?? (asked ? this.question : this.editor));
     if (this.inputSlot.children[0] !== target) {
       this.inputSlot.clear();
       this.inputSlot.addChild(target);
@@ -861,9 +904,9 @@ export class ChatApp {
     }
     if (keys.matches(data, "app.interrupt")) {
       // With an approval on screen, esc belongs to the panel: it denies, or leaves the feedback input.
-      if (this.approvals.length > 0) return undefined;
+      if (this.approvals.length > 0 || this.inputSlot.children[0] === this.question) return undefined;
       if (this.session.busy || this.session.shellRunning) {
-        this.session.abort();
+        this.giveBack(this.session.abort());
         return { consume: true };
       }
       if (this.workflow) {
@@ -874,7 +917,7 @@ export class ChatApp {
     }
     if (keys.matches(data, "app.quit")) {
       if (this.session.busy) {
-        this.session.abort();
+        this.giveBack(this.session.abort());
       } else if (this.editor.getText().length > 0) {
         this.editor.setText("");
       } else if (Date.now() - this.lastCtrlC < 1500) {
@@ -888,6 +931,22 @@ export class ChatApp {
     if (keys.matches(data, "app.exit") && this.inputSlot.children[0] === this.editor && this.editor.getText().length === 0) {
       this.stop();
       return { consume: true };
+    }
+    if (this.inputSlot.children[0] === this.editor) {
+      if (keys.matches(data, "app.takeBack") && this.editor.getText().length === 0) {
+        const message = this.session.takeBack();
+        if (message !== undefined) {
+          this.giveBack([message]);
+          return { consume: true };
+        }
+      }
+      const when = keys.matches(data, "app.sendNext") ? "next" : keys.matches(data, "app.sendNow") ? "now" : undefined;
+      if (when && this.editor.getText().trim()) {
+        const text = this.editor.getExpandedText();
+        this.editor.setText("");
+        this.submit(text, when);
+        return { consume: true };
+      }
     }
     // Keys that open a picker or a list: only while the editor has the input.
     if (this.approvals.length === 0) {
@@ -987,6 +1046,7 @@ export class ChatApp {
     this.tui.invalidate();
     this.editor.invalidate();
     this.approval.invalidate();
+    this.question.invalidate();
     this.panel?.invalidate();
     this.tui.requestRender(true);
   }
@@ -1073,6 +1133,31 @@ export class ChatApp {
         this.session.close();
         this.attach(this.opts.newSession(this.session.model));
         return this.notice("success", "New session started.");
+      case "change": {
+        const last = this.session.assumptions.at(-1);
+        if (!last) return this.notice("info", "Fry has assumed nothing in this turn that you could change. Just say what you want.");
+        if (!arg) return this.notice("info", `Fry assumes: ${last.assumed}. To change it: /change <what you want instead>`);
+        this.session.object(last.id, arg);
+        return;
+      }
+      case "status":
+        return this.notice("info", workText(this.session));
+      case "pause":
+        return this.notice("info", pauseWork(this.session));
+      case "btw": {
+        if (!arg) return this.notice("info", "Usage: /btw <question>");
+        const { session } = this;
+        this.notice("info", `On the side: ${arg}`);
+        void session.aside(arg).then(
+          (answer) => session === this.session && this.notice("info", `↳ ${arg}\n\n${answer}`),
+          (error: unknown) => this.notice("warning", `No answer to "${arg}": ${error instanceof Error ? error.message : String(error)}`),
+        );
+        return;
+      }
+      case "next":
+      case "now":
+        if (!arg) return this.notice("info", `Usage: /${name} <message>`);
+        return this.submit(line.slice(1 + name.length), name === "next" ? "next" : "now");
       case "thinking":
         return this.toggleThinking();
       case "theme":
@@ -1718,7 +1803,9 @@ function helpText(t: Theme, custom: readonly CommandInfo[] = [], skills: readonl
     "",
     t.bold("Keys"),
     `${t.fg("accent", "enter".padEnd(11))} send · shift+enter or alt+enter for a new line`,
-    `${t.fg("accent", key("app.interrupt", "esc"))} interrupt the reply (work so far is kept)`,
+    `${t.fg("accent", key("app.sendNext", "alt+n"))} while Fry works: send after the current work`,
+    `${t.fg("accent", key("app.takeBack", "up"))} with an empty input: take back the last waiting message`,
+    `${t.fg("accent", key("app.interrupt", "esc"))} interrupt the reply (work so far is kept); waiting messages come back`,
     `${t.fg("accent", key("app.quit", "ctrl+c"))} interrupt, clear the input, or press twice to quit`,
     `${t.fg("accent", "tab".padEnd(11))} complete commands and file paths`,
     `${t.fg("accent", key("app.cycleMode", "shift+tab"))} cycle the permission mode: ${PERMISSION_MODES.join(" → ")}`,
@@ -1728,7 +1815,7 @@ function helpText(t: Theme, custom: readonly CommandInfo[] = [], skills: readonl
     `${t.fg("accent", "!command".padEnd(11))} run a shell command yourself; its output goes to Fry with your next message`,
     `${t.fg("accent", "@path".padEnd(11))} attach a file from this folder to your message`,
     "",
-    "Typing while Fry works sends your message at the next step.",
+    "Typing while Fry works sends your message at the next step. /next waits for the end; /now does not wait.",
   ].join("\n");
 }
 

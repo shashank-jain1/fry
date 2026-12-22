@@ -60,6 +60,9 @@ export function watchForNotifications(session: Session, config: NotifyConfig = {
       case "permission.requested":
         if (config.approvals !== false) send("Fry needs approval", event.request.title);
         break;
+      case "question.asked":
+        if (config.approvals !== false) send(event.request.plan ? "Fry has a plan" : "Fry asks", event.request.questions[0]?.question ?? "");
+        break;
       case "budget.warning":
         send("Fry budget", `${Math.round(event.share * 100)}% used (${event.detail}).`);
         break;

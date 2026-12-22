@@ -132,11 +132,12 @@ export function whisperServer(opts: { program: string; model: string; threads?: 
     const last = said.trim().split("\n").pop();
     throw new Error(`The speech server did not start in time${last ? ` (its last words: ${last})` : ""}.`);
   };
-  const infer = async (wav: Buffer, signal: AbortSignal): Promise<string> => {
+  const infer = async (wav: Buffer, signal: AbortSignal, hint?: string): Promise<string> => {
     const form = new FormData();
     form.append("file", new Blob([new Uint8Array(wav)], { type: "audio/wav" }), "speech.wav");
     form.append("response_format", "json");
     form.append("temperature", "0");
+    if (hint) form.append("prompt", hint);
     // The part of whisper's 30-second window to work on: an utterance is short, and this is most of the time.
     form.append("audio_ctx", String(Math.min(1500, Math.max(512, Math.ceil((seconds(wav) + 2) * 50)))));
     const res = await fetch(`http://127.0.0.1:${port}/inference`, { method: "POST", body: form, signal });
@@ -151,17 +152,18 @@ export function whisperServer(opts: { program: string; model: string; threads?: 
 
   return {
     name: `whisper-server (${basename(opts.model)}, on this computer)`,
+    hints: true,
     start,
     stop() {
       child?.kill();
       child = undefined;
       starting = undefined;
     },
-    async transcribe(wav, signal) {
+    async transcribe(wav, signal, hint) {
       if (!child) starting = undefined;
       await start();
       const timeout = AbortSignal.timeout(30_000);
-      return infer(wav, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      return infer(wav, signal ? AbortSignal.any([signal, timeout]) : timeout, hint);
     },
   };
 }

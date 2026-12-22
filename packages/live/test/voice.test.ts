@@ -171,6 +171,39 @@ describe("the voice loop", () => {
     expect(helper.listening).toBeUndefined();
   });
 
+  it("listens again with its name as a hint when speech to text did not know it", async () => {
+    const helper = new FakeHelper([mailApp()]);
+    const { target, log } = fakeTarget();
+    const asked: (string | undefined)[] = [];
+    // What whisper really writes, without the hint and with it.
+    const script: [string, string][] = [
+      ["Hey, Brian, what time is it?", "Hey Fry, what time is it?"],
+      ["Hey Brian, call me", "Hey Brian, call me."],
+      ["Fried rice is ready", "Fry rice is ready."],
+      ["Hey Friday, good morning", "Hey Fry, good morning."],
+      ["", "Hey Fry."],
+    ];
+    let at = 0;
+    const hinting: Transcriber = {
+      name: "x",
+      hints: true,
+      transcribe: async (_wav, _signal, hint) => {
+        asked.push(hint);
+        const [plain, hinted] = script[at]!;
+        return hint ? hinted : plain;
+      },
+    };
+    const voice = new VoiceControl(helper, hinting, target);
+    await voice.start();
+    for (; at < script.length; at++) {
+      speech(helper);
+      await voice["queue"];
+    }
+    expect(log).toEqual(['send "what time is it?"']);
+    // Not asked again about a weekday, nor about nothing.
+    expect(asked).toEqual([undefined, "Hey Fry.", undefined, "Hey Fry.", undefined, "Hey Fry.", undefined, undefined]);
+  });
+
   it("lets the work go on when the speech was not for Fry, or was a click", async () => {
     const helper = new FakeHelper([mailApp()]);
     const { target, log, state } = fakeTarget();

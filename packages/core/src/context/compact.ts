@@ -178,6 +178,7 @@ export interface RestoreInput {
   instructions: InstructionFile[];
   snapshot: Record<string, string>;
   todos: TodoItem[];
+  plan?: string;
   /** Files whose latest use is at or after this sequence number are in the kept tail already. */
   keptFromSeq: number;
   /** Token budget for re-read files; defaults to 15k. Scale it to the window so a summary frees room. */
@@ -221,7 +222,7 @@ export function buildRestoreSet(input: RestoreInput): RestoreSet {
     budget -= used;
     files.push({ path: displayPath(input.root, f.path), text: shown.join("\n"), totalLines: lines.length, shownLines: shown.length });
   }
-  return { instructions: input.instructions, snapshot: input.snapshot, todos: input.todos, files };
+  return { instructions: input.instructions, snapshot: input.snapshot, todos: input.todos, ...(input.plan ? { plan: input.plan } : {}), files };
 }
 
 export function keepTailBudget(usable: number, settings: Pick<ContextSettings, "keepTail">): number {

@@ -4,9 +4,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { homedir, networkInterfaces } from "node:os";
 import { extname, isAbsolute, join, normalize, resolve, sep } from "node:path";
-import { type ApprovalResponse, PERMISSION_MODES, type PermissionMode, SessionBusyError } from "@fry/core";
+import { type ApprovalResponse, PERMISSION_MODES, type PermissionMode, type QuestionAnswer, SessionBusyError } from "@fry/core";
 import { topLevel } from "../worker.js";
 import { commandList, type CommandContext, message, promptText, runCommand, switchModel } from "./commands.js";
+import { typedText } from "@fry/tui";
 import type { GuiHost } from "./host.js";
 import { type Attachable, Follower, type GuiSessionHandle, LiveSession, SseClient } from "./live.js";
 import { RunRegistry } from "./runs.js";
@@ -359,13 +360,31 @@ export class GuiServer {
           case "command":
             return this.json(res, 200, await runCommand(typeof body.line === "string" ? body.line : "", ctx));
           case "abort":
-            live.session.abort();
+            // Messages that waited go back to the browser that stopped the work.
+            return this.json(res, 200, { returned: live.session.abort().map(typedText) });
+          case "take-back": {
+            const text = live.session.takeBack(typeof body.id === "string" ? body.id : undefined);
+            if (text === undefined) throw new HttpError(409, "The model has that message already.");
+            return this.json(res, 200, { text: typedText(text) });
+          }
+          case "send-now":
+            if (!live.session.sendNow(String(body.id ?? ""))) throw new HttpError(409, "That message is not waiting any more.");
             return this.json(res, 200, {});
+          case "answer": {
+            const answers = Array.isArray(body.answers) ? body.answers.map(questionAnswer) : [];
+            if (!live.session.answer(String(body.id ?? ""), answers)) throw new HttpError(409, "That question was already answered.");
+            return this.json(res, 200, {});
+          }
+          case "object": {
+            const text = typeof body.text === "string" ? body.text : "";
+            if (!live.session.object(String(body.id ?? ""), text)) throw new HttpError(409, "That is no longer something you can change here. Just say what you want.");
+            return this.json(res, 200, {});
+          }
           case "respond": {
             const callId = typeof body.callId === "string" ? body.callId : "";
             const decision = body.decision;
             if (decision !== "allow-once" && decision !== "allow-session" && decision !== "deny") throw new HttpError(400, "decision must be allow-once, allow-session or deny.");
-            const response: ApprovalResponse = { decision, ...(typeof body.feedback === "string" && body.feedback ? { feedback: body.feedback } : {}) };
+            const response: ApprovalResponse = { decision, ...(typeof body.feedback === "string" && body.feedback ? { feedback: body.feedback } : {}), ...(typeof body.command === "string" && body.command ? { command: body.command } : {}) };
             if (!this.runs.respond(live, callId, response)) {
               if (!live.session.pendingApprovals.some((r) => r.callId === callId)) throw new HttpError(409, "That request was already answered.");
               live.session.respond(callId, response);
@@ -555,4 +574,13 @@ export class GuiServer {
     const parent = resolve(dir, "..");
     return { path: dir, ...(parent !== dir ? { parent } : {}), folders: names };
   }
+}
+
+/** An answer from a browser, with only what an answer may hold. */
+function questionAnswer(a: unknown): QuestionAnswer {
+  const { choices, text } = (a ?? {}) as { choices?: unknown; text?: unknown };
+  return {
+    ...(Array.isArray(choices) ? { choices: choices.filter((c): c is number => Number.isInteger(c)) } : {}),
+    ...(typeof text === "string" && text.trim() ? { text: text.trim() } : {}),
+  };
 }

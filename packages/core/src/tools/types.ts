@@ -25,6 +25,8 @@ export interface ToolSessionState {
   readonly spill: Spill;
   /** Background shell jobs started in this session. */
   readonly jobs: Map<string, BackgroundJob>;
+  /** Running commands that can go on in the background, by call id: calling one ends its wait, not the command. */
+  readonly detachable: Map<string, () => void>;
   /** The latest todo list. */
   todos: TodoItem[];
   /** Capabilities the session provides to tools that need more than files and a shell. */
@@ -80,6 +82,8 @@ export interface ToolServices {
   };
   /** A short transcript of one session: user and assistant messages. */
   transcript?(sessionId: string): { title: string | null; cwd: string; createdAt: number; text: string } | undefined;
+  /** Questions to the user (Phase 11 §3). Absent when nobody can answer. */
+  ask?: import("./ask-user.js").AskService;
   runSubagent?(request: SubagentRequest, ctx: ToolContext): Promise<SubagentResult>;
 }
 

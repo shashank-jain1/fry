@@ -379,11 +379,11 @@ export class TelegramAdapter implements ChatAdapter {
     await this.call("sendChatAction", { chat_id: chatId, action: "typing" });
   }
 
-  async ask(chatId: string, text: string, buttons: Button[]): Promise<MessageRef> {
+  async ask(chatId: string, text: string, buttons: Button[], stacked = false): Promise<MessageRef> {
     const chunks = this.chunks(text);
     const last = chunks.pop()!;
     for (const chunk of chunks) await this.sendChunk(chatId, chunk);
-    return this.sendChunk(chatId, last, { reply_markup: { inline_keyboard: keyboard(buttons) } });
+    return this.sendChunk(chatId, last, { reply_markup: { inline_keyboard: stacked ? buttons.flatMap((b) => keyboard([b])) : keyboard(buttons) } });
   }
 
   async settle(ref: MessageRef, text: string): Promise<void> {

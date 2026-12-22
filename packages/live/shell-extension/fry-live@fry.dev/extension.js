@@ -3,8 +3,10 @@
 // never acts on the screen itself, and it does nothing until Fry Live calls it.
 
 import Clutter from 'gi://Clutter';
+import Cogl from 'gi://Cogl';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
@@ -14,7 +16,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const VERSION = '2';
+const VERSION = '3';
 const NAME = 'dev.fry.Live.Shell';
 const PATH = '/dev/fry/Live/Shell';
 const XML = `<node><interface name="${NAME}">
@@ -37,9 +39,85 @@ const XML = `<node><interface name="${NAME}">
 const COLOURS = {live: '#ff5f1f', paused: '#f5c211', listening: '#3584e4', stopped: '#9a9996'};
 // The assistant's orb (Phase 10 §7): one colour a state, as [r, g, b] from 0 to 1.
 const ORB = {listening: [0.29, 0.62, 1], thinking: [0.62, 0.45, 1], working: [1, 0.42, 0.17], speaking: [0.24, 0.82, 0.62], asking: [0.96, 0.76, 0.07]};
-const ORB_WORDS = {listening: 'Listening…', thinking: 'Thinking…', working: 'Working…', speaking: '', asking: 'Yes or no?'};
+const ORB_WORDS = {listening: 'Listening…', asking: 'Yes or no?'};
 const ORB_SIZE = 132;
 const ORB_FRAME_MS = 33;
+
+// The light around the screen: one shader over the whole monitor. "distance" is how far a point is
+// from the nearest edge, "around" how far it is along the border, from 0 to 1. Everything that
+// moves goes round a whole number of times, so there is no seam.
+const GLOW_FRAME_MS = 16;
+const GLOW_DECLARATIONS = `
+uniform vec2 size;
+uniform float time;
+uniform float born;
+uniform float lively;
+uniform float warm;
+const float TAU = 6.2831853;
+// A light with a long tail and a short, soft front.
+float runner(float x) {
+    x = fract(x);
+    return max(pow(1.0 - x, 12.0), pow(x, 90.0));
+}
+vec3 tint(float x) {
+    x = fract(x) * 5.0;
+    vec3 violet = mix(vec3(0.56, 0.30, 1.00), vec3(1.00, 0.72, 0.12), warm);
+    vec3 pink = mix(vec3(1.00, 0.24, 0.60), vec3(1.00, 0.55, 0.15), warm);
+    vec3 orange = vec3(1.00, 0.55, 0.22);
+    vec3 cyan = mix(vec3(0.16, 0.80, 1.00), vec3(1.00, 0.86, 0.40), warm);
+    vec3 blue = mix(vec3(0.24, 0.40, 1.00), vec3(1.00, 0.62, 0.10), warm);
+    float f = smoothstep(0.0, 1.0, fract(x));
+    if (x < 1.0) return mix(violet, pink, f);
+    if (x < 2.0) return mix(pink, orange, f);
+    if (x < 3.0) return mix(orange, cyan, f);
+    if (x < 4.0) return mix(cyan, blue, f);
+    return mix(blue, violet, f);
+}
+`;
+const GLOW_CODE = `
+vec2 p = (cogl_tex_coord_in[0].xy - 0.5) * size;
+float unit = min(size.x, size.y) / 1080.0;
+float corner = 26.0 * unit;
+vec2 q = abs(p) - size * 0.5 + corner;
+float distance_in = max(0.0, corner - length(max(q, 0.0)) - min(max(q.x, q.y), 0.0));
+// Nothing to do in the middle, which is most of the screen.
+if (distance_in > 420.0 * unit) {
+    cogl_color_out = vec4(0.0);
+} else {
+    float around = atan(p.x / size.x, p.y / size.y) / TAU;
+    float wave = 0.5 + 0.22 * sin(TAU * around * 2.0 + time * 1.7) + 0.16 * sin(TAU * around * 5.0 - time * 2.6) + 0.12 * sin(TAU * around * 9.0 + time * 3.9);
+    // It starts at the bottom and runs up both sides until it meets at the top.
+    float from_start = abs(around) * 2.0;
+    float front = born * 1.25;
+    float there = smoothstep(front, front - 0.22, from_start);
+    float crest = exp(-pow((from_start - front + 0.1) * 9.0, 2.0)) * (1.0 - smoothstep(0.85, 1.0, born));
+    float width = (24.0 + 72.0 * wave * (0.55 + 0.45 * lively) + 90.0 * crest) * unit;
+    vec3 hue = tint(around + time * 0.11 + 0.04 * sin(time * 0.9 + around * TAU * 3.0));
+    // Both edges of a corner add up, so there is no crease between them.
+    vec2 gap = size * 0.5 - abs(p);
+    float haze = (1.0 - (1.0 - exp(-gap.x / width)) * (1.0 - exp(-gap.y / width))) * (0.74 + 0.24 * lively) * (1.0 - smoothstep(240.0 * unit, 420.0 * unit, distance_in));
+    float line = exp(-distance_in / (4.0 * unit));
+    // Two lights that run along the border.
+    float run = max(runner(around - time * 0.17), runner(around + 0.5 - time * 0.17));
+    vec3 light = mix(hue, vec3(1.0), clamp(line * 0.45 + run * line * 0.6 + crest * line, 0.0, 1.0));
+    float strength = clamp((haze + line * 0.9 + run * exp(-distance_in / (34.0 * unit)) * 0.6) * there, 0.0, 1.0);
+    cogl_color_out = vec4(light * strength, strength) * cogl_color_in.a;
+}
+`;
+
+const Glow = GObject.registerClass(class FryGlow extends Shell.GLSLEffect {
+    vfunc_build_pipeline() {
+        // The name moved from Shell to Cogl in GNOME 48.
+        const hook = (Shell.SnippetHook ?? Cogl.SnippetHook).FRAGMENT;
+        this.add_glsl_snippet(hook, GLOW_DECLARATIONS, GLOW_CODE, true);
+    }
+
+    put(name, ...values) {
+        this._places ??= {};
+        this._places[name] ??= this.get_uniform_location(name);
+        this.set_uniform_float(this._places[name], values.length, values);
+    }
+});
 const KEYS = [['pause-key', 'toggle'], ['stop-key', 'stop'], ['talk-key', 'talk']];
 
 export default class FryLiveExtension extends Extension {
@@ -197,9 +275,11 @@ export default class FryLiveExtension extends Extension {
             box.visible = !hidden;
         if (this._orb)
             this._orb.visible = !hidden;
+        if (this._glow)
+            this._glow.visible = !hidden;
     }
 
-    /** The assistant's state: {state: asleep|listening|thinking|working|speaking|asking, text?}. */
+    /** The assistant's state: {state: asleep|listening|working|speaking|asking, look?: glow|orb, text?}. */
     Orb(json) {
         let s;
         try {
@@ -211,17 +291,23 @@ export default class FryLiveExtension extends Extension {
             this._orbLeave();
             return;
         }
-        this._ensureOrb();
+        const look = s.look === 'glow' && !this._noGlow ? 'glow' : 'orb';
+        if (this._orb && this._orbLook !== look)
+            this._orbGone();
+        this._ensureOrb(look);
         this._orbState = s.state;
-        const text = String(s.text ?? ORB_WORDS[s.state]).replace(/\s+/g, ' ').trim().slice(0, 160);
+        // The light says by itself that it listens.
+        const text = String(s.text ?? (look === 'glow' && s.state === 'listening' ? '' : ORB_WORDS[s.state] ?? '')).replace(/\s+/g, ' ').trim().slice(0, 160);
         this._orbText.set_text(text);
         this._orbText.visible = text !== '';
         // Long replies wrap; short ones keep a small label. (St knows no max-width.)
         this._orbText.width = -1;
         const [, wide] = this._orbText.get_preferred_width(-1);
-        if (wide > 520)
-            this._orbText.width = 520;
-        this._orbArt.queue_repaint();
+        const most = look === 'glow' ? 760 : 520;
+        if (wide > most)
+            this._orbText.width = most;
+        if (look === 'orb')
+            this._orbArt.queue_repaint();
         this._orbPlace();
     }
 
@@ -248,26 +334,33 @@ export default class FryLiveExtension extends Extension {
         };
         const asks = [...this._asks].map(([id, box]) => ({id, allow: where(box._buttons.allow), deny: where(box._buttons.deny)}));
         const [px, py] = global.get_pointer();
-        return JSON.stringify({marks, bar: this._bar ? this._label.get_text() : null, asks, orb: this._orb ? {state: this._orbState, text: this._orbText.get_text(), at: where(this._orbArt), frames: this._orbFrames, clicks: this._orb.reactive} : null, hidden: !this._marks.visible, pointer: [px, py]});
+        return JSON.stringify({marks, bar: this._bar ? this._label.get_text() : null, asks, orb: this._orb ? {state: this._orbState, text: this._orbText.get_text(), look: this._orbLook, at: where(this._glow ?? this._orbArt), frames: this._orbFrames, clicks: this._orb.reactive || Boolean(this._glow?.reactive)} : null, hidden: !this._marks.visible, pointer: [px, py]});
     }
 
     // ── the orb ────────────────────────────────────────────────────
 
-    _ensureOrb() {
+    _ensureOrb(look) {
         if (this._orb && !this._orbLeaving)
             return;
         this._orbGone();
+        this._orbLook = look;
         // Clicks go to what is underneath: the orb only shows.
         this._orb = new St.Widget({reactive: false, layout_manager: new Clutter.BoxLayout({orientation: Clutter.Orientation.VERTICAL, spacing: 4})});
         this._orbArt = new St.DrawingArea({reactive: false, width: ORB_SIZE, height: ORB_SIZE, x_align: Clutter.ActorAlign.CENTER});
         this._orbArt.connect('repaint', area => this._orbPaint(area));
-        this._orbText = new St.Label({reactive: false, x_align: Clutter.ActorAlign.CENTER, style: 'background-color: rgba(20,20,24,0.88); color: white; border-radius: 14px; padding: 6px 14px; text-align: center;'});
+        this._orbText = new St.Label({reactive: false, x_align: Clutter.ActorAlign.CENTER, style: look === 'glow'
+            ? 'background-color: rgba(14,14,20,0.80); color: white; border-radius: 22px; padding: 11px 24px; text-align: center; font-size: 19px; font-weight: 500; box-shadow: 0 6px 28px rgba(0,0,0,0.35);'
+            : 'background-color: rgba(20,20,24,0.88); color: white; border-radius: 14px; padding: 6px 14px; text-align: center;'});
         this._orbText.clutter_text.set({line_wrap: true, ellipsize: Pango.EllipsizeMode.NONE});
         this._orb.add_child(this._orbArt);
         this._orb.add_child(this._orbText);
-        Main.layoutManager.uiGroup.add_child(this._orb);
         this._orbFrames = 0;
         this._orbStart = GLib.get_monotonic_time();
+        if (look === 'glow') {
+            this._orbArt.hide();
+            this._ensureGlow();
+        }
+        Main.layoutManager.uiGroup.add_child(this._orb);
         this._orb.opacity = 0;
         this._orb.set_pivot_point(0.5, 0.5);
         this._orb.set_scale(0.6, 0.6);
@@ -275,12 +368,64 @@ export default class FryLiveExtension extends Extension {
         // With animations turned off in the settings it stands still and only changes colour. The
         // setting itself, not St's: that is off too wherever the screen is drawn in software.
         const desktop = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
-        this._orbTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ORB_FRAME_MS, () => {
+        this._orbTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, look === 'glow' ? GLOW_FRAME_MS : ORB_FRAME_MS, () => {
             // Asked each time: a change in the settings counts at once.
-            if (desktop.get_boolean('enable-animations'))
-                this._orbArt.queue_repaint();
+            if (desktop.get_boolean('enable-animations')) {
+                if (this._glow)
+                    this._glowStep(true);
+                else
+                    this._orbArt.queue_repaint();
+            }
             return GLib.SOURCE_CONTINUE;
         });
+        if (this._glow)
+            this._glowStep(desktop.get_boolean('enable-animations'));
+    }
+
+    /** Light all around the monitor, under the words and over everything else. */
+    _ensureGlow() {
+        const m = Main.layoutManager.primaryMonitor;
+        this._glow = new St.Widget({reactive: false, x: m.x, y: m.y, width: m.width, height: m.height, opacity: 0});
+        try {
+            this._light = new Glow();
+            this._glow.add_effect(this._light);
+            this._light.put('size', m.width, m.height);
+        } catch (e) {
+            // A graphics driver without shaders: the orb needs none.
+            console.warn(`Fry: no light around the screen: ${e.message}`);
+            this._noGlow = true;
+            this._glow.destroy();
+            this._glow = this._light = null;
+            this._orbLook = 'orb';
+            this._orbArt.show();
+            return;
+        }
+        this._glowTime = 0;
+        this._glowLast = this._orbStart;
+        this._lively = this._warm = 0;
+        Main.layoutManager.uiGroup.add_child(this._glow);
+        this._glow.ease({opacity: 255, duration: 120, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+    }
+
+    _glowStep(moving) {
+        const now = GLib.get_monotonic_time();
+        const dt = Math.min(0.1, (now - this._glowLast) / 1e6);
+        this._glowLast = now;
+        const state = this._orbState;
+        // Changes of state flow into each other: nothing jumps.
+        const glide = (from, to, seconds) => from + (to - from) * (1 - Math.exp(-dt / seconds));
+        this._glowTime += dt * (state === 'working' ? 2.1 : state === 'speaking' ? 1.3 : 1);
+        const t = this._glowTime;
+        const beat = state === 'speaking' ? 0.55 + 0.25 * Math.sin(t * 7.3) + 0.2 * Math.sin(t * 11.9) : state === 'listening' ? 0.6 + 0.4 * Math.sin(t * 2.2) : state === 'asking' ? 0.5 + 0.5 * Math.sin(t * 4) : 0.7;
+        this._lively = glide(this._lively, moving ? beat : 0.6, 0.08);
+        this._warm = moving ? glide(this._warm, state === 'asking' ? 1 : 0, 0.18) : state === 'asking' ? 1 : 0;
+        this._light.put('time', moving ? t : 1);
+        this._light.put('born', moving ? Math.min(1, (now - this._orbStart) / 0.55e6) : 1);
+        this._light.put('lively', this._lively);
+        this._light.put('warm', this._warm);
+        this._light.queue_repaint();
+        if (moving)
+            this._orbFrames++;
     }
 
     _orbPlace() {
@@ -295,7 +440,8 @@ export default class FryLiveExtension extends Extension {
             return;
         this._orbLeaving = true;
         const orb = this._orb;
-        orb.ease({opacity: 0, scale_x: 0.6, scale_y: 0.6, duration: 180, mode: Clutter.AnimationMode.EASE_IN_QUAD, onComplete: () => this._orb === orb && this._orbGone()});
+        this._glow?.ease({opacity: 0, duration: 260, mode: Clutter.AnimationMode.EASE_IN_QUAD});
+        orb.ease({opacity: 0, scale_x: 0.6, scale_y: 0.6, duration: this._glow ? 270 : 180, mode: Clutter.AnimationMode.EASE_IN_QUAD, onComplete: () => this._orb === orb && this._orbGone()});
     }
 
     _orbGone() {
@@ -303,9 +449,10 @@ export default class FryLiveExtension extends Extension {
             GLib.source_remove(this._orbTimer);
         this._orbTimer = 0;
         this._orbLeaving = false;
-        const orb = this._orb;
-        this._orb = null;
+        const [orb, glow] = [this._orb, this._glow];
+        this._orb = this._glow = this._light = null;
         orb?.destroy();
+        glow?.destroy();
     }
 
     _orbPaint(area) {

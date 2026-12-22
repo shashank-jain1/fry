@@ -42,7 +42,7 @@ func handle(_ method: String, _ p: JSON) throws -> JSON {
     voice?.stop()
     voice = nil
     voice = try Voice(p)
-    return ["ok": true]
+    return ["ok": true, "microphone": Voice.microphoneName]
   case "unlisten":
     voice?.stop()
     voice = nil

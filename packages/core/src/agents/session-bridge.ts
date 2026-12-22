@@ -11,10 +11,10 @@ import { checkPermission, AGENT_TOOL, type PermissionInput, type PermissionMode,
 import { type ModelInfo, modelRef, type Part, type StopReason, type Usage, ZERO_USAGE } from "../provider.js";
 import { visibleEvents } from "../context/view.js";
 import { renderMemory } from "../instructions.js";
-import { projectConversation } from "../projection.js";
+import { projectConversation, steerText } from "../projection.js";
 import { agentParts } from "../models/resolve.js";
 import { displayPath, isInside, resolvePath } from "../tools/files.js";
-import type { AgentBackendHost, AgentBackendSession, AgentPermissionOption, AgentPermissionRequest, AgentPromptBlock, AgentSpec, AgentStopReason, AgentToolsOffer, AgentUpdate } from "./types.js";
+import { agentTakesTools, type AgentBackendHost, type AgentBackendSession, type AgentPermissionOption, type AgentPermissionRequest, type AgentPromptBlock, type AgentSpec, type AgentStopReason, type AgentToolsOffer, type AgentUpdate } from "./types.js";
 
 /** What the bridge decides about a permission request, in the session's terms. */
 export interface BridgeDecision {
@@ -48,6 +48,8 @@ export interface AgentBridgeHost {
    */
   tools?(spec: AgentSpec): Promise<AgentToolsOffer | undefined>;
   redact(text: string): string;
+  /** A message sent mid-turn has reached the model: log it as the user's. */
+  steered?(id: string): void;
   /** What a subagent that Fry ran for this call used, once it is done. */
   callUsage?(callId: string): Usage | undefined;
 }
@@ -149,6 +151,7 @@ export class AgentBridge {
 
     let backend: AgentBackendSession;
     try {
+      await this.warming;
       backend = await this.ensureBackend(agentParts(model).agentId, signal, agentParts(model).model);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -227,7 +230,67 @@ export class AgentBridge {
     return result.stopReason === "cancelled" ? "interrupted" : result.stopReason === "error" ? "error" : "done";
   }
 
+  /** Add a message to the running turn. False when there is none, or the agent cannot take it. */
+  steer(id: string, text: string): boolean {
+    if (!this.turn || this.turn.signal.aborted) return false;
+    return this.backend?.steer?.(id, [{ type: "text", text: steerText(text) }]) ?? false;
+  }
+
+  /**
+   * Answer a side question in a conversation of its own, without tools. The running one cannot
+   * take it: whatever is said there becomes part of the work.
+   */
+  async aside(question: string, signal: AbortSignal): Promise<{ answer: string; usage: Usage }> {
+    const model = this.host.model();
+    const { agentId, model: own } = agentParts(model);
+    const spec = this.backends.get(agentId);
+    if (!spec || !agentTakesTools(spec)) throw new Error(`${spec?.name ?? agentId} cannot answer on the side. Send it as a message, or with /next.`);
+    let answer = "";
+    const backend = await this.backends.open({
+      agentId,
+      cwd: this.host.cwd,
+      ...(own ? { model: own } : {}),
+      // No server and no names: Fry's prompt, and no tools at all.
+      tools: { url: "", token: "", names: [], replace: true, prompt: "You are Fry, a coding agent and assistant. You answer a side question about work that goes on elsewhere, from the account of it that you are given." },
+      signal,
+      callbacks: {
+        update: (u) => {
+          if (u.type === "text") answer += u.delta;
+        },
+        requestPermission: async () => "deny",
+        readTextFile: async () => {
+          throw new Error("A side question reads no files.");
+        },
+        writeTextFile: async () => {
+          throw new Error("A side question writes no files.");
+        },
+      },
+    });
+    try {
+      const account = this.briefing(true);
+      const result = await backend.prompt([{ type: "text", text: account ? `${account}\n\n${question}` : question }], signal);
+      if (result.stopReason === "error") throw new Error(result.error ?? `${spec.name} could not answer.`);
+      return { answer: answer.trim(), usage: result.usage ?? ZERO_USAGE };
+    } finally {
+      await backend.close().catch(() => {});
+    }
+  }
+
   // ── backend lifecycle ──────────────────────────────────────────
+
+  /** Open the agent ahead of the first message. A message sent meanwhile waits for it, and starts no second one. */
+  async warm(): Promise<void> {
+    const { agentId, model } = agentParts(this.host.model());
+    this.warming = this.ensureBackend(agentId, new AbortController().signal, model).then(
+      () => {},
+      // Said when a message needs it.
+      () => {},
+    );
+    await this.warming;
+    this.warming = undefined;
+  }
+
+  private warming: Promise<void> | undefined;
 
   private async ensureBackend(agentId: string, signal: AbortSignal, model?: string): Promise<AgentBackendSession> {
     const spec = this.backends.get(agentId);
@@ -308,6 +371,10 @@ export class AgentBridge {
         this.host.emit({ type: "assistant.delta", sessionId, kind: update.type, text: update.delta });
         break;
       }
+      case "steered":
+        if (turn.parts.length > 0) this.closeSegment(turn);
+        this.host.steered?.(update.id);
+        break;
       case "tool": {
         const { type: _t, ...state } = update;
         const isNew = !turn.tools.has(state.callId);
@@ -526,7 +593,7 @@ export class AgentBridge {
   private harnessPrompt(text: string, fresh: boolean): AgentPromptBlock[] {
     const events = this.host.events();
     const now = events.findLastIndex((e) => e.type === "user.message");
-    const before = events.slice(0, now).findLastIndex((e) => e.type === "user.message");
+    const before = events.slice(0, now).findLastIndex((e) => e.type === "user.message" && !e.steer);
     const recent = events.slice(before + 1, now);
     const notes = fresh ? events.slice(0, before + 1).filter((e) => e.type === "context.snapshot" || e.type === "context.instructions") : [];
     const message = events[now];
@@ -542,12 +609,12 @@ export class AgentBridge {
   }
 
   /** A short account of the conversation so far, for an agent session that starts fresh. */
-  private briefing(): string | undefined {
+  private briefing(all = false): string | undefined {
     const events = visibleEvents(this.host.events());
     const lines: string[] = [];
     let summary: string | undefined;
     // Leave out the message being sent now: it is the last user message.
-    const lastUser = events.findLastIndex((e) => e.type === "user.message");
+    const lastUser = all ? -1 : events.findLastIndex((e) => e.type === "user.message" && !e.steer);
     events.slice(0, lastUser < 0 ? events.length : lastUser).forEach((e) => {
       if (e.type === "context.compacted" || e.type === "context.handoff") {
         summary = e.summary;

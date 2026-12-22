@@ -7,8 +7,9 @@ import {
   shortId,
   skillCommandText,
   splitWords,
+  workText,
 } from "@fry/core";
-import { COMMANDS, CONTEXT_COMMANDS, formatCost, formatPercent, formatTokens, INIT_PROMPT, runContextCommand, Theme, withAttachments } from "@fry/tui";
+import { COMMANDS, CONTEXT_COMMANDS, formatCost, formatPercent, formatTokens, INIT_PROMPT, pauseWork, runContextCommand, Theme, withAttachments } from "@fry/tui";
 import type { GuiHost } from "./host.js";
 import type { LiveSession } from "./live.js";
 import type { RunRegistry } from "./runs.js";
@@ -100,6 +101,31 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Com
     case "model":
       if (!arg) return { open: "model" };
       return switchModel(ctx, arg);
+    case "status":
+      return { level: "info", text: workText(session) };
+    case "pause":
+      return { level: "info", text: pauseWork(session) };
+    case "btw":
+      if (!arg) return { level: "info", text: "Usage: /btw <question>" };
+      // Its answer goes into the conversation view when it comes; other commands need not wait for it.
+      void session.aside(arg).then(
+        (answer) => live.notify("info", `On the side: ${arg}\n\n${answer}`),
+        (error: unknown) => live.notify("warning", `No answer to "${arg}": ${message(error)}`),
+      );
+      return {};
+    case "next":
+    case "now":
+      if (!arg) return { level: "info", text: `Usage: /${name} <message>` };
+      if (name === "now") void session.promptNow(promptText(live, arg)).catch((e: unknown) => live.notify("error", message(e)));
+      else void session.prompt(promptText(live, arg), { when: "next" }).catch((e: unknown) => live.notify("error", message(e)));
+      return {};
+    case "change": {
+      const last = session.assumptions.at(-1);
+      if (!last) return { level: "info", text: "Fry has assumed nothing in this turn that you could change. Just say what you want." };
+      if (!arg) return { level: "info", text: `Fry assumes: ${last.assumed}. To change it: /change <what you want instead>` };
+      session.object(last.id, arg);
+      return {};
+    }
     case "init":
       void session.prompt(INIT_PROMPT);
       return {};

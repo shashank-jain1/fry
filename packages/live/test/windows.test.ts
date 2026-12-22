@@ -242,6 +242,23 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
     await helper.shell("Clear");
   });
 
+  it("lights up the edges of the screen, moving, and out of the way", async () => {
+    const orb = async () => (JSON.parse((await helper.shell("Marks")).result as string) as { orb: { state: string; look: string; text: string; frames: number; at: number[] } | null }).orb;
+    for (const [state, text] of [["listening", undefined], ["working", "open my notes"], ["speaking", "Done."], ["asking", undefined]] as const) {
+      await helper.shell("Orb", [JSON.stringify({ state, look: "glow", ...(text ? { text } : {}) })]);
+      await wait(700);
+      const a = await orb();
+      await wait(500);
+      const b = await orb();
+      expect(b).toMatchObject({ state, look: "glow", text: text ?? (state === "asking" ? "Yes or no?" : "") });
+      expect(b!.frames, state).toBeGreaterThan(a!.frames + 4);
+      console.log(`light while ${state}: ${(b!.frames - a!.frames) * 2} pictures a second`);
+      if (OUT) writeFileSync(join(OUT, `glow-${state}.png`), Buffer.from((await helper.frame(1280, { keepOverlay: true })).png, "base64"));
+    }
+    await helper.shell("Orb", [JSON.stringify({ state: "asleep", look: "glow" })]);
+    expect(await orb()).toBeNull();
+  });
+
   it("shows the orb, moving, in each of its states", async () => {
     const orb = async () => (JSON.parse((await helper.shell("Marks")).result as string) as { orb: { state: string; text: string; frames: number; at: number[] } | null }).orb;
     for (const [state, text] of [["listening", undefined], ["thinking", undefined], ["working", "Opening Notepad"], ["speaking", "It is ten past four."], ["asking", "Send the form? Yes or no?"]] as const) {

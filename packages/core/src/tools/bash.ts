@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CwdMarkerFilter, cwdScript, type ExecBackend, type ExecLaunch } from "../exec/types.js";
@@ -107,7 +107,9 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   }
 
   const capture = new Capture();
+  let logPath: string | undefined;
   const onData = (chunk: string) => {
+    if (logPath) return void appendFileSync(logPath, stripAnsi(chunk));
     capture.add(chunk);
     ctx.progress(stripAnsi(chunk));
   };
@@ -132,10 +134,11 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   };
   ctx.signal.addEventListener("abort", onAbort, { once: true });
 
-  let exit: { code: number | null; signal: NodeJS.Signals | null };
+  let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   try {
     exit = await new Promise((done, fail) => {
       let drain: NodeJS.Timeout | undefined;
+      state.detachable.set(ctx.callId, () => done(undefined));
       child.on("error", fail);
       child.on("close", (code, signal) => {
         clearTimeout(drain);
@@ -155,6 +158,26 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   } finally {
     clearTimeout(timer);
     ctx.signal.removeEventListener("abort", onAbort);
+    state.detachable.delete(ctx.callId);
+  }
+
+  if (!exit) {
+    // The user wants an answer now: the command goes on as a background job.
+    const id = nextJobId(state.jobs);
+    logPath = state.spill.save(stripAnsi(capture.text()), `job-${ctx.callId}`);
+    const job: BackgroundJob = { id, command: args.command, logPath, pid: child.pid, exitCode: undefined, kill: stop };
+    child.on("exit", (code) => {
+      // The last lines may still be in the pipe.
+      setTimeout(() => {
+        job.exitCode = code;
+        rmSync(cwdFile, { force: true });
+      }, DRAIN_MS);
+    });
+    state.jobs.set(id, job);
+    return {
+      content: `The user sent a message, so this command was moved to the background as ${id}. It is still running. Output so far and from now on is in ${logPath}; read it with read. You will be told when it ends.`,
+      details: { ...base, exitCode: null, interrupted: false, background: true, jobId: id, logPath },
+    };
   }
 
   const notes: string[] = note ? [note] : [];
@@ -180,14 +203,18 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   };
 }
 
+function nextJobId(jobs: ReadonlyMap<string, unknown>): string {
+  let n = jobs.size + 1;
+  while (jobs.has(`job${n}`)) n++;
+  return `job${n}`;
+}
+
 /** On Windows a file opened to append takes nothing from Git's bash. The log is new and empty either way. */
 const LOG_FLAG = onWindows ? "w" : "a";
 
 async function startBackground(command: string, cwd: string, ctx: ToolContext, sandbox: ShellSandbox | undefined): Promise<ToolOutput> {
   const { state } = ctx;
-  let n = state.jobs.size + 1;
-  while (state.jobs.has(`job${n}`)) n++;
-  const id = `job${n}`;
+  const id = nextJobId(state.jobs);
   // The log lives in the session's spill folder, named by call id so it never overwrites another.
   const logPath = state.spill.save("", `job-${ctx.callId}`);
   const launch = await launcher(command, cwd, sandbox);
@@ -348,9 +375,7 @@ async function runForegroundExec(args: Args, cwd: string, ctx: ToolContext, note
 /** The background path for a Docker or ssh backend: the job's pid is recorded where it runs, so kill stops it there. */
 async function startBackgroundExec(command: string, cwd: string, ctx: ToolContext, exec: ExecBackend): Promise<ToolOutput> {
   const { state } = ctx;
-  let n = state.jobs.size + 1;
-  while (state.jobs.has(`job${n}`)) n++;
-  const id = `job${n}`;
+  const id = nextJobId(state.jobs);
   const logPath = state.spill.save("", `job-${ctx.callId}`);
   const { launch, notes } = await prepareExec(exec, command, cwd, true);
   const fd = openSync(logPath, LOG_FLAG);

@@ -68,6 +68,7 @@ import { createServeHost, guiCommand, runServe, stopServe } from "./serve/comman
 import { remoteControl } from "./serve/remote.js";
 import { PERSONA } from "./assistant/assistant.js";
 import { heyCommand } from "./assistant/command.js";
+import { terminalAsker } from "./assistant/setup.js";
 import { shortcutsCommand, thisComputer } from "./assistant/shortcuts.js";
 import { liveControl, liveWorkflowHost } from "./live-command.js";
 import { forgetLive, formatLiveStats, installOverlay, liveStats, removeOverlay, windowsHelper } from "@fry/live";
@@ -443,7 +444,14 @@ async function main(): Promise<number> {
         print: (l) => void print(l),
         notify: desktopNotifier(() => {}),
         transcriber: () => voiceTranscriber(config.live?.voice?.stt, (p) => process.env[KEY_PROVIDERS[p] ?? ""] || auth.get(p)),
-        openSession: (dir) => host.open({ cwd: dir, mode: "ask", systemPromptAppend: PERSONA, ...(assistantModel ? { model: assistantModel } : {}) }),
+        openSession: (dir, own) => {
+          const use = values.model ?? own ?? assistantModel;
+          return host.open({ cwd: dir, mode: "ask", questions: true, systemPromptAppend: PERSONA, ...(use ? { model: use } : {}) });
+        },
+        ...(process.stdin.isTTY && process.stdout.isTTY ? { ask: terminalAsker() } : {}),
+        save: (assistant) => void updateUserConfig(paths.config, { assistant }),
+        model: modelRef(model),
+        startAtLogin: async () => void (await shortcutsCommand(["install", "--login"], thisComputer((l) => void print(l)))),
         jobsToday: () => {
           const end = new Date().setHours(24, 0, 0, 0);
           return jobs.list().filter((j) => j.enabled && j.nextRun !== undefined && j.nextRun < end).map((j) => j.name);
@@ -632,8 +640,11 @@ async function main(): Promise<number> {
     };
     // The session the terminal shows now, for /remote.
     let current: Session | undefined;
-    const newSession = (m: ModelInfo) => (current = watched(Session.create({ ...base, model: m })));
-    const openSession = (id: string, m: ModelInfo) => (current = watched(Session.resume(id, { ...base, model: m })));
+    // Somebody is here to answer questions only when the chat is on screen.
+    const asks = interactive && config.questions !== "never" ? { questions: config.questions ?? ("normal" as const) } : {};
+    const newSession = (m: ModelInfo) => (current = watched(Session.create({ ...base, ...asks, model: m })));
+    const openSession = (id: string, m: ModelInfo) => (current = watched(Session.resume(id, { ...base, ...asks, model: m })));
+    if (ext.mcp) ext.mcp.ask = async (...form) => (await current?.askForServer(...form)) ?? { action: "decline" };
 
     let session: Session;
     if (values.resume) {

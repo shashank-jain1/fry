@@ -97,7 +97,7 @@ private final class AskPanel: NSPanel {
 
 /// The assistant's orb (Phase 10 §7): the same states and colours as in the GNOME extension.
 /// Core Animation draws it in the window server, so it moves smoothly while Fry works.
-private final class Orb {
+private final class Orb: Presence {
   private static let colours: [String: NSColor] = [
     "listening": NSColor(srgbRed: 0.29, green: 0.62, blue: 1, alpha: 1),
     "thinking": NSColor(srgbRed: 0.62, green: 0.45, blue: 1, alpha: 1),
@@ -105,7 +105,7 @@ private final class Orb {
     "speaking": NSColor(srgbRed: 0.24, green: 0.82, blue: 0.62, alpha: 1),
     "asking": NSColor(srgbRed: 0.96, green: 0.76, blue: 0.07, alpha: 1),
   ]
-  private static let words = ["listening": "Listening…", "thinking": "Thinking…", "working": "Working…", "speaking": "", "asking": "Yes or no?"]
+  private static let words = ["listening": "Listening…", "asking": "Yes or no?"]
   private let size: CGFloat = 132
   private let panel: NSPanel
   private let art = CALayer()
@@ -116,16 +116,7 @@ private final class Orb {
   private var leaving = 0
 
   init() {
-    panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 560, height: 220), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-    panel.level = .screenSaver
-    panel.isOpaque = false
-    panel.backgroundColor = .clear
-    panel.hasShadow = false
-    // It only shows: clicks go to the app underneath, and it is not part of any tree.
-    panel.ignoresMouseEvents = true
-    panel.setAccessibilityElement(false)
-    panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-    panel.alphaValue = 0
+    panel = showingPanel(CGRect(x: 0, y: 0, width: 560, height: 220))
     let root = NSView(frame: CGRect(x: 0, y: 0, width: 560, height: 220))
     root.wantsLayer = true
     panel.contentView = root
@@ -273,7 +264,8 @@ private final class Orb {
 }
 
 final class Overlay: NSObject {
-  private var orb: Orb?
+  private var orb: Presence?
+  private var look = ""
   private var panels: [NSPanel] = []
   private var marks: [Mark] = []
   private var hidden = false
@@ -367,7 +359,12 @@ final class Overlay: NSObject {
       refresh()
     case "Orb":
       let s = object(args.first) as? JSON ?? [:]
-      if orb == nil { orb = Orb() }
+      let wanted = s.string("look") ?? "orb"
+      if orb == nil || look != wanted {
+        orb?.show("asleep", nil, hidden: true)
+        orb = wanted == "glow" ? Light() ?? Orb() : Orb()
+        look = wanted
+      }
       orb?.show(s.string("state") ?? "asleep", s.string("text"), hidden: hidden)
     case "Status":
       status = object(args.first) as? JSON ?? [:]
@@ -393,7 +390,7 @@ final class Overlay: NSObject {
       refresh()
     case "Marks":
       let list: [JSON] = marks.map { ["kind": $0.kind, "x": whole($0.rect.minX), "y": whole($0.rect.minY), "w": whole($0.rect.width), "h": whole($0.rect.height), "text": $0.text] }
-      let state: JSON = ["marks": list, "bar": item?.button?.title ?? NSNull(), "asks": asks.map { ["id": $0.id] }, "hidden": hidden, "visible": panels.contains(where: \.isVisible), "orb": orb.flatMap { $0.state == "asleep" ? nil : $0 }.map { ["state": $0.state, "text": $0.text, "visible": $0.visible, "x": whole($0.frame.minX), "y": whole($0.frame.minY)] as JSON } ?? NSNull()]
+      let state: JSON = ["marks": list, "bar": item?.button?.title ?? NSNull(), "asks": asks.map { ["id": $0.id] }, "hidden": hidden, "visible": panels.contains(where: \.isVisible), "orb": orb.flatMap { $0.state == "asleep" ? nil : $0 }.map { ["state": $0.state, "text": $0.text, "look": $0 is Light ? "glow" : "orb", "visible": $0.visible, "x": whole($0.frame.minX), "y": whole($0.frame.minY)] as JSON } ?? NSNull()]
       return ["result": String(data: (try? JSONSerialization.data(withJSONObject: state)) ?? Data(), encoding: .utf8) ?? "{}"]
     case "State": return ["result": "{\"locked\":\(screenLocked())}"]
     default: throw Fail("Unknown overlay method \(method).")

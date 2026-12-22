@@ -65,6 +65,8 @@ export interface OpenRequest {
   /** Tool services for this session; `jobs` also adds the schedule tool (Phase 5 §7.4). */
   services?: Partial<ToolServices>;
   budget?: BudgetLimits;
+  /** Somebody can answer the model's questions here (Phase 11 §3). Not set for unattended runs. */
+  questions?: boolean;
 }
 
 export interface WorkerSession {
@@ -190,7 +192,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
     async open(request) {
       const model = resolveModel(request.model);
       if (!(await opts.provider.isConfigured(model))) throw new Error(`${model.provider}/${model.id} needs an API key for ${model.provider}.`);
-      const { base, ext, trusted } = await prepare(request.cwd, request.mcpServers);
+      const { base, ext, trusted, config } = await prepare(request.cwd, request.mcpServers);
       const { memory: _memory, ...withoutMemory } = base;
       const options: SessionOptions = {
         ...(request.memory === "none" ? withoutMemory : base),
@@ -199,6 +201,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
         ...(request.systemPromptAppend ? { systemPromptAppend: request.systemPromptAppend } : {}),
         ...(request.services ? { services: request.services } : {}),
         ...(request.budget ? { budget: request.budget } : {}),
+        ...(request.questions && config.questions !== "never" ? { questions: config.questions ?? "normal" } : {}),
         ...(request.services?.jobs || request.memory === "none" ? { tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: request.memory !== "none", ...(request.services?.jobs ? { schedule: true } : {}) }) } : {}),
       };
       let session: Session;
@@ -208,6 +211,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
         await ext.mcp?.close();
         throw error;
       }
+      if (ext.mcp) ext.mcp.ask = (...form) => session.askForServer(...form);
       // Files that start programs, changed by this session, wait for `fry trust` next time.
       if (trusted) {
         const watch = new ConfigWatch(opts.paths.config, projectRoot(request.cwd));

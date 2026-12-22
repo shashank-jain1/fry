@@ -87,6 +87,7 @@ export function createServeHost(opts: ServeHostOptions): GuiHost {
         ...(request.model ? { model: request.model } : {}),
         ...(request.mode ? { mode: request.mode } : {}),
         ...(request.resumeId ? { resumeId: request.resumeId } : {}),
+        questions: true,
         services: {
           jobs: {
             store: new JobStore(opts.dataDir),

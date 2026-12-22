@@ -34,6 +34,9 @@ class Voice {
   readonly Queue<bool> recent = new Queue<bool>();
   int quiet;
   double floor = -60;
+  // The levels of the last two seconds: the quietest of them is the room, not speech.
+  readonly Queue<double> lately = new Queue<double>();
+  long heardFrames = 0;
   bool partialSent = true, muted;
   volatile bool stopped;
   readonly object gate = new object();
@@ -44,7 +47,7 @@ class Voice {
     minMs = p.Int("minMs", 250);
     maxSamples = RATE * (p.Int("maxMs", 30000) / 1000);
     partial = (int)(RATE * (long)p.Int("partialMs", 0) / 1000);
-    switch (p.Str("likelihood", "low")) { case "very-low": over = 15; break; case "moderate": over = 9; break; case "high": over = 7; break; default: over = 12; break; }
+    switch (p.Str("likelihood", "low")) { case "very-low": over = 15; break; case "moderate": over = 9; break; case "high": over = 7; break; default: over = 10; break; }
     string source = p.Str("source", "default");
     Thread t;
     if (source == "default") { IntPtr device = Open(); t = new Thread(delegate() { Microphone(device); }); }
@@ -175,10 +178,19 @@ class Voice {
     double sum = 0;
     foreach (short s in frame) { float y = low.Run(high.Run(s / 32768f)); sum += y * y; }
     double level = 10 * Math.Log10(Math.Max(sum / frame.Count, 1e-10));
-    bool voiced = level > floor + over && level > -52;
+    // The first moments set the floor; a noisy room would otherwise be taken for speech.
+    if (heardFrames < 10) floor = heardFrames == 0 ? level : Math.Min(floor, level);
+    heardFrames++;
+    bool voiced = level > floor + over && level > -64;
     // The room's noise: followed down quickly, and up slowly so speech does not become the floor.
     if (level < floor) floor += (level - floor) * 0.2; else floor += Math.Min(level - floor, 6) * (voiced ? 0.0008 : 0.02);
+    // Speech has gaps, a fan has none: what never went quieter for two seconds is the room.
+    lately.Enqueue(level);
+    if (lately.Count > 100) lately.Dequeue();
+    if (lately.Count == 100) { double least = lately.Min(); if (least > floor) floor = least; }
     floor = Math.Max(-80, Math.Min(-20, floor));
+    // The light around the screen swells with the voice.
+    Light.Hear((level - floor - 4) / 32);
     recent.Enqueue(voiced);
     if (recent.Count > 6) recent.Dequeue();
     int keep = RATE * preMs / 1000 + FRAME * 6;
@@ -245,13 +257,15 @@ static class Mouth {
   static readonly object gate = new object();
 
   /// Answers when it has been said, or was cut short.
-  public static void Say(string text, Action done) {
+  public static void Say(string text, string name, int rate, Action done) {
     lock (gate) {
       if (voice == null) {
         voice = new System.Speech.Synthesis.SpeechSynthesizer();
         voice.SetOutputToDefaultAudioDevice();
-        voice.Rate = 1;
       }
+      voice.Rate = Math.Max(-10, Math.Min(10, rate));
+      // One that was removed since: the system's own speaks.
+      if (!string.IsNullOrEmpty(name) && voice.Voice.Name != name) try { voice.SelectVoice(name); } catch (ArgumentException) { }
       var prompt = new System.Speech.Synthesis.Prompt(text);
       EventHandler<System.Speech.Synthesis.SpeakCompletedEventArgs> ended = null;
       ended = delegate(object sender, System.Speech.Synthesis.SpeakCompletedEventArgs e) {

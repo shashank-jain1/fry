@@ -43,7 +43,8 @@ export function projectConversation(events: readonly LoggedEvent[], cwd = ""): C
         notes.push(renderWorkflowResult(event.name, event.runId, event.status, event.output, event.error));
         break;
       case "user.message": {
-        const text = notes.length > 0 ? `${notes.join("\n\n")}\n\n${event.text}` : event.text;
+        const said = event.steer ? steerText(event.text) : event.text;
+        const text = notes.length > 0 ? `${notes.join("\n\n")}\n\n${said}` : said;
         notes = [];
         const last = out.at(-1);
         if (last?.role === "user") last.text = `${last.text}\n\n${text}`;
@@ -64,6 +65,11 @@ export function projectConversation(events: readonly LoggedEvent[], cwd = ""): C
     }
   }
   return out;
+}
+
+/** A message that arrives in the middle of a turn: without the note, models tend to drop what they were doing. */
+export function steerText(text: string): string {
+  return `<sent-while-working>The user sent this while you were working. Take it into account now, then carry on with the task unless it changes or stops it.</sent-while-working>\n\n${text}`;
 }
 
 function renderWorkflowResult(name: string, runId: string, status: string, output: string, error?: string): string {
@@ -97,8 +103,9 @@ export function sessionStats(events: readonly LoggedEvent[]): SessionStats {
   let model: string | undefined;
   for (const event of events) {
     if (event.type === "session.started" || event.type === "model.changed") model = event.model;
-    if (event.type === "user.message") turns++;
+    if (event.type === "user.message" && !event.steer) turns++;
     if (event.type === "context.compacted" || event.type === "context.handoff") total = addUsage(total, event.usage);
+    if (event.type === "aside.answered") total = addUsage(total, event.usage);
     if (event.type === "permission.reviewed" && event.usage) total = addUsage(total, event.usage);
     if (event.type === "tool.result" && event.name === "task" && isUsage(event.details?.usage)) total = addUsage(total, event.details.usage);
     if (event.type === "agent.tool" && isUsage(event.usage)) total = addUsage(total, event.usage);

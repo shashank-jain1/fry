@@ -218,6 +218,28 @@ describe("ChatApp", () => {
     app.stop();
   });
 
+  it("gives waiting messages back on esc and with up, and holds a /next one for later", async () => {
+    const { app, session, terminal } = setup();
+    void app.run();
+    const done = idle(session);
+    app.submit("first");
+    app.submit("second thought");
+    app.submit("/next and then this");
+    await settle(terminal);
+    const screen = terminal.lines().join("\n");
+    expect(screen).toContain("↳ at the next step: second thought");
+    expect(screen).toContain("↳ after this: and then this · ↑ to edit");
+    terminal.input("\x1b[A");
+    expect(session.queued).toEqual(["second thought"]);
+    terminal.input("\x1b");
+    await done;
+    await settle(terminal);
+    expect(session.queued).toEqual([]);
+    expect(session.events().filter((e) => e.type === "user.message")).toHaveLength(1);
+    expect(terminal.lines().join("\n")).toMatch(/second thought[\s\S]*and then this/);
+    app.stop();
+  });
+
   it("handles slash commands without sending them to the model", async () => {
     const { app, session, terminal } = setup();
     void app.run();

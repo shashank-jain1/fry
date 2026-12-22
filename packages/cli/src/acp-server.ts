@@ -3,7 +3,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import * as acp from "@agentclientprotocol/sdk";
-import { type LoggedEvent, type McpServerConfig, PERMISSION_MODES, type PermissionMode, type PermissionRequest, type SessionEvent, type TodoItem, type TurnEndReason } from "@fry/core";
+import { type LoggedEvent, type McpServerConfig, PERMISSION_MODES, type PermissionMode, type PermissionRequest, type QuestionAnswer, type QuestionRequest, type SessionEvent, type TodoItem, type TurnEndReason } from "@fry/core";
 import { protectStdout, type WorkerHost, type WorkerSession } from "./worker.js";
 
 /**
@@ -119,7 +119,7 @@ function buildAgent(host: WorkerHost): { app: acp.AgentApp; closeAll(): Promise<
 
   app.onRequest("session/new", async ({ params, client }) => {
     const cwd = absoluteCwd(params.cwd);
-    const worker = await openOrFail(() => host.open({ cwd, mcpServers: mcpServersFromAcp(params.mcpServers) }));
+    const worker = await openOrFail(() => host.open({ cwd, questions: true, mcpServers: mcpServersFromAcp(params.mcpServers) }));
     const entry = attach(worker.session.id, cwd, worker, client);
     return { sessionId: entry.id, modes: modeState(worker.session.mode) };
   });
@@ -130,7 +130,7 @@ function buildAgent(host: WorkerHost): { app: acp.AgentApp; closeAll(): Promise<
     if (!row) throw acp.RequestError.sessionNotFound(params.sessionId);
     const open = sessions.get(params.sessionId);
     if (open) await detach(open);
-    const worker = await openOrFail(() => host.open({ cwd, resumeId: row.id, mcpServers: mcpServersFromAcp(params.mcpServers) }));
+    const worker = await openOrFail(() => host.open({ cwd, questions: true, resumeId: row.id, mcpServers: mcpServersFromAcp(params.mcpServers) }));
     const entry = attach(params.sessionId, cwd, worker, client);
     replay(entry, worker.session.events());
     await entry.chain;
@@ -260,6 +260,15 @@ function buildAgent(host: WorkerHost): { app: acp.AgentApp; closeAll(): Promise<
       case "permission.requested":
         void ask(entry, event.request);
         break;
+      case "question.asked":
+        void question(entry, event.request);
+        break;
+      case "question.closed":
+        entry.asking.get(event.id)?.abort();
+        break;
+      case "assumption.made":
+        send(entry, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `\n\n> Assumed: ${event.assumption.assumed}. ${event.assumption.question} Say so if you want something else.\n\n` } });
+        break;
       case "permission.resolved":
         // Settled without the client (a mode change, a cancel): withdraw the question.
         entry.asking.get(event.callId)?.abort();
@@ -290,6 +299,43 @@ function buildAgent(host: WorkerHost): { app: acp.AgentApp; closeAll(): Promise<
       ...(locations.length > 0 ? { locations } : {}),
       rawInput: state.args,
     });
+  }
+
+  /**
+   * ACP has no way to ask a question, but every client can show a choice: the options go out as a
+   * request for permission, whose answer is only ever read as an answer. No free text that way.
+   */
+  async function question(entry: Entry, request: QuestionRequest): Promise<void> {
+    const ac = new AbortController();
+    entry.asking.set(request.id, ac);
+    const answers: QuestionAnswer[] = [];
+    try {
+      for (const [i, q] of request.questions.entries()) {
+        const toolCallId = `question-${request.id}-${i}`;
+        const title = `${request.from ? `${request.from} asks: ` : ""}${q.question}`;
+        const about = [request.plan, q.why, ...q.options.flatMap((o) => (o.detail ? [`${o.label}: ${o.detail}`] : []))].filter(Boolean).join("\n\n");
+        const content = about ? { content: [textContent(about)] } : {};
+        send(entry, { sessionUpdate: "tool_call", toolCallId, title, kind: "think", status: "pending", ...content });
+        await entry.chain;
+        const response = await entry.client.request(
+          "session/request_permission",
+          {
+            sessionId: entry.id,
+            toolCall: { toolCallId, title, kind: "think", status: "pending", ...content },
+            options: [...q.options.map((o, n): acp.PermissionOption => ({ optionId: String(n), name: o.label, kind: "allow_once" })), { optionId: "decide", name: request.plan ? "Not now" : request.from ? "No answer" : "You decide", kind: "reject_once" as const }],
+          },
+          { cancellationSignal: ac.signal },
+        );
+        const chosen = response.outcome.outcome === "selected" ? Number(response.outcome.optionId) : Number.NaN;
+        answers.push(Number.isInteger(chosen) ? { choices: [chosen] } : {});
+        send(entry, { sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+      }
+    } catch {
+      // Unanswered: it is left to the model, and a plan is not approved.
+    } finally {
+      entry.asking.delete(request.id);
+    }
+    if (!ac.signal.aborted) entry.worker.session.answer(request.id, answers);
   }
 
   async function ask(entry: Entry, request: PermissionRequest): Promise<void> {

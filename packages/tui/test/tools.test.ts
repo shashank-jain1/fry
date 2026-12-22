@@ -311,10 +311,30 @@ describe("ApprovalPanel", () => {
     const second = panel();
     second.p.handleInput("2");
     second.p.handleInput("1");
+    // Up from the first goes round to the last: change the command; then no, then yes for the session.
+    second.p.handleInput("\x1b[A");
     second.p.handleInput("\x1b[A");
     second.p.handleInput("\x1b[A");
     second.p.handleInput("\r");
     expect(second.answers).toEqual([["call_7", { decision: "allow-session" }]]);
+  });
+
+  it("lets the user change the command, and answers all that wait", () => {
+    const { p, answers } = panel();
+    p.handleInput("4");
+    p.handleInput("\r");
+    expect(plain(p.render(70)).some((l) => l.includes("↳ pnpm add"))).toBe(true);
+    p.handleInput(" --dev");
+    p.handleInput("\r");
+    expect(answers).toEqual([["call_7", { decision: "allow-once", command: expect.stringMatching(/ --dev$/) }]]);
+    let all = 0;
+    const two = panel();
+    two.p.onAllowAll = () => all++;
+    two.p.show(two.p.current!, { index: 1, total: 2 });
+    expect(plain(two.p.render(70)).some((l) => l.includes("5. Yes to all 2 that wait"))).toBe(true);
+    two.p.handleInput("5");
+    two.p.handleInput("\r");
+    expect(all).toBe(1);
   });
 
   it("denies on esc", () => {

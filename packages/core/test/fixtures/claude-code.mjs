@@ -7,6 +7,8 @@
 //   "wait"         streams one word, then waits to be interrupted
 //   "fail"         ends the turn with an error result
 //   "fry <tool> <json>"  asks for mcp__fry__<tool>, then calls it on the --mcp-config server
+//   "slow"         runs a command for a while; messages sent meanwhile go in after it
+//   "late"         answers, and takes a while to end; a message sent meanwhile gets a turn of its own
 //   anything else  streams "echo: <text>"
 // Every turn's result carries usage. Logs its argv to $FAKE_CLAUDE_ARGS when set.
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
@@ -43,14 +45,34 @@ const text = (t) => {
   for (const word of t.split(/(?<= )/)) out({ type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: word } } });
   out({ type: "assistant", parent_tool_use_id: null, message: { role: "assistant", model, content: [{ type: "text", text: t }] } });
 };
-const result = (extra = {}) => out({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", session_id: sid, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, result: "", ...extra });
+// Like claude: the cost is a running total for the process.
+let cost = 0;
+const result = (extra = {}) => out({ type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", session_id: sid, total_cost_usd: (cost += 0.01), usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, result: "", ...extra });
 const toolUse = (id, name, input) => out({ type: "assistant", parent_tool_use_id: null, message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] } });
 const toolResult = (id, content, is_error = false) => out({ type: "user", parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, is_error }] } });
+
+// Messages sent during a turn; claude echoes each one when it takes it up.
+const queue = [];
+let busy = false;
+const words = (m) => (typeof m.message.content === "string" ? m.message.content : JSON.stringify(m.message.content));
+const takeUp = (m) => {
+  out({ type: "user", uuid: m.uuid, isReplay: true, message: m.message });
+  return words(m).split("\n\n").at(-1);
+};
+async function run() {
+  busy = true;
+  while (queue.length > 0) {
+    const m = queue.shift();
+    takeUp(m);
+    await turn(words(m));
+  }
+  busy = false;
+}
 
 async function turn(prompt) {
   log(`mode:${mode} prompt:${prompt}`);
   // Fry's notes come first; the script is in the user's own words, after them.
-  if (/^<(environment|tools-update|project-instructions|earlier-conversation|memory)/.test(prompt)) prompt = prompt.split("\n\n").at(-1);
+  if (/^<(sent-while-working|environment|tools-update|project-instructions|earlier-conversation|memory)/.test(prompt)) prompt = prompt.split("\n\n").at(-1);
   if (prompt.startsWith("edit ")) {
     const path = prompt.slice(5).trim();
     const input = { file_path: path, old_string: "", new_string: "edited\n" };
@@ -119,6 +141,19 @@ async function turn(prompt) {
     text(`tool said: ${textOut}${images ? ` (+${images} image)` : ""}`);
     return result();
   }
+  if (prompt === "slow") {
+    toolUse("tu6", "Bash", { command: "sleep 1" });
+    await new Promise((r) => setTimeout(r, 150));
+    toolResult("tu6", "slept");
+    const said = queue.splice(0).map(takeUp);
+    text(`did it, and: ${said.join(", ")}`);
+    return result();
+  }
+  if (prompt === "late") {
+    text("almost done");
+    await new Promise((r) => setTimeout(r, 150));
+    return result();
+  }
   if (prompt === "fail") return result({ subtype: "error_during_execution", is_error: true, result: "Invalid API key · Please run /login" });
   if (prompt === "die") process.exit(3);
   text(`echo: ${prompt}`);
@@ -133,12 +168,17 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     r?.(m.response.response);
   } else if (m.type === "control_request") {
     if (m.request.subtype === "interrupt") waiting?.();
+    if (m.request.subtype === "cancel_async_message") {
+      const at = queue.findIndex((q) => q.uuid === m.request.message_uuid);
+      if (at >= 0) queue.splice(at, 1);
+    }
     if (m.request.subtype === "set_permission_mode") mode = m.request.mode;
     if (m.request.subtype === "set_model") model = ALIASES[m.request.model] ?? m.request.model ?? "claude-sonnet-5-5";
     log(`control:${m.request.subtype}${m.request.mode ? `:${m.request.mode}` : ""}${m.request.model ? `:${m.request.model}` : ""}`);
     out({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response: {} } });
   } else if (m.type === "user") {
-    void turn(typeof m.message.content === "string" ? m.message.content : JSON.stringify(m.message.content));
+    queue.push(m);
+    if (!busy) void run();
   }
 });
 void readFileSync;

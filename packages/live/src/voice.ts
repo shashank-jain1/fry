@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,7 +46,10 @@ export interface SttConfig {
 
 export interface Transcriber {
   readonly name: string;
-  transcribe(wav: Buffer, signal?: AbortSignal): Promise<string>;
+  /** `hint`: words that are likely, such as a name speech to text does not know. */
+  transcribe(wav: Buffer, signal?: AbortSignal, hint?: string): Promise<string>;
+  /** Whether it uses the hint. */
+  readonly hints?: boolean;
 }
 
 const API_DEFAULTS = {
@@ -178,6 +181,25 @@ export function addressed(text: string, names: readonly string[]): boolean {
   return wakePattern(names, " ").test(normalizeSpeech(text));
 }
 
+/** What to tell speech to text about the names. */
+const nameHint = (names: readonly string[]) => names.map((n) => `Hey ${n.charAt(0).toUpperCase()}${n.slice(1)}.`).join(" ");
+
+/**
+ * Listen again for a name that speech to text does not know: whisper writes "Hey Fry" as "Hey,
+ * Brian" or "Keep right" more often than not. Told the name, it writes it when it was said, and
+ * still "Hey Brian" when that was. It may also hear the name in near silence and in words close
+ * to it, so only what has words counts, only after a greeting, and never over a weekday it heard.
+ */
+export async function hearName(transcriber: Transcriber, wav: Buffer, plain: string, names: readonly string[], signal?: AbortSignal): Promise<string | undefined> {
+  if (!transcriber.hints) return undefined;
+  const words = normalizeSpeech(plain).split(" ").filter(Boolean);
+  if (words.length === 0) return undefined;
+  if (words.slice(0, 2).some((w) => NEEDS_HEY.has(w) && !names.some((n) => normalizeSpeech(n) === w))) return undefined;
+  const hinted = await transcriber.transcribe(wav, signal, nameHint(names));
+  const greeted = new RegExp(`^(?:${GREETING}) `, "u").test(normalizeSpeech(hinted));
+  return greeted && addressed(hinted, names) ? hinted : undefined;
+}
+
 /**
  * The first words of an utterance were heard as the name, but the whole of it came out as "Hey, for
  * I, what time is it?": drop what stands where the name was.
@@ -266,48 +288,101 @@ export interface Speaker {
   cancel(): void;
 }
 
-export function spdSpeaker(): Speaker {
-  let child: ReturnType<typeof spawn> | undefined;
-  return {
-    say(text) {
-      return new Promise<void>((resolve) => {
-        child = spawn("spd-say", ["-w", "-e"], { stdio: ["pipe", "ignore", "ignore"] });
-        child.on("error", () => resolve());
-        child.on("close", () => resolve());
-        child.stdin?.end(text);
-      });
-    },
-    cancel() {
-      child?.kill();
-      spawn("spd-say", ["-C"], { stdio: "ignore" }).on("error", () => {});
-    },
-  };
+export function spdSpeaker(opts: VoiceChoice = {}): Speaker {
+  // spd-say counts from -100 to 100, where 0 is the usual pace.
+  const rate = Math.max(-100, Math.min(100, Math.round(((opts.pace ?? 1) - 1) * 100)));
+  return programSpeaker("spd-say", ["-w", "-e", ...(opts.voice ? ["-y", opts.voice] : []), ...(rate ? ["-r", String(rate)] : [])], () => void spawn("spd-say", ["-C"], { stdio: "ignore" }).on("error", () => {}));
 }
 
 /** macOS's own voice. The text goes in on stdin, so nothing in it is read as an option. */
-export function saySpeaker(): Speaker {
+export function saySpeaker(opts: VoiceChoice = {}): Speaker {
+  // Words a minute; without it, each voice keeps its own.
+  const rate = opts.pace && opts.pace !== 1 ? ["-r", String(Math.max(90, Math.min(400, Math.round(185 * opts.pace))))] : [];
+  return programSpeaker("/usr/bin/say", [...(opts.voice ? ["-v", opts.voice] : []), ...rate, "-f", "-"]);
+}
+
+/** Windows' voice without the driver, for trying voices out in setup. */
+export function windowsSpeaker(opts: VoiceChoice = {}): Speaker {
+  const script = "$i = [Console]::In.ReadToEnd() | ConvertFrom-Json; Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; if ($i.voice) { try { $s.SelectVoice($i.voice) } catch {} }; $s.Rate = $i.rate; $s.Speak($i.text)";
+  return programSpeaker("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], undefined, (text) => JSON.stringify({ text, voice: opts.voice, rate: windowsRate(opts.pace) }));
+}
+
+/** Windows counts from -10 to 10; its usual pace is slow, so 1 means a little over it. */
+const windowsRate = (pace = 1) => Math.max(-10, Math.min(10, Math.round(1 + (pace - 1) * 10)));
+
+function programSpeaker(file: string, args: string[], onCancel?: () => void, input: (text: string) => string = (t) => t): Speaker {
   let child: ReturnType<typeof spawn> | undefined;
   return {
     say(text) {
       return new Promise<void>((resolve) => {
-        child = spawn("/usr/bin/say", ["-f", "-"], { stdio: ["pipe", "ignore", "ignore"] });
+        child = spawn(file, args, { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
         child.on("error", () => resolve());
         child.on("close", () => resolve());
         child.stdin?.on("error", () => {});
-        child.stdin?.end(text);
+        child.stdin?.end(input(text));
       });
     },
     cancel() {
       child?.kill();
+      onCancel?.();
     },
   };
 }
 
+export interface VoiceChoice {
+  /** A voice of the system, by its name; its own choice when unset. */
+  voice?: string;
+  /** 1 is the voice's own pace. */
+  pace?: number;
+}
+
 /** The system's speech on this computer. */
-export function systemSpeaker(helper?: HelperApi): Speaker {
+export function systemSpeaker(helper?: HelperApi, opts: VoiceChoice = {}): Speaker {
   // On Windows the driver has the voice: starting a program for each sentence takes a second there.
-  if (process.platform === "win32") return { say: async (text) => void (await helper?.say?.(text).catch(() => {})), cancel: () => void helper?.hush?.().catch(() => {}) };
-  return process.platform === "darwin" ? saySpeaker() : spdSpeaker();
+  if (process.platform === "win32" && helper?.say) return { say: async (text) => void (await helper.say!(text, { ...(opts.voice ? { voice: opts.voice } : {}), rate: windowsRate(opts.pace) }).catch(() => {})), cancel: () => void helper.hush?.().catch(() => {}) };
+  return process.platform === "win32" ? windowsSpeaker(opts) : process.platform === "darwin" ? saySpeaker(opts) : spdSpeaker(opts);
+}
+
+export interface SystemVoice {
+  name: string;
+  about: string;
+}
+
+/** Voices made for fun, and old ones that sound like a robot. */
+const ODD_VOICES = /^(albert|bad news|bahh|bells|boing|bubbles|cellos|deranged|fred|good news|hysterical|jester|junior|kathy|organ|pipe organ|princess|ralph|superstar|trinoids|whisper|wobble|zarvox|agnes|bruce|vicki|victoria|eddy|flo|grandma|grandpa|reed|rocko|sandy|shelley)\b/i;
+const PLACES: Record<string, string> = { US: "American", GB: "British", AU: "Australian", IN: "Indian", IE: "Irish", ZA: "South African", CA: "Canadian", NZ: "New Zealand" };
+
+/** English voices from `say -v ?`: the most natural ones first. */
+export function macVoices(listing: string): SystemVoice[] {
+  const found = listing.split("\n").flatMap((line) => {
+    const m = /^(.+?)\s+en[_-](?:[A-Za-z]{4}[_-])?([A-Z]{2})\S*\s+#/.exec(line);
+    if (!m || ODD_VOICES.test(m[1]!)) return [];
+    const grade = /\(premium\)/i.test(m[1]!) ? 0 : /\(enhanced\)/i.test(m[1]!) ? 1 : /^siri/i.test(m[1]!) ? 0 : 2;
+    return [{ name: m[1]!, grade, about: `${PLACES[m[2]!] ?? m[2]!}${grade === 0 ? ", very natural" : grade === 1 ? ", natural" : ""}` }];
+  });
+  return found.sort((a, b) => a.grade - b.grade || Number(b.about.startsWith("American")) - Number(a.about.startsWith("American")) || a.name.localeCompare(b.name)).map(({ name, about }) => ({ name, about }));
+}
+
+/** English voices from `spd-say -L`, without the hundred variants of each. */
+export function speechDispatcherVoices(listing: string): SystemVoice[] {
+  const common = (v: SystemVoice) => ["en-us", "en-gb"].indexOf(v.about.toLowerCase()) >>> 0;
+  return listing.split("\n").flatMap((line) => {
+    const m = /^\s*(.+?)\s{2,}(en(?:[-_]\S+)?)\s+(\S+)\s*$/i.exec(line);
+    return m && /^none$/i.test(m[3]!) ? [{ name: m[1]!, about: m[2]! }] : [];
+  }).sort((a, b) => common(a) - common(b));
+}
+
+/** The voices to choose from; none when the system does not tell. */
+export async function systemVoices(): Promise<SystemVoice[]> {
+  const run = (file: string, args: string[]) => new Promise<string>((resolve) => execFile(file, args, { timeout: 10_000, windowsHide: true, maxBuffer: 8 << 20 }, (_e, stdout) => resolve(stdout ?? "")));
+  if (process.platform === "darwin") return macVoices(await run("/usr/bin/say", ["-v", "?"]));
+  if (process.platform === "linux") return speechDispatcherVoices(await run("spd-say", ["-L"]));
+  if (process.platform !== "win32") return [];
+  const out = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name }"]);
+  return out.split(/\r?\n/).flatMap((l) => {
+    const [name, lang = ""] = l.trim().split("|");
+    return name && /^en/i.test(lang) ? [{ name, about: PLACES[lang.slice(3).toUpperCase()] ?? lang }] : [];
+  });
 }
 
 /** Spoken text, shortened: code blocks and links are not read aloud. */
@@ -491,7 +566,8 @@ export class VoiceControl {
 
   /** The start of an utterance still going on: only whether it begins with the name. */
   private async early(wav: Buffer): Promise<void> {
-    if (!addressed(await this.transcriber.transcribe(wav, this.abort.signal), this.names)) return;
+    const plain = await this.transcriber.transcribe(wav, this.abort.signal);
+    if (!addressed(plain, this.names) && !(await hearName(this.transcriber, wav, plain, this.names, this.abort.signal))) return;
     this.heardName = true;
     this.opts.woke?.();
   }
@@ -506,6 +582,8 @@ export class VoiceControl {
     let text: string;
     try {
       text = await this.transcriber.transcribe(wav, this.abort.signal);
+      // Only what would be ignored is listened to again. With the name in it, the rest is easier to take apart too.
+      if (this.mode === "wake" && !this.armed && this.target.pendingApproval() === undefined && !addressed(text, this.names)) text = (await hearName(this.transcriber, wav, text, this.names, this.abort.signal)) ?? text;
     } catch (error) {
       this.letGo();
       this.opts.notice?.(error instanceof Error ? error.message : String(error));

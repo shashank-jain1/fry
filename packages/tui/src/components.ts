@@ -49,6 +49,7 @@ export interface Attachment {
 export function splitAttachments(full: string): { text: string; files: Attachment[] } {
   // Context added by hooks goes to the model only; the transcript shows what was typed.
   const text = full
+    .replace(/\n\n<assumption-rejected>[\s\S]*<\/assumption-rejected>/, "")
     .replace(/\n\n<hook-context>\n[\s\S]*\n<\/hook-context>$/, "")
     .replace(/\n\n<command-expansion name="[^"]*">\n[\s\S]*?\n<\/command-expansion>/, "");
   const start = text.indexOf(ATTACHMENT_START);
@@ -466,6 +467,15 @@ export function sizzle(theme: Theme, frame: number): string {
 
 const VERBS = ["Frying", "Sizzling", "Searing", "Sautéing", "Crisping", "Simmering", "Flambéing", "Toasting", "Whisking", "Plating"];
 
+/** A message that waits while Fry works. */
+export interface QueuedLine {
+  text: string;
+  /** It goes in at the next step; otherwise it starts the next turn. */
+  steer: boolean;
+  /** How to take it back; shown on the last one. */
+  hint?: string;
+}
+
 /**
  * The live "working" line: a spinner, a shimmering verb, elapsed time and a running token
  * estimate. It keeps running across the steps of a turn. Only this line changes between
@@ -479,7 +489,7 @@ export class WorkingIndicator implements Component {
   private phase: "waiting" | "thinking" | "writing" = "waiting";
   private step = 0;
   private interruptible = true;
-  private queued: string[] = [];
+  private queued: QueuedLine[] = [];
   private active = false;
 
   constructor(private readonly theme: Theme) {}
@@ -520,7 +530,7 @@ export class WorkingIndicator implements Component {
     this.phase = kind === "thinking" ? "thinking" : "writing";
   }
 
-  setQueued(queued: readonly string[]): void {
+  setQueued(queued: readonly QueuedLine[]): void {
     this.queued = [...queued];
   }
 
@@ -536,7 +546,12 @@ export class WorkingIndicator implements Component {
     const esc = this.interruptible ? " · esc to interrupt" : "";
     const line = `${sizzle(t, this.frame)} ${t.shimmer(label, sweep)} ${t.fg("faint", `${elapsed}${step}${tokens}${phase}${esc}`)}`;
     const out = ["", truncateToWidth(line, width)];
-    for (const q of this.queued) out.push(truncateToWidth(`  ${t.fg("faint", "↳ queued:")} ${t.fg("muted", q.replace(/\s+/g, " "))}`, width));
+    for (const [i, q] of this.queued.entries()) {
+      const hint = i === this.queued.length - 1 && q.hint ? t.fg("faint", ` · ${q.hint}`) : "";
+      const when = t.fg("faint", q.steer ? "↳ at the next step:" : "↳ after this:");
+      const room = width - visibleWidth(when) - visibleWidth(hint) - 3;
+      out.push(truncateToWidth(`  ${when} ${truncateToWidth(t.fg("muted", q.text.replace(/\s+/g, " ")), Math.max(room, 10))}${hint}`, width));
+    }
     return out;
   }
 

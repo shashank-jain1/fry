@@ -1,6 +1,6 @@
 # Phase 11 — Working together
 
-**Status:** plan, 22 Dec 2026.
+**Status:** built, 22 Dec 2026. What was tested and what is left: §12 and §13.
 
 **Goal:** you can talk to Fry at any time, and it reacts sensibly. It asks when it truly needs you, keeps going when it does not, and never loses what you typed.
 
@@ -130,11 +130,11 @@ Plan mode only blocks changes today. New: `propose_plan`, with the goal, steps, 
 
 ## 10. Done when
 
-- [ ] A correction reaches Fry's own loop at the next step, and Claude Code in the same turn, or Fry says why it cannot.
-- [ ] Nothing typed is lost by Esc, a crash or a model switch.
-- [ ] The model can ask, and be answered, in the terminal, browser, Telegram and by voice.
-- [ ] A message during a ten-minute command is acted on within seconds.
-- [ ] On a set of unclear tasks, it asks at least when the task cannot be done without an answer, and stays quiet on the clear ones.
+- [x] A correction reaches Fry's own loop at the next step, and Claude Code in the same turn, or Fry says why it cannot.
+- [x] Nothing typed is lost by Esc, a crash or a model switch.
+- [x] The model can ask, and be answered, in the terminal, browser, Telegram and by voice.
+- [x] A message during a ten-minute command is acted on within seconds.
+- [ ] On a set of unclear tasks, it asks at least when the task cannot be done without an answer, and stays quiet on the clear ones. *One of each tried with haiku; a set for the evals is still to write.*
 
 ## 11. Risks
 
@@ -144,3 +144,38 @@ Plan mode only blocks changes today. New: `propose_plan`, with the goal, steps, 
 | Claude Code does not take messages mid-turn | Fall back to cancel and continue, and say so |
 | Steers make the model lose its place | The note, and the todo list sent again with it |
 | Cutting a reply loses paid work | What was written stays in the log, as Esc does now |
+
+## 12. Results
+
+**The spike.** A message sent to `claude` in mid-turn reaches the model after the tool that runs, and the turn ends once. One that comes too late starts a second result, so Fry keeps the turn open for it. After an interrupt a message `claude` had not read would stay queued there: Fry withdraws it with `cancel_async_message`. Fry also found that it had counted Claude's cost too high: `claude` reports a running total for its process, not the cost of a turn. Fixed.
+
+**With real Claude (haiku, Fry's prompt and tools):**
+
+| Check | Result |
+|---|---|
+| Five files, "use tabs" sent after the second | Delivered at the next step, 1.1 s later. All five files ended with tabs, in one turn |
+| A task that says it needs a decision | Asked one question with three choices before writing anything, then built what was chosen |
+| "Write hello.txt" | Asked nothing |
+| `/btw` while it wrote files | Answered in 1.9 s; the work went on, and its conversation did not see it |
+| A task in plan mode | Read the folder, proposed a plan, and wrote the files after a yes, without asking for each edit. It still asked before running its tests |
+
+**Also checked:** the question, plan, assumption and waiting-message views in a real browser with a scripted model; Telegram against a stand-in server; voice with scripted speech; everything else in unit tests.
+
+**Differences from the plan**
+
+- There is no `inbox.edited`: taking a message back and sending it again is a removal and an addition. `inbox.delivered` is `inbox.removed` with a reason.
+- Headless and scheduled runs have no question tools at all, instead of tools that say nobody is there. It costs no tokens and cannot loop.
+- In chat, a question nobody answers in time goes to "you decide", since work would otherwise hang.
+- `/btw` with Claude runs a second `claude` without tools, on Fry's account of the conversation. Other agents cannot do it, and Fry says so.
+- `/pause` holds Fry's own loop and Claude under Fry's tools. An agent with its own tools cannot be held.
+- VS Code gets questions as a choice list. Its protocol has no free text there.
+
+## 13. Not built (11b)
+
+- Approvals that go to your Telegram when you are away (§6.4). The gateway is a separate program, so this needs a way for the two to talk.
+- Rules that suggest themselves after five yeses (§6.5).
+- Editing a diff before allowing it (§6.3). Commands can be edited.
+- Going back to the checkpoint of an assumption with one key (§4). `/rewind` does it by hand, and the model is told which files changed.
+- Marking steps that leave an approved plan, and opening the plan in your editor (§5). A plan is changed by saying what should be different.
+- Messages coming back into VS Code's input after a stop.
+- A count of questions per task in the evals (§11).

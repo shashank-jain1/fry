@@ -29,6 +29,22 @@ function length(words: string): number {
 
 const POLITE = /^(?:please |can you |could you |would you |will you |i want you to |go ahead and )+| (?:please|for me|now|right now|thanks|thank you)$/g;
 
+/** "Open Spotify and turn the volume up": each part must be one, else the model gets the whole. */
+export function quickCommands(text: string): Quick[] | undefined {
+  const whole = quickCommand(text);
+  if (whole) return [whole];
+  const parts = text.split(/\s*(?:,\s*(?:and\s+)?(?:then\s+)?|;\s*|\s+and\s+(?:then\s+)?|\s+then\s+)/i).filter((p) => p.trim());
+  if (parts.length < 2 || parts.length > 4) return undefined;
+  // "Open Spotify and Mail": a name on its own is opened too.
+  const all: Quick[] = [];
+  for (const part of parts) {
+    const q = quickCommand(part) ?? (all.at(-1)?.do === "open" ? quickCommand(`open ${part}`) : undefined);
+    if (!q || q.do === "sleep" || q.do === "briefing" || q.do === "help") return undefined;
+    all.push(q);
+  }
+  return all;
+}
+
 export function quickCommand(text: string): Quick | undefined {
   let s = normalizeSpeech(text.replace(/%/g, " percent"));
   for (let last = ""; last !== s; ) {

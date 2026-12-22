@@ -8,12 +8,14 @@ import {
   type LoggedEvent,
   type MemoryStore,
   modelRef,
+  type Assumption,
   type PermissionRequest,
+  type QuestionRequest,
   type Session,
   type SessionEvent,
   type SkillInfo,
 } from "@fry/core";
-import type { WorkflowLauncher } from "@fry/tui";
+import { typedText, type WorkflowLauncher } from "@fry/tui";
 import type { DelegateLauncher } from "../delegate.js";
 import type { WorkflowContext } from "../workflows.js";
 
@@ -45,6 +47,12 @@ export interface SessionState {
   busy: boolean;
   shellRunning: boolean;
   queued: readonly string[];
+  /** The same messages with their ids, as typed. `steer`: the model gets it at its next step, not after this turn. */
+  waiting?: readonly { id: string; text: string; steer: boolean }[];
+  /** Questions of the model or an MCP server, waiting for an answer. */
+  questions?: readonly QuestionRequest[];
+  /** What the model went ahead with, that the user can object to. */
+  assumptions?: readonly Assumption[];
   approvals: readonly PermissionRequest[];
   todos: readonly { content: string; status: string; activeForm?: string }[];
   mode: string;
@@ -280,6 +288,9 @@ export class LiveSession implements Attachable {
       busy: s.busy,
       shellRunning: s.shellRunning,
       queued: s.queued,
+      waiting: s.waiting.map((m) => ({ id: m.id, text: typedText(m.text), steer: m.when === "steer" && s.steerable })),
+      questions: s.pendingQuestions,
+      assumptions: s.assumptions,
       approvals: s.pendingApprovals,
       todos: s.todos,
       mode: s.mode,

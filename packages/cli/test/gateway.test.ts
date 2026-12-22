@@ -91,6 +91,7 @@ async function setup(opts: { approvalTimeoutMs?: number; live?: ConstructorParam
         ...(req.systemPromptAppend ? { systemPromptAppend: req.systemPromptAppend } : {}),
         ...(req.services ? { services: req.services } : {}),
         ...(req.budget ? { budget: req.budget } : {}),
+        ...(req.questions ? { questions: "normal" } : {}),
         tools: builtinTools({ schedule: req.services?.jobs !== undefined }),
       };
       const session = req.resumeId ? Session.resume(req.resumeId, options) : Session.create(options);
@@ -211,6 +212,58 @@ describe("gateway chat", () => {
     const settled = tg.sent.find((m) => m.messageId === card.messageId)!;
     expect(settled.text).toMatch(/^✓ Allowed once by Asha/);
     expect(settled.buttons ?? []).toHaveLength(0);
+  });
+
+  it("asks the model's questions with buttons, takes words or numbers too, and leaves it to the model in time", async () => {
+    const { tg, access, provider } = await setup();
+    await pair(tg, access);
+    const options = [{ label: "SQLite" }, { label: "Postgres" }, { label: "MySQL" }];
+    const heard = () => JSON.stringify(provider.requests.at(-1)!.messages.at(-1));
+    provider.queue({ calls: [{ name: "ask_user", args: { questions: [{ question: "Which database?", options }, { question: "Which pages?", options, multiple: true }, { question: "Name?", options }] } }] }, { text: "Built." });
+    tg.userSays("build it");
+    const card = (q: string) => tg.sent.find((m) => m.text.includes(q) && (m.buttons?.length ?? 0) > 0);
+    await tg.waitFor(() => card("Which database?") !== undefined);
+    const first = card("Which database?")!;
+    expect(first.buttons!.map((b) => b.text)).toEqual(["SQLite", "Postgres", "MySQL", "You decide"]);
+    tg.press(first.messageId, first.buttons![0]!.data, { id: 2002, chatId: 1001 });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(card("Which pages?")).toBeUndefined();
+    tg.press(first.messageId, first.buttons![1]!.data, { id: 1001 });
+    await tg.waitFor(() => card("Which pages?") !== undefined);
+    tg.userSays("1, 3");
+    await tg.waitFor(() => card("Name?") !== undefined);
+    tg.userSays("call it Porto");
+    await tg.waitFor(() => texts(tg).includes("Built."));
+    expect(heard()).toContain("→ Postgres");
+    expect(heard()).toContain("→ SQLite, MySQL");
+    expect(heard()).toContain("call it Porto");
+    expect(texts(tg)).toContain("Which database?\n→ Postgres");
+  });
+
+  it("answers /btw and /status while it works", async () => {
+    const { tg, access, provider } = await setup();
+    await pair(tg, access);
+    provider.queue({ text: "Finished.", delayMs: 500 }, { text: "Seven." });
+    tg.userSays("go");
+    await tg.waitFor(() => provider.requests.length === 1);
+    tg.userSays("/btw how many?");
+    tg.userSays("/status");
+    await tg.waitFor(() => texts(tg).includes("Seven."));
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("Working.") && t.includes("Mode: ")));
+    expect(texts(tg)).not.toContain("Finished.");
+    await tg.waitFor(() => texts(tg).includes("Finished."));
+  });
+
+  it("says which unread messages /stop dropped", async () => {
+    const { tg, access, provider } = await setup();
+    await pair(tg, access);
+    provider.queue({ text: "slow", delayMs: 400 });
+    tg.userSays("go");
+    await tg.waitFor(() => provider.requests.length === 1);
+    tg.userSays("and this");
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("Got it. I'll take it into account")));
+    tg.userSays("/stop");
+    await tg.waitFor(() => texts(tg).some((t) => t.includes("had not read this message yet") && t.includes("and this")));
   });
 
   it("denies when nobody answers in time, and on Deny", async () => {

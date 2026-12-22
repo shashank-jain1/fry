@@ -72,6 +72,8 @@ interface Entry {
  * one notice, and error results from `call`.
  */
 export class McpManager {
+  /** Asks the user what a server wants to know. Set once a session can; until then servers are declined. */
+  ask?: (server: string, message: string, schema: unknown, signal: AbortSignal) => Promise<{ action: "accept" | "decline" | "cancel"; content?: Record<string, string | number | boolean | string[]> }>;
   private readonly entries = new Map<string, Entry>();
   private started = false;
   private closed = false;
@@ -197,10 +199,14 @@ export class McpManager {
       for (const w of warnings) this.notice(`MCP server ${entry.name}: ${w}`);
 
       const client = new Client({ name: this.opts.clientName, version: this.opts.version }, { capabilities: { elicitation: {} } });
-      client.setRequestHandler(ElicitRequestSchema, async () => {
+      client.setRequestHandler(ElicitRequestSchema, async (request, extra) => {
+        const { message } = request.params;
+        const schema = "requestedSchema" in request.params ? request.params.requestedSchema : undefined;
+        const answer = await this.ask?.(entry.name, message, schema, extra.signal);
+        if (answer && answer.action !== "decline") return answer;
         if (!entry.elicitNoticed) {
           entry.elicitNoticed = true;
-          this.notice(`${entry.name} asked for input; that is not supported yet`);
+          this.notice(`${entry.name} asked for input and was declined: nobody could answer, or it wanted a secret`);
         }
         return { action: "decline" as const };
       });

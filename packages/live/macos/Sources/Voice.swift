@@ -50,9 +50,19 @@ final class Voice {
   private var recent: [Bool] = []
   private var quiet = 0
   private var floor: Float = -60
+  /// The levels of the last two seconds: the quietest of them is the room, not speech.
+  private var lately: [Float] = []
+  private var heardFrames = 0
+  /// How often to say how loud it is, for `fry hey test`; 0 for never.
+  private let levelEvery: Int
+  private var loudest: Float = -100
+  private var watching = false
   private var high = Biquad(highPass: true, 200)
   private var low = Biquad(highPass: false, 3800)
   private var muted = false
+
+  /// The microphone in use, by its name in System Settings.
+  static var microphoneName: String { AVCaptureDevice.default(for: .audio)?.localizedName ?? "none" }
 
   init(_ p: JSON) throws {
     preMs = p.int("preRollMs") ?? 300
@@ -63,7 +73,8 @@ final class Voice {
     maxSamples = RATE * (p.int("maxMs") ?? 30000) / 1000
     partial = RATE * (p.int("partialMs") ?? 0) / 1000
     // How far over the room's noise counts as speech, in dB. "low" is the strict end on Linux.
-    over = ["very-low": 15, "low": 12, "moderate": 9, "high": 7][p.string("likelihood") ?? "low"] ?? 12
+    over = ["very-low": 15, "low": 10, "moderate": 9, "high": 7][p.string("likelihood") ?? "low"] ?? 10
+    levelEvery = (p.int("levelMs") ?? 0) / 20
     let source = p.string("source") ?? "default"
     if source == "default" { try microphone() }
     else if source.hasPrefix("file:") { try file(String(source.dropFirst(5))) }
@@ -83,6 +94,9 @@ final class Voice {
     node.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate / 50), format: format) { [weak self] buffer, _ in self?.take(buffer) }
     engine.prepare()
     do { try engine.start() } catch { throw Fail("The microphone could not be opened: \(error.localizedDescription)") }
+    // Once: `restart` comes through here again, and each more would restart it once more.
+    if watching { return }
+    watching = true
     NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
       // Another microphone was plugged in or chosen.
       self?.queue.async { self?.restart() }
@@ -142,8 +156,25 @@ final class Voice {
     return Array(UnsafeBufferPointer(start: data[0], count: Int(out.frameLength)))
   }
 
+  /// All inputs of a microphone as one: a converter takes only the first, which may be a silent one.
+  private func mono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
+    let channels = Int(buffer.format.channelCount)
+    let frames = Int(buffer.frameLength)
+    guard channels > 1, let data = buffer.floatChannelData, !buffer.format.isInterleaved,
+      let format = AVAudioFormat(standardFormatWithSampleRate: buffer.format.sampleRate, channels: 1),
+      let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength), let to = out.floatChannelData
+    else { return buffer }
+    out.frameLength = buffer.frameLength
+    for i in 0..<frames {
+      var sum: Float = 0
+      for c in 0..<channels { sum += data[c][i] }
+      to[0][i] = max(-1, min(1, sum))
+    }
+    return out
+  }
+
   private func take(_ buffer: AVAudioPCMBuffer) {
-    guard let samples = convert(buffer), !samples.isEmpty else { return }
+    guard let samples = convert(mono(buffer)), !samples.isEmpty else { return }
     queue.async { [weak self] in self?.hear(samples) }
   }
 
@@ -164,10 +195,26 @@ final class Voice {
       sum += y * y
     }
     let level = 10 * log10(max(sum / Float(frame.count), 1e-10))
-    let voiced = level > floor + over && level > -52
+    // The first moments set the floor; a noisy room would otherwise be taken for speech.
+    if heardFrames < 10 { floor = heardFrames == 0 ? level : min(floor, level) }
+    heardFrames += 1
+    let voiced = level > floor + over && level > -64
     // The room's noise: followed down quickly, and up slowly so speech does not become the floor.
     if level < floor { floor += (level - floor) * 0.2 } else { floor += min(level - floor, 6) * (voiced ? 0.0008 : 0.02) }
+    // Speech has gaps, a fan has none: what never went quieter for two seconds is the room.
+    lately.append(level)
+    if lately.count > 100 { lately.removeFirst() }
+    if lately.count == 100, let least = lately.min(), least > floor { floor = least }
     floor = max(-80, min(-20, floor))
+    // The light around the screen swells with the voice.
+    loudness.hear((level - floor - 4) / 32)
+    if levelEvery > 0 {
+      loudest = max(loudest, level)
+      if heardFrames % levelEvery == 0 {
+        send(["event": "level", "db": Double(loudest), "floor": Double(floor)])
+        loudest = -100
+      }
+    }
     recent.append(voiced)
     if recent.count > 6 { recent.removeFirst() }
 

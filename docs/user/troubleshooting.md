@@ -45,7 +45,7 @@ curl -fL --connect-timeout 15 https://github.com/shashank-jain1/fry/releases/lat
 
 **Hey Fry does not hear its name.** `fry doctor` says what is missing. Its name is only heard with speech to text on this computer: `fry hey setup` shows the commands. On a Mac, allow the microphone for Hey Fry (or your terminal) in System Settings, Privacy & Security. Meanwhile the hotkey, or `fry hey talk`, makes it listen.
 
-**Hey Fry shows no orb on Linux.** The orb is part of the GNOME overlay. Run `fry live --install-overlay` (again, if an earlier Fry installed it), then log out and in. Other desktops have no orb.
+**Hey Fry shows no light on Linux.** The light and the orb are part of the GNOME overlay. Run `fry live --install-overlay` (again, if an earlier Fry installed it), then log out and in. Other desktops have neither.
 
 **Windows: "There is no shell here".** Fry runs commands in the bash of Git for Windows: `winget install Git.Git`, then start Fry again.
 

@@ -60,7 +60,7 @@ static class Driver {
     return 0;
   }
 
-  static void Log(Exception e) { try { var err = Console.OpenStandardError(); var b = Encoding.UTF8.GetBytes(e + "\n"); err.Write(b, 0, b.Length); } catch (Exception) { } }
+  public static void Log(Exception e) { try { var err = Console.OpenStandardError(); var b = Encoding.UTF8.GetBytes(e + "\n"); err.Write(b, 0, b.Length); } catch (Exception) { } }
 
   static void Leave() {
     if (voice != null) voice.Stop();
@@ -101,7 +101,7 @@ static class Driver {
       if (method == "say") {
         string text = p.Str("text", "");
         if (text.Trim().Length == 0) { Wire.Send(new Json { { "id", id }, { "result", new Json { { "ok", true } } } }); return; }
-        Mouth.Say(text, delegate { Wire.Send(new Json { { "id", id }, { "result", new Json { { "ok", true } } } }); });
+        Mouth.Say(text, p.Str("voice"), p.Int("rate", 1), delegate { Wire.Send(new Json { { "id", id }, { "result", new Json { { "ok", true } } } }); });
         return;
       }
       Wire.Send(new Json { { "id", id }, { "result", Handle(method, p) } });

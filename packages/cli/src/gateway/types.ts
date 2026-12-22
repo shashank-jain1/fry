@@ -56,8 +56,8 @@ export interface ChatAdapter {
   edit(ref: MessageRef, text: string): Promise<void>;
   /** Show "typing…" for a few seconds. */
   typing(chatId: string): Promise<void>;
-  /** Send text with a row of buttons under it (an approval card). */
-  ask(chatId: string, text: string, buttons: Button[]): Promise<MessageRef>;
+  /** Send text with a row of buttons under it (an approval card), or one button a line. */
+  ask(chatId: string, text: string, buttons: Button[], stacked?: boolean): Promise<MessageRef>;
   /** Edit a card's text and remove its buttons. */
   settle(ref: MessageRef, text: string): Promise<void>;
   readonly limits: { messageChars: number; minEditMs: number };

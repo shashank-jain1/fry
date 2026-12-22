@@ -23,6 +23,25 @@
 | With Claude Code, "no, the other one" said in the middle waits for the end | The correction comes too late |
 | When a task ends, the model's word is all there is | "Done" may be wrong |
 
+### Done ahead of this phase (22 Dec 2026)
+
+The user tried it on their own Mac: `fry hey talk` worked, its name did not wake it, and it asked about everything. What was built from that, on branch `phase-11`:
+
+| Found | Built |
+|---|---|
+| Speech to text does not know the word "Fry" | A second look with a hint, only when the first finds no name; `fry hey test` shows what is heard |
+| With Claude as the model it asked before every step. **Cause:** the call was looked up in the log, where it only arrives after it ran, so nothing was known about it and everything unknown is asked | `Session.approvalArgs`: the call itself |
+| Too many questions besides that | Four levels, chosen in setup; a list of harmless commands; edits to the user's own files |
+| No choice of voice, name or freedom | `fry hey setup` asks, with each voice played |
+| A plain orb, and "Thinking…" | Light around the whole screen; the words it understood instead of what it is doing |
+| Slow to begin | The model starts with the assistant, not with the first request; each sentence is said as soon as it is written; several quick commands in one sentence; 450 ms of silence end a sentence, not 600 |
+
+Measured with real Claude and stand-ins for voice and apps (one run each): quick commands begin after 6 ms. An answer begins after 1.0 s (Haiku) and 1.3 s (Sonnet). Making a file, changing it and counting files take 2.1 to 2.9 s to the end, with no question; "Manual" asks for each change.
+
+**Not tested yet:** the Swift and C# parts are not compiled. They need GitHub's Macs and Windows machines, and then a real one.
+
+---
+
 ## 2. Measure first
 
 **24 tasks**, 8 for each system, in apps every computer has: a file moved and renamed, a form filled from a text, a setting changed, a table from a web page put into a sheet, a draft written but not sent.

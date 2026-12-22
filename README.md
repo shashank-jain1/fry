@@ -2,7 +2,7 @@
 
 A coding agent and personal assistant for the terminal. Fry reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky (or lets a guardian model decide in auto mode), and logs every step so a session can be resumed, replayed and measured. It works with about 40 model providers, local Ollama models, and coding agents already on your machine (Claude Code, opencode, Copilot and anything that speaks ACP). As a personal assistant it remembers what you tell it, can be reached from Telegram, and runs jobs on a schedule or when a webhook arrives.
 
-**The user guide is in [docs/user](docs/user/README.md).** The design is in [PLAN.md](PLAN.md), and each phase's design doc is in [docs/phases](docs/phases/). Fry is at **Phase 10** (Hey Fry, a voice assistant on Linux, macOS and Windows).
+**The user guide is in [docs/user](docs/user/README.md).** The design is in [PLAN.md](PLAN.md), and each phase's design doc is in [docs/phases](docs/phases/). Fry is at **Phase 11** (talking to Fry while it works, its questions and its plans).
 
 ## Install
 
@@ -170,7 +170,7 @@ Any provider pi-ai supports works with its usual API key: Anthropic, Google, Ope
 
 ## Personal assistant
 
-**Hey Fry.** Say "Hey Fry" and an orb appears: Fry is listening. It opens and uses your apps, controls the sound and music, sets timers, runs commands, looks things up and answers aloud. It asks out loud before it sends, deletes, pays, installs or changes security settings. Its name is heard on your own computer; nothing said while it sleeps leaves it. `fry hey setup` says what voice needs, `fry hey` starts it, and `fry shortcuts install` adds icons for Fry and Hey Fry, a hotkey and, with `--login`, a start at login. See [Hey Fry](docs/user/hey-fry.md).
+**Hey Fry.** Say "Hey Fry" and light runs around the edge of your screen: Fry is listening. It opens and uses your apps, controls the sound and music, sets timers, runs commands, looks things up and answers aloud. Unless you choose otherwise, it asks out loud only before it sends, deletes, pays, installs, changes security settings or runs a command it does not know to be harmless. Its name is heard on your own computer; nothing said while it sleeps leaves it. `fry hey setup` gets what voice needs and asks for the voice, the name and how freely it may work, `fry hey` starts it, and `fry shortcuts install` adds icons for Fry and Hey Fry, a hotkey and, with `--login`, a start at login. See [Hey Fry](docs/user/hey-fry.md).
 
 **Memory.** Fry keeps what it should remember in plain Markdown files you can read and edit: `USER.md` (about you), `MEMORY.md` (notes and facts; long facts get their own file under `memory/`), and a memory per project folder kept in Fry's data folder. Each new session gets them as a snapshot; the model saves to them with its `memory` tool, and you can with `/remember <text>` (which also works with agent backends and in chat). Entries that look like instructions or secrets are refused. `/memory` shows them and `/memory edit user` opens one in your editor. `SOUL.md` sets Fry's personality. Anything never saved can still be found: `fry search` and the `session_search` tool look through every past session.
 

@@ -102,6 +102,7 @@ export function renderRestoreSet(restored: RestoreSet, cwd: string): string {
   const blocks: string[] = [];
   if (restored.instructions.length > 0) blocks.push(renderInstructions(restored.instructions, cwd));
   if (Object.keys(restored.snapshot).length > 0) blocks.push(renderSnapshot(restored.snapshot));
+  if (restored.plan) blocks.push(`<approved-plan>\n${restored.plan}\n</approved-plan>`);
   if (restored.todos.length > 0) {
     const mark = { completed: "x", in_progress: ">", pending: " " } as const;
     blocks.push(`<todos>\n${restored.todos.map((t) => `[${mark[t.status]}] ${t.content}`).join("\n")}\n</todos>`);

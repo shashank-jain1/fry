@@ -6,6 +6,8 @@ export interface RestoreSet {
   instructions: { path: string; text: string; kind?: "memory" }[];
   snapshot: Record<string, string>;
   todos: TodoItem[];
+  /** The plan the user approved last, whole. */
+  plan?: string;
   /** The most recently read or edited files, as they are on disk now. */
   files: RestoredFile[];
 }

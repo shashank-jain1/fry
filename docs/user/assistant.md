@@ -32,7 +32,9 @@ In the chat:
 
 - each chat has its own session; progress is edited into one message as Fry works;
 - approvals arrive as **Allow / Deny** buttons, and are denied after 10 minutes without an answer;
-- `/new`, `/stop`, `/status`, `/model`, `/mode`, `/cd`, `/memory`, `/remember`, `/jobs`, `/approve`, `/deny`, `/resume` work as commands;
+- a message you send while Fry works is read at its next step. `/now <text>` is read at once, `/next <text>` after the current work, and `/btw <question>` is answered on the side. `/stop` says which messages it had not read;
+- Fry's questions come with buttons; you can also answer in your own words. No answer in time leaves the choice to Fry;
+- `/new`, `/stop`, `/pause`, `/status`, `/model`, `/mode`, `/cd`, `/memory`, `/remember`, `/jobs`, `/approve`, `/deny`, `/resume` work as commands;
 - `/mode full` and `/mode auto` are for the owner only; `/cd` only goes to trusted folders and those in `gateway.folders`;
 - people other than the owner do not see or change your memory (`/memory`, `/remember`), cannot `/resume` sessions, and their scheduled jobs run at most in auto-edit and see only their own jobs;
 - a card from a scheduled job or webhook says which run is asking and is answered with its buttons; `/approve` and `/deny` answer only the chat's own requests;

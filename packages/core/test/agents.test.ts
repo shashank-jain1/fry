@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type AgentBackendHost,
   type AgentCallbacks,
@@ -792,6 +792,50 @@ describe("claude (Claude Code) backend", () => {
     expect(args).toEqual(expect.arrayContaining(["--permission-mode", "manual", "--session-id"]));
   });
 
+  it("gives claude a message in the middle of its turn, and logs it where claude took it up", async () => {
+    const { host, spec } = claudeHost();
+    const { session, seen } = agentSession(host, { model: agentModel(spec) });
+    sessions.push(session);
+    const done = session.prompt("slow");
+    await vi.waitFor(() => expect(seen.some((e) => e.type === "agent.tool.progress")).toBe(true), { interval: 5, timeout: 3000 });
+    void session.prompt("use tabs");
+    // claude has it: too late to take back.
+    expect(session.takeBack()).toBeUndefined();
+    await done;
+    expect(replies(session).at(-1)).toBe("did it, and: use tabs");
+    expect(session.events().filter((e) => e.type === "user.message").map((e) => e.type === "user.message" && [e.text, e.steer ?? false])).toEqual([["slow", false], ["use tabs", true]]);
+    expect(session.events().filter((e) => e.type === "turn.ended")).toHaveLength(1);
+    expect(session.waiting).toEqual([]);
+  });
+
+  it("keeps the turn open when a message arrives as claude finishes, and counts both parts", async () => {
+    const { host, spec } = claudeHost();
+    const { session } = agentSession(host, { model: agentModel(spec) });
+    sessions.push(session);
+    const done = session.prompt("late");
+    await vi.waitFor(() => expect(session.events().length + replies(session).length).toBeGreaterThan(2));
+    await new Promise((r) => setTimeout(r, 60));
+    void session.prompt("one more thing");
+    await done;
+    expect(replies(session)).toEqual(["almost done", "echo: one more thing"]);
+    expect(session.events().filter((e) => e.type === "turn.ended")).toHaveLength(1);
+    expect(session.stats().total.cost).toBeCloseTo(0.02);
+  });
+
+  it("takes messages back from claude when the work is stopped", async () => {
+    const { host, spec } = claudeHost();
+    const { session } = agentSession(host, { model: agentModel(spec) });
+    sessions.push(session);
+    const done = session.prompt("wait");
+    await new Promise((r) => setTimeout(r, 300));
+    void session.prompt("and this");
+    expect(session.abort()).toEqual(["and this"]);
+    await done;
+    await session.prompt("hello");
+    expect(replies(session).at(-1)).toBe("echo: hello");
+    expect(replies(session).join()).not.toContain("and this");
+  });
+
   it("sends claude's edit and command requests through Fry's approval, and shows its tool cards", async () => {
     const cwd = tmp();
     const file = join(cwd, "a.txt");
@@ -1061,6 +1105,23 @@ describe("Fry's tools for an agent", () => {
       expect(existsSync(at("--system-prompt-file"))).toBe(false);
     });
 
+    it("answers a side question in another claude, without tools", async () => {
+      const dir = tmp();
+      const argsFile = join(dir, "args.json");
+      const { host, spec } = harnessHost({ FAKE_CLAUDE_ARGS: argsFile });
+      const { session } = agentSession(host, { model: agentModel(spec), mode: "ask", cwd: tmp() });
+      await session.prompt("remember the blue whale");
+      const before = replies(session).length;
+      const answer = await session.aside("which animal?");
+      // The stand-in repeats what it was told: the account of the conversation, and the question.
+      expect(answer).toContain("which animal?");
+      expect(replies(session)).toHaveLength(before);
+      const args = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
+      expect(args[args.indexOf("--tools") + 1]).toBe("");
+      expect(args).not.toContain("--resume");
+      expect(session.events().find((e) => e.type === "aside.answered")).toMatchObject({ question: "which animal?" });
+    });
+
     it("runs every call in Fry, under its rules, and sends Fry's notes with the message", async () => {
       const dir = tmp();
       const cwd = tmp();
@@ -1077,6 +1138,34 @@ describe("Fry's tools for an agent", () => {
       const args = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
       expect(readFileSync(argsFile, "utf8")).not.toContain("Read,Edit");
       expect(args).toContain("--system-prompt-file");
+    });
+
+    it("tells whoever answers for the user what a waiting call would do, before the log has it", async () => {
+      const { host, spec } = harnessHost({});
+      const { session } = agentSession(host, { model: agentModel(spec), mode: "ask", cwd: tmp() });
+      const seen: unknown[] = [];
+      session.subscribe((e) => {
+        if (e.type !== "permission.requested") return;
+        seen.push(session.approvalArgs(e.request.callId));
+        queueMicrotask(() => session.respond(e.request.callId, { decision: "allow-once" }));
+      });
+      await session.prompt('fry write {"path":"b.txt","content":"x"}');
+      expect(seen).toEqual([{ path: "b.txt", content: "x" }]);
+      expect(session.approvalArgs("gone")).toBeUndefined();
+    });
+
+    it("starts claude ahead of the first message, and only once", async () => {
+      const { host, spec } = harnessHost({});
+      let opened = 0;
+      const counting = { ...host, get: host.get.bind(host), open: (o: Parameters<typeof host.open>[0]) => (opened++, host.open(o)) };
+      const { session } = agentSession(counting as typeof host, { model: agentModel(spec), mode: "ask", cwd: tmp() });
+      const warm = session.warm();
+      // A message that comes while it is starting waits for that one.
+      await session.prompt("hello");
+      await warm;
+      await session.warm();
+      expect(opened).toBe(1);
+      expect(replies(session)).toHaveLength(1);
     });
 
     it("judges its calls by Fry's mode, keeps a todo list, and does not continue a conversation that ran on claude's own prompt", async () => {

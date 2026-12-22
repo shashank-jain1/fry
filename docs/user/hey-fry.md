@@ -1,6 +1,6 @@
 # Hey Fry: talk to your computer
 
-Say **"Hey Fry"**. A glowing orb appears at the bottom of the screen: Fry is listening. Say what you want, in your own words. Fry does it with the apps on your computer, answers aloud, and goes back to sleep.
+Say **"Hey Fry"**. Light runs around the edge of your screen: Fry is listening. Say what you want, in your own words. Fry shows what it understood, does it with the apps on your computer, answers aloud, and goes back to sleep.
 
 > *"Hey Fry, open my email and find the invoice from Ada."*
 > *"Hey Fry, set a timer for ten minutes."*
@@ -12,9 +12,22 @@ It works on macOS 14 or later, Windows 10 and 11, and Linux with GNOME on Waylan
 ## Set it up
 
 1. **Pick a model**, if you have not: run `fry` once. Any model Fry can use with its own tools will do; a fast one feels best here.
-2. **Give it ears.** Run `fry hey setup`. It says what is missing and prints the exact commands. The ears are [whisper.cpp](https://github.com/ggml-org/whisper.cpp), a free program that turns speech into text on your own computer, and its English model (148 MB).
-3. **Start it:** `fry hey` in a terminal, or `fry hey start` in the background.
-4. **Add the icons:** `fry shortcuts install`, see [below](#icons-hotkey-and-start-at-login).
+2. **Run `fry hey setup`.** It gets what Fry needs to hear you, asks how you want it, and starts it. The arrow keys move, Enter takes what is marked, Esc leaves without changing anything.
+
+| It asks | You choose |
+|---|---|
+| Which voice Fry has | You hear each one as you move to it. Or none: answers are then only shown |
+| How freely it may work | Automatic, Careful, Manual or Hands off: see [What it asks first](#what-it-asks-first) |
+| What wakes it | "Hey Fry", "Hey Computer", a name of your own, or no name: then it listens only after the hotkey |
+| How it shows itself | Light around the whole screen, or a small orb |
+| What matters most | With Claude: fast and sure, fastest, or most thorough |
+| Whether it starts when you log in | Yes also adds the [icons](#icons-hotkey-and-start-at-login) |
+
+Run it again whenever you want to change something. The first `fry hey` or `fry hey start` asks the same questions. Later, `fry hey` runs it in a terminal and `fry hey start` in the background.
+
+To hear you, Fry uses [whisper.cpp](https://github.com/ggml-org/whisper.cpp), a free program that turns speech into text on your own computer, and its English model (148 MB). Setup asks before it downloads the model, and on a Mac with Homebrew before it installs the program. Elsewhere it prints the command.
+
+More natural voices on a Mac: System Settings › Accessibility › Spoken Content › System Voice › Manage Voices. They then show up in setup.
 
 The first time, the system asks for what Fry needs:
 
@@ -22,7 +35,7 @@ The first time, the system asks for what Fry needs:
 |---|---|
 | macOS | Microphone, Accessibility and Screen Recording for the app that runs Fry (your terminal, or **Hey Fry** when you start it from its icon). The last two are in System Settings › Privacy & Security |
 | Windows | Nothing. If Fry hears nothing, check Settings › Privacy & security › Microphone: it must be on, for desktop apps too |
-| Linux (GNOME) | The screen-sharing dialog. `fry live --install-overlay` adds the orb, after you log out and in (run it again if you installed it with an earlier Fry); without it a notification says that Fry is listening |
+| Linux (GNOME) | The screen-sharing dialog. `fry live --install-overlay` adds the light and the orb, after you log out and in (run it again if you installed it with an earlier Fry); without it a notification says that Fry is listening |
 
 ## What you can say
 
@@ -38,32 +51,43 @@ The first time, the system asks for what Fry needs:
 | Your morning | "good morning": the time, the battery, your timers, and the scheduled jobs still to come today |
 | Itself | "what can you do", "stop", "never mind" |
 
+Several in one sentence work too: "open Spotify and turn the volume up".
+
 **Everything else goes to the model.** It can see and use all your apps, run commands, read and write files, look things up on the web, use your [MCP servers](extending.md), and remember what you tell it. That memory is the same one [Fry has everywhere](assistant.md).
 
 After an answer Fry listens for 8 more seconds, so you can go on without its name. While it works you can talk over it: *"Hey Fry, no, the other folder"* corrects it, and *"Hey Fry, stop"* ends it.
 
+When something is unclear, Fry asks you aloud, with at most three choices. Say one of them, "the second one", something else, or "you decide".
+
 ## What it asks first
 
-Fry gets on with ordinary things: opening apps, clicking, typing, searching, playing music, making a new file. It **asks out loud**, and shows the question with two buttons, before it:
+You choose how much Fry asks, in `fry hey setup`:
 
-- sends, posts, pays, deletes, installs, or changes security settings;
-- runs a shell command that does more than read, or types into a terminal;
-- changes or replaces a file that is already there;
-- shuts down, restarts, sleeps or logs out.
+| | It asks before |
+|---|---|
+| **Automatic** (unless you choose another) | sending, posting, paying, deleting, installing, changing security settings, shutting down; replacing a whole file; commands it does not know to be harmless |
+| **Careful** | the same, and before any command that does more than read and any change to a file that is there |
+| **Manual** | every step that is more than looking |
+| **Hands off** | nothing. It would also send, delete, buy and install without asking, and a misheard word or a trick hidden in a web page or a mail could make it do so. Setup asks twice before it turns this on |
+
+It asks **out loud**, and shows the question with two buttons. What no setting allows, such as deleting your whole home folder, is refused in all four.
+
+Harmless commands are a short list in Fry's code: opening apps, files and web pages, playing music, the volume, making folders, and copying or moving your own files to where nothing is replaced. Typing into a terminal counts as a command. Reading keys and hidden settings is always asked about, except in Hands off.
 
 Say "yes" or "no", or click. No answer within 30 seconds means no. The list is fixed in Fry's code; the model does not decide what counts as risky. Password fields and password managers are never read. More in [Fry Live](live.md#what-fry-does-and-does-not-do).
 
-## The orb
+## The light
 
-| Colour | Fry is |
+When Fry hears its name, light runs up from the bottom of the screen along both sides and closes at the top. On macOS and Windows it swells with your voice.
+
+| Light | Fry is |
 |---|---|
-| blue, breathing | listening |
-| purple, turning | thinking |
-| orange, turning | working, with the step written below |
-| green, waves | speaking |
-| yellow | waiting for your yes or no |
+| all colours, breathing | listening |
+| all colours, running faster | doing it, with what it understood written below |
+| all colours, pulsing | speaking, with its answer below |
+| amber | waiting for your yes or no |
 
-No orb means Fry is asleep. It never takes your clicks or the keyboard. If you turned animations off in your system's settings, it stands still.
+No light means Fry is asleep. It never takes your clicks or the keyboard. If you turned animations off in your system's settings, it stands still. Where the light cannot be drawn, Fry shows the orb, which you can also choose: blue listens, orange works, green speaks, yellow asks.
 
 ## Icons, hotkey and start at login
 
@@ -97,7 +121,11 @@ In `~/.config/fry/config.json`:
 ```json
 {
   "assistant": {
+    "ask": "risky",
+    "voice": "Samantha",
+    "pace": 1.1,
     "names": ["friday", "jarvis"],
+    "look": "glow",
     "speak": true,
     "followUpSeconds": 8,
     "model": "sonnet",
@@ -108,8 +136,13 @@ In `~/.config/fry/config.json`:
 
 | Setting | |
 |---|---|
+| `ask` | `"risky"` (Automatic), `"changes"` (Careful), `"everything"` (Manual) or `"nothing"` (Hands off) |
+| `voice` | A voice of your system, by its name. Its own when unset |
+| `pace` | How fast it speaks: 1 is the voice's own pace, 1.2 a fifth faster |
+| `listen` | `"hotkey"`: it does not listen for its name |
+| `look` | `"glow"`: light around the screen. `"orb"`: a small orb |
 | `names` | What it answers to. `["fry"]` when unset. Two syllables or more are heard best. A weekday such as "Friday" only counts after "hey" |
-| `speak` | `false`: answers are written under the orb, not spoken |
+| `speak` | `false`: answers are shown, not spoken |
 | `followUpSeconds` | How long it listens on after an answer; `0` for not at all |
 | `model` | The model it uses, when it should not be Fry's usual one |
 | `apps` | `"all"`, or a list such as `["firefox", "files"]` |
@@ -118,7 +151,7 @@ Another language: download whisper's `ggml-base.bin` instead of the English mode
 
 ## If something is wrong
 
-- **It does not wake up.** `fry hey status` says whether it runs and what it hears with. Its log is `~/.local/share/fry/assistant/hey.log` (started from the icon on a Mac: `~/Library/Logs/hey-fry.log`).
-- **It is slow to answer.** The time goes to the model. Set a faster one in `assistant.model`.
+- **It does not wake up.** `fry hey test` listens for 20 seconds and shows how loud your microphone is and what Fry makes of your words, then says what to change. If it hears you but not its name, another name may work better: `fry hey setup` changes it. `fry hey status` says whether it runs and what it hears with. Its log is `~/.local/share/fry/assistant/hey.log` (started from the icon on a Mac: `~/Library/Logs/hey-fry.log`).
+- **It is slow to answer.** The time goes to the model. `fry hey setup` offers faster ones.
 - **The microphone was unplugged.** Fry says so, and listens again when it is back.
 - **It cannot use an app on Windows that runs as administrator.** Windows does not let ordinary programs do that. Do that step yourself.

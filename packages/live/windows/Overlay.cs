@@ -52,7 +52,7 @@ class Orb {
   static readonly Dictionary<string, Color> colours = new Dictionary<string, Color> {
     { "listening", Color.FromArgb(74, 158, 255) }, { "thinking", Color.FromArgb(158, 115, 255) }, { "working", Color.FromArgb(255, 107, 43) }, { "speaking", Color.FromArgb(61, 209, 158) }, { "asking", Color.FromArgb(245, 194, 18) },
   };
-  static readonly Dictionary<string, string> words = new Dictionary<string, string> { { "listening", "Listening…" }, { "thinking", "Thinking…" }, { "working", "Working…" }, { "speaking", "" }, { "asking", "Yes or no?" } };
+  static readonly Dictionary<string, string> words = new Dictionary<string, string> { { "listening", "Listening…" }, { "thinking", "" }, { "working", "" }, { "speaking", "" }, { "asking", "Yes or no?" } };
   readonly Glass glass = new Glass();
   readonly Timer timer = new Timer { Interval = 33 };
   public string State = "asleep", Text = "";
@@ -202,6 +202,8 @@ class Overlay {
   class Mark { public string Kind, Text; public Rectangle At; }
   Glass glass;
   readonly Orb orb = new Orb();
+  /// Made when it is first asked for: only the assistant shows it.
+  Light light;
   List<Mark> marks = new List<Mark>();
   readonly List<AskBox> asks = new List<AskBox>();
   bool hidden;
@@ -224,6 +226,7 @@ class Overlay {
     uint how = on ? 0u : 0x11u;
     if (glass != null) Native.SetWindowDisplayAffinity(glass.Handle, how);
     Native.SetWindowDisplayAffinity(orb.Handle, how);
+    if (light != null && light.Handles != null) foreach (var h in light.Handles) Native.SetWindowDisplayAffinity(h, how);
     foreach (var a in asks) Native.SetWindowDisplayAffinity(a.Handle, how);
     if (on) System.Threading.Thread.Sleep(60);
   }
@@ -245,9 +248,16 @@ class Overlay {
         }
         Refresh();
         return null;
-      case "Hide": hidden = args.Count > 0 && (args[0] as bool?) == true; Refresh(); return null;
+      case "Hide": hidden = args.Count > 0 && (args[0] as bool?) == true; if (light != null) light.Hide(hidden); Refresh(); return null;
       case "Status": status = ObjectOf(args); ShowStatus(); return null;
-      case "Orb": var s = ObjectOf(args); orb.Show(s.Str("state", "asleep"), s.Str("text")); return null;
+      case "Orb": {
+        var s = ObjectOf(args);
+        bool glow = s.Str("look") == "glow";
+        if (glow && light == null) light = new Light();
+        if (light != null) light.Show(glow ? s.Str("state", "asleep") : "asleep", s.Str("text"));
+        orb.Show(glow ? "asleep" : s.Str("state", "asleep"), s.Str("text"));
+        return null;
+      }
       case "Ask": {
         if (args.Count < 2) throw new Fail("Ask needs an id and a text.");
         string id = (string)args[0];
@@ -271,7 +281,7 @@ class Overlay {
         return Wire.Serializer().Serialize(new Json {
           { "marks", marks.Select(m => new Json { { "kind", m.Kind }, { "x", m.At.X }, { "y", m.At.Y }, { "w", m.At.Width }, { "h", m.At.Height }, { "text", m.Text } }).ToList() },
           { "bar", icon == null ? null : icon.Text }, { "asks", asks.Select(a => new Json { { "id", a.Id }, { "allow", where(a, "allow") }, { "deny", where(a, "deny") } }).ToList() }, { "hidden", hidden }, { "visible", glass != null && glass.Visible },
-          { "orb", orb.State == "asleep" ? null : new Json { { "state", orb.State }, { "text", orb.Text }, { "at", new[] { orb.Bounds.X, orb.Bounds.Y, orb.Bounds.Width, orb.Bounds.Height } }, { "frames", orb.Frames }, { "visible", orb.Visible } } },
+          { "orb", light != null && light.State != "asleep" ? new Json { { "state", light.State }, { "text", light.Text }, { "look", "glow" }, { "at", new[] { light.Bounds.X, light.Bounds.Y, light.Bounds.Width, light.Bounds.Height } }, { "frames", light.Frames }, { "visible", light.Visible } } : orb.State == "asleep" ? null : new Json { { "state", orb.State }, { "text", orb.Text }, { "at", new[] { orb.Bounds.X, orb.Bounds.Y, orb.Bounds.Width, orb.Bounds.Height } }, { "frames", orb.Frames }, { "visible", orb.Visible } } },
         });
       }
       case "State": return "{\"locked\":" + (Native.Locked() ? "true" : "false") + "}";

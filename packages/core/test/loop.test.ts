@@ -236,7 +236,7 @@ describe("agent loop", () => {
 
     const second = provider.requests[1]!;
     expect(second.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool", "user"]);
-    expect(second.messages.at(-1)).toEqual({ role: "user", text: "actually, also check b" });
+    expect(second.messages.at(-1)).toEqual({ role: "user", text: expect.stringMatching(/^<sent-while-working>.*\n\nactually, also check b$/) });
     expect(provider.requests).toHaveLength(2);
   });
 

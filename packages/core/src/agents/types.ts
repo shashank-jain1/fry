@@ -42,6 +42,8 @@ export type AgentPromptBlock =
 
 /** One update streamed by the agent during a prompt. */
 export type AgentUpdate =
+  /** A message added with `steer` has reached the model. */
+  | { type: "steered"; id: string }
   | { type: "text"; delta: string }
   | { type: "thinking"; delta: string }
   | {
@@ -103,6 +105,12 @@ export interface AgentBackendSession {
   readonly availableModels?: AgentModelChoice[];
   /** Switch the agent's own model; undefined goes back to its default. False when it cannot. */
   setModel?(model: string | undefined): Promise<boolean>;
+  /**
+   * Add a message to the prompt that is running. True when the agent took it: it reaches the model
+   * at its next step, and a "steered" update with this id says when. A prompt does not end while
+   * one is still on its way. Absent when the agent cannot.
+   */
+  steer?(id: string, content: AgentPromptBlock[]): boolean;
   /** End the agent process. */
   close(): Promise<void>;
 }

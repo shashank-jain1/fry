@@ -1,7 +1,7 @@
-import type { LoggedEvent, PermissionRequest, TransientEvent } from "@fry/core";
+import type { LoggedEvent, PermissionRequest, QuestionAnswer, QuestionRequest, TransientEvent } from "@fry/core";
 import { api, type CommandResult, openStream } from "./api.js";
 import { type CardOptions, renderItem } from "./cards.js";
-import { clear, diffView, h, icon, shortPath, terminal } from "./dom.js";
+import { clear, diffView, h, icon, markdown, shortPath, terminal } from "./dom.js";
 import { formatCost, formatTokens, type SessionState, TranscriptModel } from "./model.js";
 import { closeLayer, layerOpen, menu, toast } from "./sheets.js";
 
@@ -37,6 +37,8 @@ export class ChatView {
   private readonly header = h("header", { class: "chat-head" });
   private readonly banner = h("div", { class: "banner hidden" });
   private readonly approvalsEl = h("div", { class: "approvals" });
+  /** Its own element: approvals are drawn anew each time, and a half-typed answer must not be. */
+  private readonly questionsEl = h("div", { class: "approvals" });
   private readonly queuedEl = h("div", { class: "queued" });
   private readonly input = h("textarea", { class: "composer-input", rows: 1, placeholder: "Message Fry…  (/ for commands, ! to run a command, @ to attach a file)", "aria-label": "Message", spellcheck: "true" });
   private readonly sendButton = h("button", { class: "send", type: "button", title: "Send (Enter)" }, icon("send"));
@@ -54,6 +56,9 @@ export class ChatView {
   private suggestIndex = 0;
   private disposed = false;
   private feedbackFor: string | undefined;
+  /** The approval whose command is being changed. */
+  private commandFor: string | undefined;
+  private asked: { id: string; el: HTMLElement; answers: QuestionAnswer[]; ticked: Set<number> } | undefined;
 
   constructor(
     private readonly host: ChatHost,
@@ -66,7 +71,7 @@ export class ChatView {
       this.stick = this.scroller.scrollHeight - this.scroller.scrollTop - this.scroller.clientHeight < 80;
     });
     const composer = h("div", { class: "composer" }, this.suggest, h("div", { class: "composer-box" }, this.input, this.sendButton));
-    this.el = h("section", { class: "chat" }, this.header, this.banner, this.scroller, this.working, this.queuedEl, this.approvalsEl, composer, this.status);
+    this.el = h("section", { class: "chat" }, this.header, this.banner, this.scroller, this.working, this.queuedEl, this.approvalsEl, this.questionsEl, composer, this.status);
     this.sendButton.addEventListener("click", () => (this.state?.busy && !this.input.value.trim() ? this.interrupt() : this.send()));
     this.input.addEventListener("input", () => {
       this.autosize();
@@ -216,6 +221,7 @@ export class ChatView {
     }
     this.renderHeader();
     this.renderApprovals();
+    this.renderQuestions();
     this.renderQueuedList();
     this.renderStatus();
     this.renderSide();
@@ -327,18 +333,40 @@ export class ChatView {
         }),
       );
     }
+    if (!req.agent && !req.gate && req.tool === "bash" && !req.runId && req.title.startsWith("$ ")) {
+      buttons.append(
+        button("Change it", "e", "", () => {
+          this.commandFor = this.commandFor === req.callId ? undefined : req.callId;
+          this.schedule();
+        }),
+      );
+    }
+    if (req.undo) card.append(h("div", { class: "approval-review", text: req.undo }));
+    if (this.commandFor === req.callId) {
+      const edit = h("input", { type: "text", class: "feedback", "aria-label": "The command to run instead" });
+      edit.value = req.title.slice(2).replace(/ {2}\(outside the sandbox\)$/, "");
+      edit.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && edit.value.trim()) void this.respond(req, "allow-once", undefined, edit.value.trim());
+        if (e.key === "Escape") {
+          this.commandFor = undefined;
+          this.schedule();
+        }
+      });
+      card.append(edit);
+      requestAnimationFrame(() => edit.focus());
+    }
     if (req.gate) buttons.append(h("span", { class: "rule", text: `Fry always asks: ${req.gate}` }));
     else if (!req.agent && req.suggestedRule && !(req.runId && req.tool === "workflow-gate")) buttons.append(h("span", { class: "rule", text: `“Allow for this session” adds ${req.suggestedRule}` }));
     card.append(buttons);
     this.approvalsEl.append(card);
   }
 
-  private async respond(req: Approval, decision: string, feedback?: string): Promise<void> {
+  private async respond(req: Approval, decision: string, feedback?: string, command?: string): Promise<void> {
     const shown = this.approvalShownAt.get(req.callId) ?? 0;
     if (Date.now() - shown < this.host.info.approvalDelayMs) return;
     this.feedbackFor = undefined;
     try {
-      await api.post(`sessions/${this.sessionId}/respond`, { callId: req.callId, decision, ...(feedback ? { feedback } : {}) });
+      await api.post(`sessions/${this.sessionId}/respond`, { callId: req.callId, decision, ...(feedback ? { feedback } : {}), ...(command ? { command } : {}) });
     } catch (error) {
       toast("warning", (error as Error).message);
     }
@@ -347,7 +375,87 @@ export class ChatView {
 
   private renderQueuedList(): void {
     clear(this.queuedEl);
-    for (const q of this.state?.queued ?? []) this.queuedEl.append(h("div", { class: "queued-item", title: "Sent at the next step" }, h("span", { class: "label", text: "queued" }), h("span", { text: q })));
+    const s = this.state;
+    const act = (text: string, title: string, run: () => Promise<unknown>) =>
+      h("button", { type: "button", class: "small", title, text, onclick: () => void run().catch((e: Error) => toast("warning", e.message)) });
+    for (const m of s?.waiting ?? []) {
+      this.queuedEl.append(
+        h("div", { class: "queued-item" }, h("span", { class: "label", text: m.steer ? "at the next step" : "after this" }), h("span", { class: "text", text: m.text }),
+          act("Edit", "Take it back into the input", () => api.post<{ text: string }>(`sessions/${this.sessionId}/take-back`, { id: m.id }).then((r) => this.giveBack([r.text]))),
+          act("Send now", "Read it at once; a running command goes on in the background", () => api.post(`sessions/${this.sessionId}/send-now`, { id: m.id })),
+        ),
+      );
+    }
+    for (const a of s?.assumptions ?? []) {
+      const object = (text: string) => api.post(`sessions/${this.sessionId}/object`, { id: a.id, text });
+      this.queuedEl.append(
+        h("div", { class: "queued-item assumption" }, h("span", { class: "label", text: "assumed" }), h("span", { class: "text", text: a.assumed, title: a.question }),
+          ...a.options.filter((o) => !a.assumed.toLowerCase().includes(o.toLowerCase())).map((o) => act(`${o} instead`, a.question, () => object(o)))),
+      );
+    }
+  }
+
+  /** Messages that were not sent come back to the input, ahead of what is typed there. */
+  private giveBack(messages: readonly string[]): void {
+    if (messages.length === 0) return;
+    this.input.value = [...messages, ...(this.input.value.trim() ? [this.input.value] : [])].join("\n\n");
+    this.autosize();
+    this.input.focus();
+    this.schedule();
+  }
+
+  /** The question on screen: kept until it is answered, so that typing in it survives a redraw. */
+  private renderQuestions(): void {
+    const request = this.state?.questions?.[0];
+    if (!request) {
+      this.asked?.el.remove();
+      this.asked = undefined;
+      return;
+    }
+    if (this.asked?.id !== request.id) {
+      this.asked?.el.remove();
+      this.asked = { id: request.id, el: h("div", { class: "approval question", role: "dialog", "aria-label": "Fry asks" }), answers: [], ticked: new Set() };
+      this.drawQuestion(request);
+    }
+    if (!this.asked.el.isConnected) this.questionsEl.append(this.asked.el);
+  }
+
+  private drawQuestion(request: QuestionRequest): void {
+    const asked = this.asked!;
+    const at = asked.answers.length;
+    const q = request.questions[at]!;
+    asked.ticked.clear();
+    const settle = (answer: QuestionAnswer) => {
+      asked.answers.push(answer);
+      if (asked.answers.length < request.questions.length) return this.drawQuestion(request);
+      void api.post(`sessions/${this.sessionId}/answer`, { id: request.id, answers: asked.answers }).catch((e: Error) => toast("warning", e.message));
+      this.input.focus();
+    };
+    const el = asked.el;
+    clear(el);
+    const who = request.from ? `The MCP server ${request.from} asks` : request.plan ? "Fry has a plan" : "Fry asks";
+    el.append(h("div", { class: "approval-head" }, h("span", { text: who }), request.questions.length > 1 ? h("span", { class: "count", text: `${at + 1} of ${request.questions.length}` }) : null));
+    if (request.plan) el.append(h("div", { class: "plan" }, markdown(request.plan)));
+    el.append(h("div", { class: "question-text", text: q.question }));
+    if (q.why) el.append(h("div", { class: "approval-review", text: q.why }));
+    const own = h("input", { type: "text", class: "feedback", placeholder: request.plan ? "What should be different? Then Enter" : q.options.length > 0 ? "Or your own answer, then Enter" : "Your answer, then Enter" });
+    own.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && own.value.trim()) settle({ ...(asked.ticked.size > 0 ? { choices: [...asked.ticked].sort() } : {}), text: own.value.trim() });
+    });
+    const options = h("div", { class: "question-options" });
+    for (const [i, o] of q.options.entries()) {
+      const b = h("button", { type: "button", class: i === 0 && !q.multiple ? "primary" : "" }, h("span", { text: o.label }), o.detail ? h("span", { class: "detail", text: o.detail }) : null);
+      b.addEventListener("click", () => {
+        if (!q.multiple) return settle({ choices: [i] });
+        if (!asked.ticked.delete(i)) asked.ticked.add(i);
+        b.classList.toggle("primary", asked.ticked.has(i));
+        b.setAttribute("aria-pressed", String(asked.ticked.has(i)));
+      });
+      options.append(b);
+    }
+    if (q.multiple) options.append(h("button", { type: "button", class: "primary", text: "Send", onclick: () => settle({ choices: [...asked.ticked].sort() }) }));
+    if (!request.plan) options.append(h("button", { type: "button", text: request.from ? "No answer" : "You decide", onclick: () => settle({}) }));
+    el.append(options, own);
   }
 
   private renderWorking(): void {
@@ -607,7 +715,10 @@ export class ChatView {
   }
 
   interrupt(): void {
-    void api.post(`sessions/${this.sessionId}/abort`).catch(() => {});
+    void api
+      .post<{ returned?: string[] }>(`sessions/${this.sessionId}/abort`)
+      .then((r) => this.giveBack(r.returned ?? []))
+      .catch(() => {});
   }
 
   async settings(body: Record<string, string>): Promise<void> {

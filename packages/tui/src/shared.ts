@@ -1,5 +1,6 @@
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import type { Session } from "@fry/core";
 import { attachmentBlock } from "./components.js";
 import { CONTEXT_COMMANDS } from "./context-commands.js";
 
@@ -8,8 +9,21 @@ import { CONTEXT_COMMANDS } from "./context-commands.js";
  * list, the /init prompt, and "@path" attachments.
  */
 
+/** What the user typed of a message, without the files and command text Fry added for the model. */
+export function typedText(message: string): string {
+  const added = message.search(/\n\n<(?:file path="|command-expansion name="|hook-context>|assumption-rejected>)/);
+  return added < 0 ? message : message.slice(0, added);
+}
+
 /** What /init asks the model to do. */
 export const INIT_PROMPT = `Look through this project and write an AGENTS.md file at its root for future coding agents. Cover: what the project is, how it is laid out, how to build, test and lint it (the exact commands), code style and conventions you can see, and anything surprising. Keep it short and factual, under about 80 lines; do not invent anything you cannot confirm from the files. If an AGENTS.md or CLAUDE.md already exists, read it and improve it instead of starting over.`;
+
+/** What `/pause` does and says; the same in every place. */
+export function pauseWork(session: Session): string {
+  if (session.resume()) return "Going on.";
+  if (!session.busy) return "Nothing is running.";
+  return session.pause() ? "Fry finishes the current step, then waits. /pause again, or any message, goes on." : "This agent works with its own tools, so Fry cannot pause it. Esc stops it.";
+}
 
 /** Built-in slash commands, in the order /help lists them. */
 export const COMMANDS = [
@@ -17,6 +31,12 @@ export const COMMANDS = [
   { name: "model", description: "Pick a model, or /model <name>", argumentHint: "<name>" },
   { name: "effort", description: "Reasoning effort: off, low, medium, high, max", argumentHint: "<level>" },
   { name: "new", description: "Start a new session" },
+  { name: "next", description: "Send a message after the current work, not in the middle of it", argumentHint: "<message>" },
+  { name: "now", description: "Send a message at once; a running command goes on in the background", argumentHint: "<message>" },
+  { name: "btw", description: "Ask something on the side; the work goes on and does not see it", argumentHint: "<question>" },
+  { name: "status", description: "What Fry is doing right now, without asking the model" },
+  { name: "pause", description: "Finish the current step, then wait; /pause again goes on" },
+  { name: "change", description: "Disagree with what Fry assumed: /change <what you want instead>", argumentHint: "<what you want>" },
   { name: "sessions", description: "Open a recent session" },
   { name: "usage", description: "Tokens, cache and cost for this session" },
   { name: "mode", description: "Permission mode: ask, auto-edit, auto, full, plan, unrestricted", argumentHint: "<mode>" },

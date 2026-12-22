@@ -120,7 +120,7 @@ Colour names: `ember`, `gold`, `accent`, `text`, `muted`, `faint`, `user`, `user
 { "bindings": { "app.interrupt": ["escape", "ctrl+g"], "app.todos": "ctrl+t", "app.modelPicker": "ctrl+o" } }
 ```
 
-Actions: `app.interrupt`, `app.cycleMode`, `app.quit`, `app.exit`, `app.modelPicker`, `app.sessions`, `app.search`, `app.scrollPageUp`, `app.scrollPageDown`, `app.scrollTop`, `app.scrollBottom`, `app.toggleThinking`, `app.todos`. The editor's own keys (Enter, Shift+Enter, Tab, Ctrl+A, …) stay as they are. An unknown action or a key bound twice is reported when Fry starts.
+Actions: `app.interrupt`, `app.cycleMode`, `app.quit`, `app.exit`, `app.modelPicker`, `app.sessions`, `app.search`, `app.scrollPageUp`, `app.scrollPageDown`, `app.scrollTop`, `app.scrollBottom`, `app.toggleThinking`, `app.todos`, `app.sendNext` (Alt+N), `app.sendNow` (no key until you give it one), `app.takeBack` (↑ in an empty box). The editor's own keys (Enter, Shift+Enter, Tab, Ctrl+A, …) stay as they are. An unknown action or a key bound twice is reported when Fry starts.
 
 ## Status line
 

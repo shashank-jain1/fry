@@ -283,7 +283,16 @@ describe("MCP over stdio", () => {
     const { m, notices } = manager({ fx: fixture() });
     expect((await m.call("fx", "ask", {})).content).toBe("elicitation: decline");
     expect((await m.call("fx", "ask", {})).content).toBe("elicitation: decline");
-    expect(notices).toEqual(["fx asked for input; that is not supported yet"]);
+    expect(notices).toEqual(["fx asked for input and was declined: nobody could answer, or it wanted a secret"]);
+  });
+
+  it("passes a server's question to the user, and the answer back", async () => {
+    const { m, notices } = manager({ fx: fixture() });
+    const asked: string[] = [];
+    m.ask = async (server, message) => (asked.push(`${server}: ${message}`), { action: "accept", content: { name: "Ada" } });
+    expect((await m.call("fx", "ask", {})).content).toBe("elicitation: accept");
+    expect(asked).toEqual(["fx: What is your name?"]);
+    expect(notices).toEqual([]);
   });
 
   it("refreshes the tool list after notifications/tools/list_changed", async () => {

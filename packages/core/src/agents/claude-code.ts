@@ -18,7 +18,7 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchable } from "../launch.js";
 import { killTree } from "../windows.js";
-import type { Usage } from "../provider.js";
+import { addUsage, type Usage } from "../provider.js";
 import { TOOL_SERVER_NAME } from "./tool-server.js";
 import type { AgentBackendSession, AgentOpenOptions, AgentPermissionOption, AgentPromptBlock, AgentSpec, AgentStopReason, AgentToolsOffer, AgentUpdate } from "./types.js";
 
@@ -37,6 +37,8 @@ export function claudeCodeArgs(sessionId: string, resume: boolean, extra: readon
     "stream-json",
     "--verbose",
     "--include-partial-messages",
+    // claude says when it takes up a message, so Fry knows when one sent mid-turn has arrived.
+    "--replay-user-messages",
     "--permission-prompt-tool",
     "stdio",
     "--permission-mode",
@@ -79,7 +81,8 @@ export function fryToolName(name: string, offered: readonly string[] = []): stri
 export function claudeToolArgs(offer: AgentToolsOffer, extra: readonly string[]): { args: string[]; extra: string[]; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "fry-mcp-"));
   const file = join(dir, "mcp.json");
-  const config = { mcpServers: { [TOOL_SERVER_NAME]: { type: "http", url: offer.url, headers: { Authorization: `Bearer ${offer.token}` } } } };
+  // Without an address there are no tools: a side question.
+  const config = { mcpServers: offer.url === "" ? {} : { [TOOL_SERVER_NAME]: { type: "http", url: offer.url, headers: { Authorization: `Bearer ${offer.token}` } } } };
   writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
   if (offer.replace) {
@@ -89,9 +92,13 @@ export function claudeToolArgs(offer: AgentToolsOffer, extra: readonly string[])
     // command line, and batch files would read some of its characters.
     const prompt = join(dir, "system.md");
     writeFileSync(prompt, offer.prompt ?? "", { mode: 0o600 });
+    // A list of claude's own tools from the agent's settings would be added to the empty one.
+    const own = [...extra];
+    const list = own.indexOf("--tools");
+    if (list >= 0) own.splice(list, 2);
     return {
       args: ["--mcp-config", file, "--strict-mcp-config", "--system-prompt-file", prompt, "--tools", "", "--setting-sources", "", "--disable-slash-commands"],
-      extra: [...extra],
+      extra: own,
       cleanup,
     };
   }
@@ -213,6 +220,8 @@ const PERMISSION_OPTIONS: AgentPermissionOption[] = [
 ];
 
 interface PendingTurn {
+  /** Used so far, when claude ends more than once before the turn is over. */
+  usage?: Usage;
   resolve: (r: { stopReason: AgentStopReason; usage?: Usage; error?: string }) => void;
   cancelled: boolean;
 }
@@ -250,6 +259,10 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
   let streamedText = false;
   const tools = new Map<string, { name: string; title: string; kind: string; locations?: { path: string }[]; content?: ReturnType<typeof toolContent> }>();
   const controls = new Map<string, (ok: boolean) => void>();
+  /** Messages added to the running turn that claude has not taken up yet: claude's uuid → Fry's id. */
+  const steering = new Map<string, string>();
+  /** claude reports its cost as a running total for the process; a turn's own is the difference. */
+  let costSoFar = 0;
   let controlCounter = 0;
 
   const exited = new Promise<string>((resolve) => {
@@ -287,6 +300,11 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
     });
   const emit = (u: AgentUpdate) => {
     if (turn) callbacks.update(u);
+  };
+  /** Take back messages claude has not taken up, or it would answer them after Fry thinks it stopped. */
+  const withdraw = () => {
+    for (const uuid of steering.keys()) void control({ subtype: "cancel_async_message", message_uuid: uuid });
+    steering.clear();
   };
   let reported: string | undefined;
   const reportModel = (model: string) => {
@@ -404,6 +422,14 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
       }
       case "user": {
         if (m.parent_tool_use_id) return;
+        const steered = m.isReplay === true ? steering.get(str(m.uuid) ?? "") : undefined;
+        if (steered !== undefined) {
+          steering.delete(str(m.uuid)!);
+          // What claude writes next is a new reply.
+          streamedText = false;
+          emit({ type: "steered", id: steered });
+          return;
+        }
         const message = (m.message as Json | undefined) ?? {};
         const content = message.content;
         if (!Array.isArray(content)) return;
@@ -422,10 +448,22 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
       }
       case "result": {
         const t = turn;
-        turn = undefined;
         streamedText = false;
+        const latest = usageOf(m);
+        if (latest) {
+          const total = latest.cost;
+          latest.cost = Math.max(total - costSoFar, 0);
+          costSoFar = Math.max(total, costSoFar);
+        }
         if (!t) return;
-        const usage = usageOf(m);
+        const usage = t.usage && latest ? addUsage(t.usage, latest) : (latest ?? t.usage);
+        // A message came in as claude finished: claude answers it by itself, as part of this turn.
+        if (steering.size > 0 && !t.cancelled && m.is_error !== true) {
+          if (usage) t.usage = usage;
+          return;
+        }
+        turn = undefined;
+        withdraw();
         const text = str(m.result);
         lastResult = text;
         if (t.cancelled) return t.resolve({ stopReason: "cancelled", ...(usage ? { usage } : {}) });
@@ -474,6 +512,7 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
         if (reported) callbacks.update({ type: "model", model: reported });
         const onAbort = () => {
           pending.cancelled = true;
+          withdraw();
           void control({ subtype: "interrupt" });
           // claude normally ends the turn with a result at once; don't wait forever.
           setTimeout(() => {
@@ -487,6 +526,13 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
         else signal?.addEventListener("abort", onAbort, { once: true });
         send({ type: "user", message: { role: "user", content: promptText(content) }, parent_tool_use_id: null, session_id: sessionId });
       });
+    },
+    steer(id, content) {
+      if (closed || exitedWith || !turn || turn.cancelled) return false;
+      const uuid = randomUUID();
+      steering.set(uuid, id);
+      send({ type: "user", uuid, message: { role: "user", content: promptText(content) }, parent_tool_use_id: null, session_id: sessionId });
+      return true;
     },
     async close() {
       if (closed) return;

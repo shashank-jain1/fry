@@ -33,7 +33,7 @@ function setup(kind: "serve" | "remote" = "serve", extra: Partial<GuiHost> = {})
   writeFileSync(join(staticDir, "app.js"), "console.log('fry')");
   const log = new EventLog(join(dir, "fry.db"));
   const provider = new ScriptedProvider();
-  const base = (folder: string): SessionOptions => ({ log, provider, model: TEST_MODEL, cwd: folder, version: "test", snapshot: () => ({ cwd: folder }), instructions: false, jobPollMs: 0 });
+  const base = (folder: string): SessionOptions => ({ log, provider, model: TEST_MODEL, cwd: folder, version: "test", snapshot: () => ({ cwd: folder }), instructions: false, jobPollMs: 0, questions: "normal" });
   const handle = (session: Session, folder: string) => ({ session, cwd: folder, commands: [], skills: [], dispose: async () => session.close() });
   const fixed = kind === "remote" ? Session.create(base(cwd)) : undefined;
   const host: GuiHost = {
@@ -217,6 +217,30 @@ describe("GUI server: sessions and the event stream (§2)", () => {
     expect(existsSync(join(s.cwd, "made-by-gui.txt"))).toBe(true);
     // Answering twice is refused, not repeated.
     expect((await api(`sessions/${id}/respond`, { callId, decision: "allow-once" })).status).toBe(409);
+  });
+
+  it("shows questions and waiting messages, answers them, and gives messages back", async () => {
+    const s = setup();
+    const { origin, cookie, api } = await started(s);
+    const id = (await api("sessions", { cwd: s.cwd })).body.sessionId as string;
+    const stream = listen(origin, cookie, `sessions/${id}/events`);
+    await stream.waitFor((e) => e.event === "state");
+    s.provider.queue({ calls: [{ name: "ask_user", args: { questions: [{ question: "Which?", options: [{ label: "A" }, { label: "B" }] }] } }] }, { text: "a slow reply that takes a while to write out", delayMs: 40 });
+    await api(`sessions/${id}/prompt`, { text: "go" });
+    const asked = await stream.waitFor((e) => e.event === "live" && e.data.type === "question.asked");
+    expect((await api(`sessions/${id}/state`)).body.questions).toHaveLength(1);
+    const answer = { id: asked.data.request.id, answers: [{ choices: [1, "x"], text: "  " }] };
+    expect((await api(`sessions/${id}/answer`, answer)).status).toBe(200);
+    expect((await api(`sessions/${id}/answer`, answer)).status).toBe(409);
+    const result = await stream.waitFor((e) => e.event === "logged" && e.data.type === "tool.result");
+    expect(result.data.content).toBe("Which?\n→ B");
+    await api(`sessions/${id}/prompt`, { text: "one" });
+    await api(`sessions/${id}/prompt`, { text: "/next two" });
+    const { waiting } = (await api(`sessions/${id}/state`)).body;
+    expect(waiting).toMatchObject([{ text: "one", steer: true }, { text: "two", steer: false }]);
+    expect((await api(`sessions/${id}/take-back`, { id: waiting[0].id })).body).toEqual({ text: "one" });
+    expect((await api(`sessions/${id}/take-back`, { id: waiting[0].id })).status).toBe(409);
+    expect((await api(`sessions/${id}/abort`, {})).body).toEqual({ returned: ["two"] });
   });
 
   it("runs the TUI's commands and returns text or the view to open (§6)", async () => {

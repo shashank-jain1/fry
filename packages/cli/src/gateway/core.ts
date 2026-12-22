@@ -22,12 +22,16 @@ import {
   PERMISSION_MODES,
   type PermissionMode,
   type PermissionRequest,
+  type QuestionAnswer,
+  type QuestionRequest,
   type Session,
   type SessionEvent,
   sessionStats,
   startWorkflow,
   type ToolCallPart,
+  workText,
 } from "@fry/core";
+import { pauseWork } from "@fry/tui";
 import type { WorkerHost, WorkerSession } from "../worker.js";
 import { workflowHost } from "../workflows.js";
 import type { AccessStore } from "./access.js";
@@ -127,6 +131,17 @@ interface Approval {
   run?: string;
 }
 
+/** A question on a card in a chat, one at a time (Phase 11 §3). */
+interface ChatQuestion {
+  /** Random: what its buttons carry. */
+  id: string;
+  request: QuestionRequest;
+  at: number;
+  answers: QuestionAnswer[];
+  ref?: MessageRef;
+  timer?: NodeJS.Timeout;
+}
+
 /** A fenced block no backtick run inside `text` can close, so no Markdown applies inside it. */
 function verbatim(text: string): string {
   const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
@@ -167,7 +182,11 @@ const HELP = [
   "Fry in chat:",
   "/new — start a fresh session",
   "/stop — interrupt the current reply",
-  "/status — model, mode, folder, cost",
+  "/now <message> — read it at once, even while a command runs",
+  "/next <message> — read it after the current work",
+  "/btw <question> — ask on the side while I work",
+  "/pause — finish the current step, then wait; again to go on",
+  "/status — what I'm doing, model, mode, folder, cost",
   "/model [name] — show or change the model",
   "/mode [plan|ask|auto-edit|auto|full] — show or change permissions",
   "/cd <folder> — work in another folder (allowed folders only)",
@@ -186,6 +205,8 @@ export class Gateway {
   private liveChat: string | undefined;
   private readonly chats = new Map<string, Chat>();
   private readonly approvals = new Map<string, Approval>();
+  /** The question each chat is being asked, by chat key. */
+  private readonly questions = new Map<string, ChatQuestion>();
   private readonly adapters = new Map<string, ChatAdapter>();
   private records: Record<string, ChatRecord>;
   private readonly recordsPath: string;
@@ -225,10 +246,8 @@ export class Gateway {
         this.stopTyping(chat);
         if (chat.turn?.editTimer) clearTimeout(chat.turn.editTimer);
         chat.unsubscribe?.();
-        if (chat.open) {
-          chat.open.session.abort();
-          await chat.open.dispose();
-        }
+        // Closing stops the work, and keeps messages that waited: the chat hears of them next time.
+        if (chat.open) await chat.open.dispose();
       }),
     );
     await Promise.allSettled(this.opts.adapters.map((a) => a.stop()));
@@ -263,10 +282,16 @@ export class Gateway {
   }
 
   private async onButton(adapter: ChatAdapter, b: ButtonPress): Promise<void> {
+    const key = `${adapter.platform}:${b.chatId}`;
+    const q = /^q:([0-9a-f]+):(\d|d)$/.exec(b.data);
+    if (q) {
+      const asked = this.questions.get(key);
+      if (!asked || asked.id !== q[1] || asked.ref?.messageId !== b.ref.messageId || !this.opts.access.isAllowed(adapter.platform, b.userId)) return;
+      return this.answered(this.chat(adapter, b.chatId), q[2] === "d" ? {} : { choices: [Number(q[2])] });
+    }
     const m = /^ap:([0-9a-f]+):([osd])$/.exec(b.data);
     if (!m) return;
     const approval = this.approvals.get(m[1]!);
-    const key = `${adapter.platform}:${b.chatId}`;
     // Only an approved user, in the chat the card went to, for a request still open.
     if (!approval || approval.chatKey !== key || !this.opts.access.isAllowed(adapter.platform, b.userId)) return;
     if (!approval.ref || approval.ref.messageId !== b.ref.messageId) return;
@@ -311,6 +336,7 @@ export class Gateway {
         cwd: chat.record.cwd,
         ...(chat.record.model ?? this.opts.defaultModel ? { model: chat.record.model ?? this.opts.defaultModel } : {}),
         mode: chat.record.mode,
+        questions: true,
         ...(chat.record.sessionId ? { resumeId: chat.record.sessionId } : {}),
         systemPromptAppend: PLATFORM_NOTE(chat.adapter.platform === "telegram" ? "Telegram" : chat.adapter.platform),
         // The memory files are the owner's: other people's chats neither see nor change them.
@@ -348,6 +374,8 @@ export class Gateway {
     chat.record.sessionId = session.id;
     this.saveRecord(chat);
     chat.unsubscribe = session.subscribe((e) => this.onEvent(chat, e));
+    const unsent = session.takeLeftover();
+    if (unsent.length > 0) void chat.adapter.send(chat.chatId, `When I last stopped, I had not read ${unsent.length === 1 ? "this message" : "these messages"} of yours. Send ${unsent.length === 1 ? "it" : "them"} again if you still want ${unsent.length === 1 ? "it" : "them"}:\n\n${unsent.map(verbatim).join("\n")}`).catch(() => {});
     return session;
   }
 
@@ -376,7 +404,14 @@ export class Gateway {
       await chat.adapter.send(chat.chatId, `⚠ ${errorText(error)}`);
       return;
     }
-    if (session.busy) await chat.adapter.send(chat.chatId, "Queued: I'll get to it after the current reply.");
+    const asked = this.questions.get(chat.key);
+    if (asked) {
+      // Words instead of a button: the answer. Numbers pick options, several where several may be chosen.
+      const q = asked.request.questions[asked.at]!;
+      const numbers = /^[\d\s,]+$/.test(text) ? [...new Set(text.match(/\d+/g)!.map((n) => Number(n) - 1))].filter((n) => n >= 0 && n < q.options.length) : [];
+      return this.answered(chat, numbers.length > 0 ? { choices: q.multiple ? numbers.sort() : numbers.slice(0, 1) } : { text });
+    }
+    if (session.busy) await chat.adapter.send(chat.chatId, session.steerable ? "Got it. I'll take it into account at the next step." : "Queued: I'll get to it after the current reply.");
     session.prompt(text).catch((error) => void chat.adapter.send(chat.chatId, `⚠ ${errorText(error)}`).catch(() => {}));
   }
 
@@ -438,6 +473,21 @@ export class Gateway {
         if (open) void this.decide(open, "deny", undefined, "Cancelled.", false);
         break;
       }
+      case "question.asked":
+        this.questions.set(chat.key, { id: "", request: e.request, at: 0, answers: [] });
+        void this.askQuestion(chat);
+        break;
+      case "question.closed": {
+        const asked = this.questions.get(chat.key);
+        if (asked?.request.id !== e.id) break;
+        this.questions.delete(chat.key);
+        if (asked.timer) clearTimeout(asked.timer);
+        if (asked.ref) void chat.adapter.settle(asked.ref, "Cancelled.").catch(() => {});
+        break;
+      }
+      case "assumption.made":
+        void chat.adapter.send(chat.chatId, `💭 I'll assume: ${e.assumption.assumed}\n\n${e.assumption.question} Tell me if you want something else: ${e.assumption.options.join(", ")}.`).catch(() => {});
+        break;
       case "turn.ended":
         void this.finishTurn(chat, e.reason);
         break;
@@ -510,6 +560,51 @@ export class Gateway {
     chat.typingTimer = undefined;
   }
 
+  // ── questions ──────────────────────────────────────────────────
+
+  /** Send the current question as a card. Unanswered in time, it is left to the model. */
+  private async askQuestion(chat: Chat): Promise<void> {
+    const asked = this.questions.get(chat.key);
+    if (!asked) return;
+    const { request } = asked;
+    const q = request.questions[asked.at]!;
+    asked.id = randomBytes(6).toString("hex");
+    const head = request.from ? `❓ ${request.from} asks:` : request.plan ? "📋 I have a plan:" : "❓";
+    const options = q.options.map((o, i) => `${i + 1}. ${o.label}${o.detail ? ` (${o.detail})` : ""}`).join("\n");
+    const hint = request.plan ? "To change it, send what should be different." : q.multiple ? "Tap one, or send several numbers, or your own answer." : "Tap one, or send your own answer.";
+    const text = [`${head}${request.plan ? `\n\n${request.plan}\n\n` : " "}${q.question}`, q.why ?? "", options, hint].filter(Boolean).join("\n\n");
+    const timeoutMs = this.opts.approvalTimeoutMs ?? (this.opts.config.approvalTimeout ?? 600) * 1000;
+    asked.timer = setTimeout(() => void this.answered(chat, {}, `⌛ No answer in ${formatMinutes(timeoutMs)}. ${request.plan ? "The plan is not approved." : request.from ? "Left unanswered." : "I'll decide."}`), timeoutMs);
+    asked.timer.unref();
+    const buttons = [...q.options.map((o, i) => ({ text: o.label.length > 60 ? `${o.label.slice(0, 59)}…` : o.label, data: `q:${asked.id}:${i}` })), ...(request.plan ? [] : [{ text: request.from ? "No answer" : "You decide", data: `q:${asked.id}:d` }])];
+    try {
+      const ref = await chat.adapter.ask(chat.chatId, text, buttons, true);
+      asked.ref = ref;
+      // Closed while the card was on its way.
+      if (this.questions.get(chat.key) !== asked) await chat.adapter.settle(ref, "Cancelled.").catch(() => {});
+    } catch (error) {
+      this.log(`gateway: could not send a question: ${errorText(error)}`);
+      await this.answered(chat, {});
+    }
+  }
+
+  private async answered(chat: Chat, answer: QuestionAnswer, note?: string): Promise<void> {
+    const asked = this.questions.get(chat.key);
+    if (!asked) return;
+    if (asked.timer) clearTimeout(asked.timer);
+    const q = asked.request.questions[asked.at]!;
+    const { ref } = asked;
+    delete asked.ref;
+    asked.answers.push(answer);
+    asked.at++;
+    const last = asked.at >= asked.request.questions.length;
+    if (last) this.questions.delete(chat.key);
+    const said = [(answer.choices ?? []).map((i) => q.options[i]?.label).filter(Boolean).join(", "), answer.text ?? ""].filter(Boolean).join(" — ");
+    if (ref) await chat.adapter.settle(ref, `${q.question}\n→ ${note ?? (said || "You decide")}`).catch(() => {});
+    if (last) chat.open?.session.answer(asked.request.id, asked.answers);
+    else await this.askQuestion(chat);
+  }
+
   // ── approvals ──────────────────────────────────────────────────
 
   /** Send an approval card to a chat; unanswered, it is denied after the timeout. */
@@ -574,8 +669,33 @@ export class Gateway {
         return say("Started fresh. What next?");
       case "stop":
         if (!chat.open?.session.busy) return say("Nothing is running.");
-        chat.open.session.abort();
+        {
+          const unread = chat.open.session.abort();
+          return unread.length > 0 ? say(`I had not read ${unread.length === 1 ? "this message" : "these messages"} yet, so ${unread.length === 1 ? "it was" : "they were"} dropped:\n\n${unread.map(verbatim).join("\n")}`) : true;
+        }
+      case "now": {
+        if (!arg) return say("Usage: /now <message>. I read it at once; a running command goes on in the background.");
+        const session = await this.session(chat);
+        void session.promptNow(arg).catch((error) => void say(`⚠ ${errorText(error)}`));
         return true;
+      }
+      case "btw": {
+        if (!arg) return say("Usage: /btw <question>. I answer on the side; the work goes on.");
+        const session = await this.session(chat);
+        // Not awaited: other messages of this chat need not wait for it.
+        void session.aside(arg).then(say, (error) => say(`⚠ ${errorText(error)}`));
+        return true;
+      }
+      case "pause": {
+        const open = chat.open?.session;
+        return say(open ? pauseWork(open) : "Nothing is running.");
+      }
+      case "next": {
+        if (!arg) return say("Usage: /next <message>. I read it when I'm done with what I'm doing.");
+        const session = await this.session(chat);
+        void session.prompt(arg, { when: "next" }).catch((error) => void say(`⚠ ${errorText(error)}`));
+        return true;
+      }
       case "status":
       case "usage": {
         const session = await this.session(chat).catch(() => undefined);
@@ -585,7 +705,7 @@ export class Gateway {
         const lines =
           name === "usage"
             ? [`Tokens: ${stats.total.input} in, ${stats.total.output} out, ${stats.total.cacheRead} from cache`, `Cost: $${stats.total.cost.toFixed(4)}`, `Turns: ${stats.turns}`]
-            : [`Model: ${session.model.name} (${session.model.provider}/${session.model.id})`, `Mode: ${session.mode}`, `Folder: ${shortHome(chat.record.cwd)}`, `Context: ${ctx}%`, `Cost: $${stats.total.cost.toFixed(4)}`, `Session: ${session.id.slice(-8)}`];
+            : [...(session.busy ? [workText(session), ""] : []), `Model: ${session.model.name} (${session.model.provider}/${session.model.id})`, `Mode: ${session.mode}`, `Folder: ${shortHome(chat.record.cwd)}`, `Context: ${ctx}%`, `Cost: $${stats.total.cost.toFixed(4)}`, `Session: ${session.id.slice(-8)}`];
         return say(lines.join("\n"));
       }
       case "model": {

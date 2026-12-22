@@ -17,7 +17,10 @@ export interface ActionInfo {
 }
 
 export const ACTIONS = {
-  "app.interrupt": { description: "interrupt the reply (work so far is kept)", defaults: ["escape"] },
+  "app.interrupt": { description: "interrupt the reply (work so far is kept); waiting messages come back to the input", defaults: ["escape"] },
+  "app.sendNext": { description: "send the message after the current work, not in the middle of it (/next)", defaults: ["alt+n"] },
+  "app.sendNow": { description: "send the message at once: a running command goes on in the background (/now)", defaults: [] },
+  "app.takeBack": { description: "with an empty input, take back the last message that is still waiting", defaults: ["up"] },
   "app.cycleMode": { description: "cycle the permission mode", defaults: ["shift+tab"] },
   "app.quit": { description: "interrupt, clear the input, or press twice to quit; closes a picker", defaults: ["ctrl+c"] },
   "app.exit": { description: "quit when the input is empty", defaults: ["ctrl+d"] },

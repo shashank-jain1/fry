@@ -10,7 +10,9 @@ import type { MemoryStore } from "./memory/store.js";
 import { type EventLog, SessionBusyError } from "./log.js";
 import { AGENT_TOOL, checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule, UNRESTRICTED } from "./permissions.js";
 import { flaggedBecause, Guardian, GUARDIAN_MAX_BLOCKS, type GuardianContext } from "./guardian.js";
-import { isInside, realPath } from "./tools/files.js";
+import { type AskService, type Assumption, type QuestionAnswer, type QuestionRequest, questionTools } from "./tools/ask-user.js";
+import { displayPath, isInside, realPath } from "./tools/files.js";
+import { formQuestions } from "./mcp/form.js";
 import { createExecBackend } from "./exec/index.js";
 import type { ExecConfig } from "./exec/types.js";
 import { lastSnapshot, isUsage, projectConversation, type SessionStats, sessionStats } from "./projection.js";
@@ -38,6 +40,7 @@ import { buildRestoreSet, chooseKeptTail, keepTailBudget, recentFiles, restoreBu
 import type { CompactionTrigger } from "./context/events.js";
 import { cacheIsCold, planPrune } from "./context/prune.js";
 import { type StepStat, stepStats } from "./context/stats.js";
+import { asideText, withUnfinishedCalls } from "./aside.js";
 import { activeCompaction, conversationFor, eventsFor, prunedCalls, visibleEvents } from "./context/view.js";
 import { SandboxRuntime } from "./sandbox/runtime.js";
 import type { SandboxConfig } from "./sandbox/policy.js";
@@ -124,6 +127,11 @@ export interface SessionOptions {
   guardianParent?: (delegatedTask: string) => GuardianContext;
   /** Where shell commands run: locally (default), in a Docker container, or over SSH (Phase 6 §4). User config only. */
   exec?: ExecConfig;
+  /**
+   * Somebody can answer questions here: the model gets ask_user and propose_plan (Phase 11 §3).
+   * "few": it is told to stop asking after one round in a turn, not two. Absent for unattended runs.
+   */
+  questions?: "normal" | "few";
 }
 
 /** The parts of the checkpoint store the session uses. */
@@ -147,6 +155,8 @@ export interface ContextReport {
 export interface ApprovalResponse {
   decision: "allow-once" | "allow-session" | "deny";
   feedback?: string;
+  /** With "allow-once", for a shell command: run this instead. The model is told. */
+  command?: string;
 }
 
 type Listener = (event: SessionEvent) => void;
@@ -154,6 +164,8 @@ type Listener = (event: SessionEvent) => void;
 interface Decision {
   allow: boolean;
   by: "mode" | "rule" | "user" | "floor" | "hook" | "guardian";
+  /** The user changed the command before allowing it. */
+  command?: string;
   rule?: string;
   reason?: string;
   feedback?: string;
@@ -190,6 +202,16 @@ const NUDGE_AT = 3;
 const KEPT_IMAGE_RESULTS = 3;
 const HALT_AT = 6;
 
+/** A message sent while Fry works: for the next step of the running turn, or for the turn after it. */
+export interface WaitingMessage {
+  id: string;
+  text: string;
+  when: "steer" | "next";
+}
+
+/** How long before a tool's result an agent gets a waiting message, so that it reads the message first. */
+const STEER_LEAD_MS = 30;
+
 /**
  * One conversation. A turn is one or more steps: the model is called, the tools it asks
  * for run, their results go back, and the model is called again until it answers without
@@ -204,7 +226,20 @@ export class Session {
   private readonly opts: SessionOptions;
   private modelInfo: ModelInfo;
   private listeners = new Set<Listener>();
-  private queue: string[] = [];
+  /** Messages sent while Fry works that the model has not had yet, oldest first. */
+  private inbox: WaitingMessage[] = [];
+  /** Those handed to an agent backend, which has not taken them up yet. */
+  private readonly onTheWay = new Set<string>();
+  /** Messages that still waited when this session's last process ended. */
+  private leftover: string[] = [];
+  /** Tool calls running now. */
+  private executing = 0;
+  /** The calls that run now, for `/status`. */
+  private readonly runningCalls = new Map<string, { title: string; since: number }>();
+  private turnStart: { since: number; costBefore: number } | undefined;
+  private stepNo = 0;
+  /** Set while the user paused the work: resolves when it may go on. */
+  private pause_: { promise: Promise<void>; resume: () => void } | undefined;
   private controller: AbortController | undefined;
   private shellController: AbortController | undefined;
   private sessionStartRan = false;
@@ -221,7 +256,7 @@ export class Session {
   private readonly redactor: Redactor;
   private permissionMode: PermissionMode;
   private sessionRules: string[] = [];
-  private approvals = new Map<string, { request: PermissionRequest; input: PermissionInput; resolve: (d: Decision) => void }>();
+  private approvals = new Map<string, { request: PermissionRequest; input: PermissionInput; args?: Record<string, unknown>; resolve: (d: Decision) => void }>();
   private repeats = new Map<string, number>();
   /** Images from the latest tool results, by call id: sent with requests, never logged (Phase 8 §11). */
   private readonly images = new Map<string, ToolImage[]>();
@@ -229,6 +264,11 @@ export class Session {
   private precompute: { sessionId: string; uptoSeq: number; promise: Promise<SummaryResult>; controller: AbortController } | undefined;
   private lastCheckpointId: string | undefined;
   private checkpointChain: Promise<unknown> = Promise.resolve();
+  private questions = new Map<string, { request: QuestionRequest; resolve: (a: QuestionAnswer[] | undefined) => void }>();
+  /** What the model went ahead with this turn, with the log's place then. */
+  private assumed: (Assumption & { seq: number })[] = [];
+  /** Rounds of questions in this turn. */
+  private rounds = 0;
   private childApprovals = new Map<string, { child: Session; request: PermissionRequest }>();
   private reportedJobs = new Set<string>();
   private jobTimer: NodeJS.Timeout | undefined;
@@ -255,7 +295,7 @@ export class Session {
     this.opts = opts;
     this.modelInfo = opts.model;
     this.permissionMode = mode;
-    this.baseTools = [...(opts.tools ?? builtinTools({ ...(opts.agents ? { agents: opts.agents } : {}) }))];
+    this.baseTools = [...(opts.tools ?? builtinTools({ ...(opts.agents ? { agents: opts.agents } : {}) })), ...(opts.questions && !opts.subagent ? questionTools : [])];
     this.tools = [...this.baseTools].sort((a, b) => a.name.localeCompare(b.name));
     this.toolsByName = new Map(this.tools.map((t) => [t.name, t]));
     this.schemas = toolSchemas(this.tools);
@@ -268,6 +308,7 @@ export class Session {
       searchSessions: (q) => this.searchSessions(q),
       searchAll: (query, limit) => opts.log.search(query, { limit, exclude: this.lineage(), topLevelOnly: true }),
       transcript: (sessionId) => this.transcriptOf(sessionId),
+      ...(opts.questions && !opts.subagent ? { ask: this.askService() } : {}),
       ...(opts.subagent ? {} : { runSubagent: (req: SubagentRequest, ctx: ToolContext) => this.runSubagent(req, ctx) }),
     };
     const exec = createExecBackend(opts.exec, {
@@ -338,16 +379,22 @@ export class Session {
     const events = opts.log.events(id);
     let mode: PermissionMode = "ask";
     let todos: TodoItem[] = [];
+    const waiting = new Map<string, string>();
     for (const e of events) {
+      if (e.type === "inbox.added") waiting.set(e.id, e.text);
+      if (e.type === "inbox.removed") waiting.delete(e.id);
       if (e.type === "mode.changed") mode = e.mode;
-      if (e.type === "tool.result" && e.name === "todo" && Array.isArray(e.details?.todos)) todos = e.details.todos as TodoItem[];
     }
+    todos = todosFrom(events);
     // It was allowed for that sitting only: whoever opens the session again starts by being asked.
     const lapsed = mode === UNRESTRICTED && opts.mode !== UNRESTRICTED;
     const session = new Session(id, opts, mode);
     session.lease(id);
     session.state.todos = todos;
     if (lapsed) session.setMode(opts.mode ?? "ask");
+    // Fry stopped with messages waiting. Sending them now, unasked, could surprise: they are given back.
+    session.leftover = [...waiting.values()];
+    for (const id of waiting.keys()) session.record({ type: "inbox.removed", id, reason: "returned" });
     if (sessionStats(events).model !== modelRef(opts.model)) {
       session.record({ type: "model.changed", model: modelRef(opts.model) });
     }
@@ -475,8 +522,23 @@ export class Session {
     return { ...this.opts.rules, allow: [...(this.opts.rules?.allow ?? []), ...this.sessionRules] };
   }
 
+  /** Questions waiting for the user. */
+  get pendingQuestions(): readonly QuestionRequest[] {
+    return [...this.questions.values()].map((q) => q.request);
+  }
+
+  /** What the model went ahead with, that the user can still object to. */
+  get assumptions(): readonly Assumption[] {
+    return this.assumed;
+  }
+
   get todos(): readonly TodoItem[] {
     return this.state.todos;
+  }
+
+  /** What a waiting call would do, as the model wrote it: the log has the call only later when an agent runs it. */
+  approvalArgs(callId: string): Record<string, unknown> | undefined {
+    return this.approvals.get(callId)?.args ?? this.childApprovals.get(callId)?.child.approvalArgs(callId);
   }
 
   get pendingApprovals(): readonly PermissionRequest[] {
@@ -493,7 +555,107 @@ export class Session {
   }
 
   get queued(): readonly string[] {
-    return this.queue;
+    return this.inbox.map((m) => m.text);
+  }
+
+  /** Messages the model has not had yet. */
+  /** What goes on right now, without asking a model. */
+  get work(): { since?: number; costBefore: number; step: number; paused: boolean; calls: { title: string; since: number }[]; jobs: { id: string; command: string }[] } {
+    return {
+      ...(this.turnStart ? { since: this.turnStart.since } : {}),
+      costBefore: this.turnStart?.costBefore ?? 0,
+      step: this.stepNo,
+      paused: this.pause_ !== undefined,
+      calls: [...this.runningCalls.values()],
+      jobs: [...this.state.jobs.values()].filter((j) => j.exitCode === undefined).map((j) => ({ id: j.id, command: j.command })),
+    };
+  }
+
+  /**
+   * Let the steps that run finish, and start no new one until `resume`, a message or a stop.
+   * False when nothing runs, or an agent works with its own tools, where Fry cannot hold it.
+   */
+  pause(): boolean {
+    if (!this.running || (this.modelInfo.provider === "agent" && !this.harnessed())) return false;
+    if (!this.pause_) {
+      let resume = () => {};
+      const promise = new Promise<void>((r) => (resume = r));
+      this.pause_ = { promise, resume };
+    }
+    return true;
+  }
+
+  /** Go on after `pause`. False when it was not paused. */
+  resume(): boolean {
+    const paused = this.pause_;
+    this.pause_ = undefined;
+    paused?.resume();
+    return paused !== undefined;
+  }
+
+  /** Wait while the work is paused, at most until it is stopped. */
+  private async whilePaused(signal: AbortSignal): Promise<void> {
+    while (this.pause_ && !signal.aborted) {
+      const { promise } = this.pause_;
+      await new Promise<void>((done) => {
+        signal.addEventListener("abort", () => done(), { once: true });
+        void promise.then(done);
+      });
+    }
+  }
+
+  /** Start the agent behind the model now, so that the first message does not wait for it. */
+  async warm(): Promise<void> {
+    if (this.running || this.modelInfo.provider !== "agent" || !this.opts.agentBackends) return;
+    this.agentBridge ??= new AgentBridge(this.agentBridgeHost(), this.opts.agentBackends);
+    await this.agentBridge.warm();
+  }
+
+  /**
+   * Answer a question on the side, from a copy of the conversation and without tools, while the
+   * work goes on. Neither the question nor the answer becomes part of the conversation.
+   */
+  async aside(question: string, signal: AbortSignal = new AbortController().signal): Promise<string> {
+    const model = this.modelInfo;
+    const started = performance.now();
+    let answer = "";
+    let usage: Usage = ZERO_USAGE;
+    if (model.provider === "agent") {
+      if (!this.opts.agentBackends) throw new Error("Agents are not available in this session.");
+      this.agentBridge ??= new AgentBridge(this.agentBridgeHost(), this.opts.agentBackends);
+      ({ answer, usage } = await this.agentBridge.aside(asideText(question), signal));
+    } else {
+      const stream = this.opts.provider.stream({
+        model,
+        system: this.systemText,
+        // Same system text and tools as the main request, so that it reads from the same cache.
+        messages: [...withUnfinishedCalls(this.withImages(conversationFor(this.opts.log, this.id, this.opts.cwd))), { role: "user", text: asideText(question) }],
+        tools: this.schemas,
+        sessionId: this.id,
+        ...(this.opts.effort ? { effort: this.opts.effort } : {}),
+        ...(this.opts.cacheRetention ? { cacheRetention: this.opts.cacheRetention } : {}),
+        signal,
+      });
+      for await (const event of stream) {
+        if (event.type !== "done") continue;
+        usage = event.result.usage;
+        if (event.result.error) throw new Error(event.result.error);
+        answer = event.result.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim();
+      }
+    }
+    answer = this.redactor.redact(answer) || "The model gave no answer without its tools. Ask it in the conversation instead.";
+    this.record({ type: "aside.answered", question, answer, model: modelRef(model), usage, durationMs: Math.round(performance.now() - started) });
+    return answer;
+  }
+
+  get waiting(): readonly WaitingMessage[] {
+    return this.inbox;
+  }
+
+  /** Whether a message sent now reaches the model in the middle of its work, not only when it is done. */
+  get steerable(): boolean {
+    if (this.modelInfo.provider !== "agent") return true;
+    return this.opts.agentBackends?.get(agentParts(this.modelInfo).agentId)?.protocol === "claude-code";
   }
 
   get toolNames(): string[] {
@@ -562,15 +724,17 @@ export class Session {
   // ── input ──────────────────────────────────────────────────────
 
   /**
-   * Send a message. While a turn is running the message waits and is delivered at the next
-   * step boundary, or starts the next turn. Resolves when the session is idle again.
+   * Send a message. While a turn is running it waits: until the next step of that turn ("steer",
+   * the default) or until the turn is over ("next"). Resolves when the session is idle again.
    */
-  prompt(text: string): Promise<void> {
+  prompt(text: string, opts: { when?: WaitingMessage["when"] } = {}): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return this.running ?? Promise.resolve();
     if (this.running) {
-      this.queue.push(trimmed);
-      this.emit({ type: "turn.queued", sessionId: this.id, text: trimmed, queueLength: this.queue.length });
+      // Words sent while a question waits are the answer to it.
+      const asked = this.pendingQuestions[0];
+      if (asked && (opts.when ?? "steer") === "steer") this.answer(asked.id, [{ text: trimmed }]);
+      else this.wait(trimmed, opts.when ?? "steer");
       return this.running;
     }
     this.running = this.drain(trimmed).finally(() => {
@@ -580,11 +744,178 @@ export class Session {
     return this.running;
   }
 
-  /** Stop the step in flight, its tools and any approval prompts, and drop waiting messages. */
-  abort(): void {
-    this.queue = [];
+  /**
+   * Send a message that the model gets at once. Commands that are running go on in the background;
+   * when something else is going on (a reply being written, a subagent), it is cut short instead.
+   */
+  promptNow(text: string): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed || !this.running) return this.prompt(trimmed);
+    this.wait(trimmed, "steer", true);
+    this.hurry();
+    return this.running;
+  }
+
+  /** Deliver a message that already waits at once. False when it no longer waits. */
+  sendNow(id: string): boolean {
+    const message = this.inbox.find((m) => m.id === id);
+    if (!message || !this.running) return false;
+    message.when = "steer";
+    this.inbox = [message, ...this.inbox.filter((m) => m !== message)];
+    this.hurry();
+    return true;
+  }
+
+  /** End what the model waits for, so that the first waiting message reaches it. */
+  private hurry(): void {
+    const commands = [...this.state.detachable.values()];
+    if (this.steerable && commands.length > 0 && commands.length === this.executing && this.pendingApprovals.length === 0) for (const detach of commands) detach();
+    else this.stopWork();
+  }
+
+  private wait(text: string, when: WaitingMessage["when"], first = false): void {
+    const message: WaitingMessage = { id: randomUUID().slice(0, 8), text, when };
+    if (first) this.inbox.unshift(message);
+    else this.inbox.push(message);
+    // Logged before it is shown, so a crash cannot lose it.
+    this.record({ type: "inbox.added", ...message });
+    this.emit({ type: "turn.queued", sessionId: this.id, text, queueLength: this.inbox.length });
+    // Saying something is a way to go on.
+    if (when === "steer") this.resume();
+    // An agent with tools of its own takes it up at its next step; with Fry's, see callForAgent.
+    if (this.modelInfo.provider === "agent" && !this.harnessed()) this.offerSteers();
+  }
+
+  /** Take a waiting message back, the last one unless named: it is not sent. Undefined when the model has it already. */
+  takeBack(id?: string): string | undefined {
+    const message = id ? this.inbox.find((m) => m.id === id) : this.inbox.at(-1);
+    if (!message || this.onTheWay.has(message.id)) return undefined;
+    this.leave(message, "returned");
+    this.emit({ type: "turn.queued", sessionId: this.id, text: "", queueLength: this.inbox.length });
+    return message.text;
+  }
+
+  /** Messages that waited when Fry last stopped with this session open. Given once. */
+  takeLeftover(): string[] {
+    return this.leftover.splice(0);
+  }
+
+  private leave(message: WaitingMessage, reason: "delivered" | "returned"): void {
+    this.inbox = this.inbox.filter((m) => m !== message);
+    this.onTheWay.delete(message.id);
+    this.record({ type: "inbox.removed", id: message.id, reason });
+  }
+
+  /** Hand waiting messages to the agent in the middle of its turn. True when it took any. */
+  private offerSteers(): boolean {
+    let any = false;
+    for (const m of this.inbox) {
+      if (m.when !== "steer" || this.onTheWay.has(m.id) || !this.agentBridge?.steer(m.id, m.text)) continue;
+      this.onTheWay.add(m.id);
+      any = true;
+    }
+    return any;
+  }
+
+  /**
+   * Stop the step in flight, its tools and any approval prompts. Messages that were waiting are
+   * not sent: they are returned, so a client can give them back to the user (or say they are gone).
+   */
+  abort(): string[] {
+    const back = this.inbox.map((m) => m.text);
+    for (const m of [...this.inbox]) this.leave(m, "returned");
+    this.stopWork();
+    return back;
+  }
+
+  /** Stop what runs now; waiting messages stay and start the next turn. */
+  private stopWork(): void {
     this.controller?.abort();
     this.shellController?.abort();
+  }
+
+  /** Answer a question: one answer for each, an empty one for "you decide". False when it was answered already. */
+  answer(id: string, answers: QuestionAnswer[]): boolean {
+    const open = this.questions.get(id);
+    if (!open) return false;
+    this.closeQuestion(id, open.request.questions.map((_, i) => answers[i] ?? {}));
+    return true;
+  }
+
+  private closeQuestion(id: string, answers: QuestionAnswer[] | undefined): void {
+    const open = this.questions.get(id);
+    if (!open) return;
+    this.questions.delete(id);
+    open.resolve(answers);
+    this.emit({ type: "question.closed", sessionId: this.id, id });
+  }
+
+  private ask(request: Omit<QuestionRequest, "id">, signal: AbortSignal): Promise<QuestionAnswer[] | undefined> {
+    if (signal.aborted) return Promise.resolve(undefined);
+    const id = randomUUID().slice(0, 8);
+    return new Promise((resolve) => {
+      const onAbort = () => this.closeQuestion(id, undefined);
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.questions.set(id, {
+        request: { id, ...request },
+        resolve: (a) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(a);
+        },
+      });
+      this.emit({ type: "question.asked", sessionId: this.id, request: { id, ...request } });
+      if (this.hooks.has("Notification")) void this.hooks.run("Notification", this.hookPayload({ message: `Fry asks: ${request.questions[0]?.question ?? ""}` })).catch(() => {});
+    });
+  }
+
+  private askService(): AskService {
+    return {
+      ask: (request, signal) => this.ask(request, signal),
+      round: () => ++this.rounds >= (this.opts.questions === "few" ? 1 : 2),
+      assume: (a) => {
+        const assumption = { id: randomUUID().slice(0, 8), ...a };
+        this.assumed.push({ ...assumption, seq: this.events().at(-1)?.seq ?? 0 });
+        this.emit({ type: "assumption.made", sessionId: this.id, assumption });
+      },
+      planMode: () => this.permissionMode === "plan",
+      approvePlan: (steps, askFirst) => {
+        // Only out of plan mode, or to a stricter one: a plan never widens what the user set.
+        if (askFirst) this.setMode("ask");
+        else if (this.permissionMode === "plan") this.setMode("auto-edit");
+        this.state.todos = steps.map((content) => ({ content, status: "pending" }));
+      },
+    };
+  }
+
+  /**
+   * An MCP server asks for input (Phase 11 §3): the same card, with the server's name. Declined when
+   * nobody can answer, and for anything that looks like a secret.
+   */
+  async askForServer(server: string, message: string, schema: unknown, signal: AbortSignal): Promise<{ action: "accept" | "decline" | "cancel"; content?: Record<string, string | number | boolean | string[]> }> {
+    const form = this.opts.questions && !this.opts.subagent ? formQuestions(message, schema) : undefined;
+    if (!form) return { action: "decline" };
+    const answers = await this.ask({ questions: form.questions, from: server }, signal);
+    if (!answers) return { action: "cancel" };
+    const content = form.read(answers);
+    return content ? { action: "accept", content } : { action: "decline" };
+  }
+
+  /**
+   * The user disagrees with an assumption: the model hears it at its next step, with the files
+   * changed since then. False when there is no such assumption.
+   */
+  object(id: string, text: string): boolean {
+    const a = this.assumed.find((x) => x.id === id);
+    if (!a || !text.trim()) return false;
+    this.assumed = this.assumed.filter((x) => x !== a);
+    const changed = new Set<string>();
+    for (const e of this.events()) {
+      if (e.seq <= a.seq) continue;
+      if (e.type === "tool.result" && !e.isError && (e.name === "edit" || e.name === "write") && typeof e.details?.path === "string") changed.add(e.details.path);
+      if (e.type === "agent.tool") for (const c of e.content ?? []) if (c.type === "diff") changed.add(displayPath(this.opts.cwd, c.path));
+    }
+    void this.prompt(`About your assumption "${a.assumed}" (${a.question}): ${text.trim()}\n\n<assumption-rejected>${changed.size > 0 ? `Files changed since you assumed it: ${[...changed].join(", ")}. Correct what depends on it.` : "No files were changed since you assumed it."}</assumption-rejected>`);
+    return true;
   }
 
   /** Answer a permission request. */
@@ -611,6 +942,7 @@ export class Session {
       by: "user",
       ...(response.decision === "allow-session" ? { rule: entry.request.suggestedRule } : {}),
       ...(response.feedback ? { feedback: response.feedback } : {}),
+      ...(response.decision === "allow-once" && response.command?.trim() ? { command: response.command.trim() } : {}),
     });
   }
 
@@ -668,12 +1000,26 @@ export class Session {
   private async drain(first: string): Promise<void> {
     let next: string | undefined = first;
     while (next !== undefined) {
-      await this.runTurn(next);
-      next = this.queue.shift();
+      // From the start of the turn, so that stopping right after sending works too.
+      const controller = (this.controller = new AbortController());
+      this.turnStart = { since: Date.now(), costBefore: this.stats().total.cost };
+      this.stepNo = 0;
+      try {
+        await this.runTurn(next, controller);
+      } finally {
+        this.controller = undefined;
+        this.turnStart = undefined;
+        this.resume();
+      }
+      // What the agent did not take up before it ended starts a turn of its own.
+      this.onTheWay.clear();
+      const waiting = this.inbox[0];
+      if (waiting) this.leave(waiting, "delivered");
+      next = waiting?.text;
     }
   }
 
-  private async runTurn(text: string): Promise<void> {
+  private async runTurn(text: string, controller: AbortController): Promise<void> {
     const { log, cwd } = this.opts;
     const before = log.events(this.id);
 
@@ -708,6 +1054,8 @@ export class Session {
     // Auto mode: blocks in a row are counted per turn.
     this.guardianBlocks = 0;
     this.guardianBlockNotice = false;
+    this.rounds = 0;
+    this.assumed = [];
     await this.checkpointChain;
     await this.checkpoint("before turn");
     this.record({ type: "user.message", text: hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text });
@@ -715,10 +1063,8 @@ export class Session {
       log.setTitle(this.id, titleFrom(text));
       void this.writeTitle(text);
     }
-    if (this.modelInfo.provider === "agent") return this.runAgentTurn(hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text);
+    if (this.modelInfo.provider === "agent") return this.runAgentTurn(hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text, controller);
 
-    const controller = new AbortController();
-    this.controller = controller;
     this.repeats.clear();
     const maxSteps = this.opts.subagent ? Math.min(this.opts.maxSteps ?? SUBAGENT_STEPS, SUBAGENT_STEPS) : (this.opts.maxSteps ?? DEFAULT_MAX_STEPS);
     let retriedOverflow = false;
@@ -735,8 +1081,13 @@ export class Session {
           reason = "budget";
           break;
         }
+        await this.whilePaused(controller.signal);
+        this.stepNo = step;
         await this.manageContext(controller.signal);
-        if (controller.signal.aborted) break;
+        if (controller.signal.aborted) {
+          reason = "interrupted";
+          break;
+        }
         this.emit({ type: "turn.step", sessionId: this.id, step });
         const outcome = await this.step(controller.signal);
         if (controller.signal.aborted || outcome.halt) {
@@ -778,11 +1129,14 @@ export class Session {
           }
           break;
         }
+        await this.whilePaused(controller.signal);
         // Steering: messages typed during this step go in before the next model call.
-        for (const queued of this.queue.splice(0)) this.record({ type: "user.message", text: queued });
+        for (const m of this.inbox.filter((x) => x.when === "steer")) {
+          this.leave(m, "delivered");
+          this.record({ type: "user.message", text: m.text, steer: true });
+        }
       }
     } finally {
-      this.controller = undefined;
       if (controller.signal.aborted) reason = "interrupted";
       this.record({ type: "turn.ended", reason });
     }
@@ -939,7 +1293,7 @@ export class Session {
     const tool = this.toolsByName.get(call.name);
     if (!tool) return fail(`There is no tool called "${call.name}". Available tools: ${this.toolNames.join(", ")}.`);
     if (call.argsError) return fail(`The arguments for ${tool.name} were not valid JSON (${call.argsError}). Send the call again with a valid JSON object.`);
-    const args = coerceArgs(tool.parameters, call.args);
+    let args = coerceArgs(tool.parameters, call.args);
     const problem = validateArgs(tool.parameters, args);
     if (problem) return fail(`Invalid arguments for ${tool.name}: ${problem}.`);
     let action: ReturnType<AnyTool["describe"]>;
@@ -992,11 +1346,22 @@ export class Session {
     return scheduler
       .schedule(action.schedule ?? tool.kind, action.paths, async (): Promise<CallOutcome> => {
         const decision = await gate;
+        await this.whilePaused(signal);
         if (decision.interrupted || signal.aborted) {
           return { content: "Interrupted by the user before this ran.", isError: true, durationMs: 0, decision };
         }
         if (!decision.allow) return { content: denialText(decision), isError: true, durationMs: 0, decision };
+        let changed = "";
+        if (decision.command && tool.name === "bash" && decision.command !== args.command) {
+          args = { ...args, command: decision.command };
+          changed = `The user changed the command before allowing it. What ran: ${decision.command}\n\n`;
+          // What nobody may do stays refused, also when the user typed it here.
+          const again = checkPermission({ ...input, subject: decision.command }, this.permissionMode, this.effectiveRules());
+          if (again.decision === "deny") return { content: `${changed}${denialText({ allow: false, by: again.by, ...(again.reason ? { reason: again.reason } : {}) })}`, isError: true, durationMs: 0, decision };
+        }
         const t0 = performance.now();
+        this.executing++;
+        this.runningCalls.set(call.id, { title: action.title, since: Date.now() });
         try {
           const out = await tool.execute(args, {
             state: this.state,
@@ -1006,7 +1371,7 @@ export class Session {
           });
           const feedback = await this.postToolHooks(tool.name, args, out, signal);
           return {
-            content: this.redactor.redact(feedback ? `${out.content}\n\n${feedback}` : out.content),
+            content: this.redactor.redact(`${changed}${feedback ? `${out.content}\n\n${feedback}` : out.content}`),
             ...(out.details ? { details: out.details } : {}),
             ...(out.images?.length ? { images: out.images } : {}),
             isError: out.isError ?? false,
@@ -1022,6 +1387,9 @@ export class Session {
             durationMs: Math.round(performance.now() - t0),
             decision,
           };
+        } finally {
+          this.executing--;
+          this.runningCalls.delete(call.id);
         }
       })
       .catch((error: unknown) => ({ content: `Internal error: ${String(error)}`, isError: true, durationMs: 0 }));
@@ -1156,12 +1524,14 @@ export class Session {
       suggestedRule: suggestRule(tool.name, tool.kind, action.subject),
       ...(note ? { review: note } : {}),
       ...(action.gate ? { gate: action.gate } : {}),
+      undo: this.undoText(tool, action),
     };
     return new Promise<Decision>((resolve) => {
       const onAbort = () => this.settleApproval(call.id, { allow: false, by: "user", interrupted: true });
       this.approvals.set(call.id, {
         request,
         input,
+        args: call.args,
         resolve: (d) => {
           signal.removeEventListener("abort", onAbort);
           resolve(d);
@@ -1173,6 +1543,15 @@ export class Session {
         void this.hooks.run("Notification", this.hookPayload({ message: `Fry needs your permission: ${request.title}` })).catch(() => {});
       }
     });
+  }
+
+  /** What /undo could do about this action. */
+  private undoText(tool: AnyTool, action: ReturnType<AnyTool["describe"]>): string {
+    if (action.gate) return "This cannot be undone.";
+    const inside = action.paths.every((p) => isInside(this.opts.cwd, p));
+    if (!this.opts.checkpoints || this.state.exec) return "Fry cannot undo this.";
+    if (tool.name === "edit" || tool.name === "write") return inside ? "/undo can take this back." : "This is outside the project folder, so /undo cannot take it back.";
+    return "/undo can bring back files in this folder; nothing else this does.";
   }
 
   private settleApproval(callId: string, decision: Decision): void {
@@ -1309,6 +1688,7 @@ export class Session {
       instructions: this.latestInstructions(events),
       snapshot: this.snapshotNow(),
       todos: [...this.state.todos],
+      ...approvedPlan(events),
       keptFromSeq: firstKeptSeq,
       filesBudget: restoreBudget(usable),
     });
@@ -1364,6 +1744,7 @@ export class Session {
       instructions: this.latestInstructions(events),
       snapshot: {},
       todos: [...this.state.todos],
+      ...approvedPlan(events),
       keptFromSeq: Number.POSITIVE_INFINITY,
       filesBudget: restoreBudget(usableWindow(this.modelInfo)),
     });
@@ -1376,8 +1757,10 @@ export class Session {
     const title = log.getSession(parentId)?.title;
     if (title) log.setTitle(childId, title.endsWith("(cont.)") ? title : `${title} (cont.)`);
     this.record({ type: "session.handoff", childId, reason });
+    for (const m of this.inbox) this.record({ type: "inbox.removed", id: m.id, reason: "moved" });
     this.currentId = childId;
     this.lease(childId);
+    for (const m of this.inbox) this.record({ type: "inbox.added", ...m });
     this.opts.provider.closeSession?.(parentId);
     for (const f of restored.files) this.state.files.mark(resolvePathIn(cwd, f.path));
     this.emit({ type: "session.switched", sessionId: childId, from: parentId, to: childId });
@@ -1807,9 +2190,7 @@ export class Session {
   // ── agent backends ─────────────────────────────────────────────
 
   /** A turn run by an ACP agent instead of the model provider (Phase 4 §5.3). */
-  private async runAgentTurn(text: string): Promise<void> {
-    const controller = new AbortController();
-    this.controller = controller;
+  private async runAgentTurn(text: string, controller: AbortController): Promise<void> {
     let reason: TurnEndReason = "done";
     try {
       if (this.budgetExceeded()) reason = "budget";
@@ -1825,7 +2206,6 @@ export class Session {
       this.record({ type: "notice", level: "error", text: `The agent backend failed: ${error instanceof Error ? error.message : String(error)}` });
       reason = "error";
     } finally {
-      this.controller = undefined;
       if (controller.signal.aborted) reason = "interrupted";
       // Agents may change files without asking Fry: snapshot so /undo and /rewind see the turn.
       this.checkpointChain = this.checkpointChain.then(() => this.checkpoint("after step"));
@@ -1851,6 +2231,12 @@ export class Session {
       ...(this.opts.secretFiles ? { secretFiles: this.opts.secretFiles } : {}),
       redact: (text) => this.redactor.redact(text),
       tools: (spec) => this.agentTools(spec),
+      steered: (id) => {
+        const message = this.inbox.find((m) => m.id === id);
+        if (!message) return;
+        this.leave(message, "delivered");
+        this.record({ type: "user.message", text: message.text, steer: true });
+      },
       callUsage: (callId) => {
         const usage = this.agentCallUsage.get(callId);
         this.agentCallUsage.delete(callId);
@@ -1859,13 +2245,17 @@ export class Session {
     };
   }
 
+  /** Whether the model is an agent used for its model only, with Fry's prompt and tools. */
+  private harnessed(): boolean {
+    return this.modelInfo.provider === "agent" && this.opts.agentBackends?.get(agentParts(this.modelInfo).agentId)?.harness === "fry";
+  }
+
   /** What subagents started by an agent's calls used, until the call is logged. */
   private readonly agentCallUsage = new Map<string, Usage>();
 
   /** The tools an agent backend is given: all of Fry's when Fry is its harness, else only the attached ones. */
   private servedTools(): AnyTool[] {
-    const spec = this.modelInfo.provider === "agent" ? this.opts.agentBackends?.get(agentParts(this.modelInfo).agentId) : undefined;
-    if (spec?.harness === "fry") return this.tools;
+    if (this.harnessed()) return this.tools;
     return [...this.attached.values()].flatMap((g) => g.tools);
   }
 
@@ -1914,6 +2304,8 @@ export class Session {
     if (d && !d.interrupted && !(d.allow && d.by === "mode")) {
       this.record({ type: "permission.decided", callId: call.id, name, decision: d.allow ? "allow" : "deny", by: d.by, ...(d.rule ? { rule: d.rule } : {}), ...(d.feedback ? { feedback: d.feedback } : {}) });
     }
+    // The model's next step follows this result, so a waiting message sent just before it is part of that step.
+    if (this.offerSteers()) await new Promise((r) => setTimeout(r, STEER_LEAD_MS));
     return { content: outcome.content, ...(outcome.images?.length ? { images: outcome.images } : {}), isError: outcome.isError };
   }
 
@@ -1958,7 +2350,9 @@ export class Session {
     void this.toolServer?.then((s) => s.close()).catch(() => {});
     this.toolServer = undefined;
     if (this.hooks.has("SessionEnd")) void this.hooks.run("SessionEnd", this.hookPayload({ source: "other" })).catch(() => {});
-    this.abort();
+    // Messages still waiting stay in the log: they are given back when the session is opened again.
+    this.inbox = [];
+    this.stopWork();
     if (this.jobTimer) clearInterval(this.jobTimer);
     void this.sandbox?.stop();
     void this.state.exec?.close();
@@ -2009,9 +2403,16 @@ function displayPathIn(root: string, path: string): string {
   return rel.startsWith("..") || isAbsolute(rel) ? path : rel;
 }
 
+/** The plan the user approved last, as shown to them. */
+function approvedPlan(events: readonly LoggedEvent[]): { plan?: string } {
+  const e = visibleEvents(events).findLast((x) => (x.type === "tool.result" && x.name === "propose_plan" && x.details?.approved === true) || ((x.type === "context.compacted" || x.type === "context.handoff") && x.restored.plan !== undefined));
+  const plan = e?.type === "tool.result" ? e.details?.plan : e?.type === "context.compacted" || e?.type === "context.handoff" ? e.restored.plan : undefined;
+  return typeof plan === "string" ? { plan } : {};
+}
+
 function todosFrom(events: readonly LoggedEvent[]): TodoItem[] {
   let todos: TodoItem[] = [];
-  for (const e of events) if (e.type === "tool.result" && e.name === "todo" && Array.isArray(e.details?.todos)) todos = e.details.todos as TodoItem[];
+  for (const e of events) if (e.type === "tool.result" && (e.name === "todo" || e.name === "propose_plan") && Array.isArray(e.details?.todos)) todos = e.details.todos as TodoItem[];
   return todos;
 }
 

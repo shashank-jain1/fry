@@ -21,6 +21,7 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `effort` | `off` `low` `medium` `high` `max` | the model's default | How much the model thinks before answering |
 | `mode` | `plan` `ask` `auto-edit` `auto` `full` | `ask` | The starting permission mode |
 | `permissions` | `{ allow, ask, deny }` lists of rules | none | See [permissions-and-safety.md](permissions-and-safety.md#rules) |
+| `questions` | `normal` `few` `never` | `normal` | How freely Fry may ask you things while it works. `never` takes the question and plan tools away |
 | `maxSteps` | number | 100 | Model calls allowed in one turn |
 | `cacheRetention` | `short` `long` `none` | `short` | Prompt cache lifetime: about 5 minutes, or about an hour where the provider supports it |
 | `budget` | `{ usd, tokens, steps }` | none | Per-session limits; Fry stops and says so when one is reached |
@@ -43,7 +44,7 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `keybindings` | path | `~/.config/fry/keybindings.json` | The key bindings file |
 | `statusLine` | `{ command, position }` | none | Your own status line; `position` is `below` or `replace` |
 | `updates` | `{ "check": true }` | off | Look for a newer release at most once a day and say so |
-| `assistant` | `{ names, speak, followUpSeconds, model, apps }` | none | Hey Fry, the voice assistant. User config only; see [hey-fry.md](hey-fry.md#settings) |
+| `assistant` | `{ ask, voice, pace, names, listen, look, speak, followUpSeconds, model, apps }` | none | Hey Fry, the voice assistant; `fry hey setup` asks for most of it. User config only; see [hey-fry.md](hey-fry.md#settings) |
 | `live` | `{ apps, blackout, maxActions, previewMs, voice }` | none | Fry Live: default apps, apps and window titles never read, the action limit, the overlay's preview time, and voice (mode, wake word, spoken replies, speech to text). User config only; see [live.md](live.md#settings) |
 | `mcpServers`, `hooks` | objects | none | See [extending.md](extending.md) |
 

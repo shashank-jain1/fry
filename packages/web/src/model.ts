@@ -1,4 +1,4 @@
-import type { AgentToolState, LoggedEvent, PermissionRequest, TransientEvent } from "@fry/core";
+import type { AgentToolState, Assumption, LoggedEvent, PermissionRequest, QuestionRequest, TransientEvent } from "@fry/core";
 
 /**
  * The transcript as the browser draws it (Phase 7 §5.2), built from the same events the TUI
@@ -24,6 +24,9 @@ export interface SessionState {
   busy: boolean;
   shellRunning: boolean;
   queued: readonly string[];
+  waiting?: readonly { id: string; text: string; steer: boolean }[];
+  questions?: readonly QuestionRequest[];
+  assumptions?: readonly Assumption[];
   approvals: readonly PermissionRequest[];
   todos: readonly Todo[];
   mode: string;

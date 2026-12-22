@@ -79,7 +79,7 @@ describe("live control on a terminal", () => {
     const abort = first.abort.bind(first);
     first.abort = () => {
       aborted++;
-      abort();
+      return abort();
     };
     // Fry is not working: this is the user typing the next request, not taking over (Phase 9 §5).
     helper.emit({ event: "user-input", idleMs: 2 });

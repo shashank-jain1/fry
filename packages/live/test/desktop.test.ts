@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventLog, Session } from "@fry/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -290,7 +291,7 @@ describe.skipIf(skip)("Fry Live in a private GNOME session", () => {
   }, 30_000);
 
   it("shows the assistant's orb, moving, above everything and out of the way of clicks (Phase 10)", async () => {
-    type Orb = { state: string; text: string; at: number[]; frames: number; clicks: boolean } | null;
+    type Orb = { state: string; look: string; text: string; at: number[]; frames: number; clicks: boolean } | null;
     const orb = async () => (JSON.parse((await helper.shell("Marks")).result as string) as { orb: Orb }).orb;
     expect(await orb()).toBeNull();
     // The private session has animations off: the orb stands still, as someone who turned them off wants.
@@ -307,13 +308,24 @@ describe.skipIf(skip)("Fry Live in a private GNOME session", () => {
     await helper.shell("Orb", ['{"state":"listening"}']);
     const first = (await orb())!.frames;
     await waitFor(async () => (await orb())!.frames > first + 3, 5000);
-    for (const [state, text, shown] of [["listening", undefined, "Listening…"], ["thinking", undefined, "Thinking…"], ["working", "Working in Files", "Working in Files"], ["speaking", "It's 9:05 AM.", "It's 9:05 AM."], ["asking", undefined, "Yes or no?"]] as const) {
+    for (const [state, text, shown] of [["listening", undefined, "Listening…"], ["working", "Working in Files", "Working in Files"], ["speaking", "It's 9:05 AM.", "It's 9:05 AM."], ["asking", undefined, "Yes or no?"]] as const) {
       await helper.shell("Orb", [JSON.stringify({ state, ...(text ? { text } : {}) })]);
       await new Promise((r) => setTimeout(r, 350));
       const before = (await orb())!;
       expect(before).toMatchObject({ state, text: shown, clicks: false });
       await new Promise((r) => setTimeout(r, 350));
       expect((await orb())!.frames, `${state} moves`).toBeGreaterThan(before.frames + 3);
+    }
+    // The light around the whole screen, instead of the orb: moving, and never in the way.
+    for (const [state, text, shown] of [["listening", undefined, ""], ["working", "open my notes", "open my notes"], ["speaking", "Done.", "Done."], ["asking", undefined, "Yes or no?"]] as const) {
+      await helper.shell("Orb", [JSON.stringify({ state, look: "glow", ...(text ? { text } : {}) })]);
+      await new Promise((r) => setTimeout(r, 200));
+      const before = (await orb())!;
+      expect(before).toMatchObject({ state, look: "glow", text: shown, clicks: false });
+      expect(before.at.slice(2).every((n) => n > 600), "as large as the screen").toBe(true);
+      await new Promise((r) => setTimeout(r, 300));
+      expect((await orb())!.frames, `the light moves while ${state}`).toBeGreaterThan(before.frames + 3);
+      if (process.env.FRY_TEST_OUT) writeFileSync(join(process.env.FRY_TEST_OUT, `glow-${state}.png`), Buffer.from((await helper.frame(1280, { keepOverlay: true })).png, "base64"));
     }
     // Live control ending does not take it away; going to sleep does.
     await helper.shell("Clear");

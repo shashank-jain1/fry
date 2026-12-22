@@ -84,8 +84,8 @@ fry --model ollama/qwen3        # a local model
 
 Fry uses the whole terminal. The conversation scrolls above; the input box and the status line stay at the bottom.
 
-- **Type** a request and press Enter. Shift+Enter starts a new line. Typing while Fry works queues your message for its next step.
-- **Esc** stops the model and any running tools. Work so far is kept.
+- **Type** a request and press Enter. Shift+Enter starts a new line. You can type while Fry works; see below.
+- **Esc** stops the model and any running tools. Work so far is kept, and messages it had not read yet come back into the input box.
 - **Shift+Tab** changes the permission mode: ask → auto-edit → auto → full → plan. See [permissions-and-safety.md](permissions-and-safety.md).
 - **`@path`** attaches a file. **`!command`** runs a shell command yourself; Fry sees its output with your next message.
 - **Mouse wheel, PageUp/PageDown** scroll; **Ctrl+Shift+F** searches; dragging selects and copies.
@@ -106,6 +106,28 @@ Useful commands inside a session (`/help` lists all):
 | `/remember <text>` | Save a fact for future sessions |
 | `/theme`, `/keys` | Change colours / see key bindings |
 | `/doctor` | Check that everything works |
+
+### Talking to Fry while it works
+
+| You do | What happens |
+|---|---|
+| Type and press **Enter** | Fry reads it at its next step, takes it into account and carries on |
+| `/next <text>` or **Alt+N** | Fry reads it after the current work |
+| `/now <text>` | Fry reads it at once. A running command goes on in the background |
+| **↑** in an empty box | The last waiting message comes back for editing |
+| `/btw <question>` | An answer on the side. The work goes on and does not see it |
+| `/status` | What Fry is doing right now. Asks no model, costs nothing |
+| `/pause` | Fry finishes the current step, then waits. `/pause` again, or any message, goes on |
+
+Waiting messages are saved: after a crash, `fry -c` brings them back to the input box. With Claude, a message also arrives in the middle of its work. Other agents get it after their turn, or at once with `/now`, which stops what they do.
+
+### When Fry asks you
+
+Sometimes the answer decides what gets built, and the code cannot tell. Then Fry shows a question with a few choices: press a number, type your own answer, or choose "You decide". An answer is never a permission: a command still asks as it did before.
+
+Fry can also go on with a guess, shown as *assumed: I'll use SQLite*. Say nothing and it stays. `/change Postgres` corrects it, and Fry is told which files it changed since.
+
+For larger work Fry may show a **plan** first: go, go but ask before edits, no, or say what should be different. In plan mode a "go" lets it start editing. Set `questions` in the [configuration](configuration.md#fields) to `few` or `never` if it asks too much.
 
 ## One-shot and scripts
 

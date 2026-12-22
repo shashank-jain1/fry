@@ -6,10 +6,11 @@ import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Session } from "@fry/core";
-import { commandTranscriber, type HelperApi, type LiveConfig, liveMissing, type Speaker, startHelper, systemSpeaker, type Transcriber } from "@fry/live";
+import { addressed, commandTranscriber, hearName, type HelperApi, type LiveConfig, liveMissing, type Speaker, startHelper, systemSpeaker, systemVoices, type Transcriber } from "@fry/live";
 import { Assistant, type AssistantConfig, type AssistantState } from "./assistant.js";
+import { type Asker, askSetup, downloadModel, MODEL_URL, runShown, title } from "./setup.js";
 import { type SystemControl, systemControl } from "./system.js";
-import { findWhisper, staysLocal, type WhisperServer, whisperServer } from "./whisper.js";
+import { findWhisper, onPath, staysLocal, type WhisperServer, whisperServer } from "./whisper.js";
 
 /** `fry hey` (Phase 10): run the assistant, or reach the one that is running. */
 
@@ -19,7 +20,8 @@ fry hey "<request>"     Ask the running assistant, as if you had said it
 fry hey talk            Listen now, without the name
 fry hey status          Whether it is running, and what it hears with
 fry hey stop            Stop it
-fry hey setup           What voice needs on this computer, and how to get it`;
+fry hey test            Show what Fry hears for 20 seconds, to find out why it does not wake
+fry hey setup           Choose its voice, how much it asks, its name and its look, and get what it needs to hear`;
 
 interface HeyInfo {
   pid: number;
@@ -107,10 +109,18 @@ export interface HeyContext {
   notify(title: string, body: string): void;
   /** Speech to text when there is none on this computer; throws to say what is missing. */
   transcriber(): Transcriber;
-  openSession(cwd: string): Promise<{ session: Session; dispose(): Promise<void> }>;
+  openSession(cwd: string, model?: string): Promise<{ session: Session; dispose(): Promise<void> }>;
   jobsToday?(): string[];
   /** Options for the background process, such as --profile. */
   argv?: string[];
+  /** Asks in the terminal; unset when nobody is there to answer. */
+  ask?: Asker;
+  /** Keep the answers of setup. */
+  save?(config: AssistantConfig): void;
+  /** The model used when the assistant has none of its own. */
+  model?: string;
+  /** Start at login; unset where that is not known. */
+  startAtLogin?(): Promise<void>;
   /** For tests. */
   helper?: HelperApi;
   speaker?: Speaker;
@@ -126,7 +136,8 @@ export async function heyCommand(args: readonly string[], ctx: HeyContext): Prom
     print(HEY_USAGE);
     return 0;
   }
-  if (rest.length === 0 && sub === "setup") return setup(ctx);
+  if (rest.length === 0 && sub === "setup") return ctx.ask ? guided(ctx, ctx.ask) : parts(ctx);
+  if (rest.length === 0 && sub === "test") return hearingTest(ctx);
   if (rest.length === 0 && sub === "status") {
     if (!running) {
       print("The assistant is not running. Start it with `fry hey start`.");
@@ -150,6 +161,7 @@ export async function heyCommand(args: readonly string[], ctx: HeyContext): Prom
       else print(`The assistant is already running (pid ${running.pid}).`);
       return 0;
     }
+    if (sub === "start") ctx = await firstTime(ctx);
     const started = await startInBackground(ctx);
     if (!started) return 1;
     if (sub === "talk") await call(started, "talk");
@@ -165,10 +177,89 @@ export async function heyCommand(args: readonly string[], ctx: HeyContext): Prom
     print(`The assistant is already running (pid ${running.pid}). \`fry hey stop\` stops it.`);
     return 1;
   }
-  return run(ctx);
+  return run(await firstTime(ctx));
 }
 
-const title = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
+/** The first time somebody starts it by hand, it asks how it should be. Leaving that starts it as it is. */
+async function firstTime(ctx: HeyContext): Promise<HeyContext> {
+  if (!ctx.ask || ctx.config.setUp || process.env.FRY_HEY_TALK === "1") return ctx;
+  ctx.print("Before the first start, a few questions. Enter takes what is marked, Esc skips them all.\n");
+  const config = await choose(ctx, ctx.ask);
+  if (config) return { ...ctx, config };
+  ctx.print("Skipped. `fry hey setup` asks again.\n");
+  return ctx;
+}
+
+/** Ask, and keep the answers. */
+async function choose(ctx: HeyContext, ask: Asker): Promise<AssistantConfig | undefined> {
+  const answers = await askSetup({
+    ask,
+    print: ctx.print,
+    config: ctx.config,
+    voices: systemVoices,
+    speaker: (voice) => ctx.speaker ?? systemSpeaker(undefined, { ...(voice ? { voice } : {}), ...(ctx.config.pace ? { pace: ctx.config.pace } : {}) }),
+    ...(ctx.model ? { model: ctx.model } : {}),
+    local: canHear(ctx),
+    login: ctx.startAtLogin !== undefined,
+  });
+  if (!answers) return undefined;
+  ctx.save?.(answers.config);
+  if (answers.login) await ctx.startAtLogin?.();
+  return answers.config;
+}
+
+const canHear = (ctx: HeyContext) => {
+  const { program, model } = findWhisper(ctx.live?.voice?.stt, ctx.dataDir);
+  return (program !== undefined && model !== undefined) || staysLocal(ctx.live?.voice?.stt);
+};
+
+/** `fry hey setup` in a terminal: get what is missing, ask, and start it with the answers. */
+async function guided(ctx: HeyContext, ask: Asker): Promise<number> {
+  const { print } = ctx;
+  if (!canHear(ctx)) {
+    const found = findWhisper(ctx.live?.voice?.stt, ctx.dataDir);
+    print("To hear you, Fry turns speech into text on this computer, so nothing you say leaves it.\n");
+    if (!found.program && process.platform === "darwin" && onPath("brew")) {
+      const yes = await ask.choose("Install whisper.cpp with Homebrew now?", [{ label: "Yes", hint: "brew install whisper-cpp", value: true }, { label: "No", value: false }]);
+      if (yes === undefined) return left(print);
+      if (yes && !(await runShown("brew", ["install", "whisper-cpp"]))) print("Homebrew could not install it.");
+    }
+    if (!found.model) {
+      const yes = await ask.choose("Download the speech model now?", [{ label: "Yes", hint: "148 MB from huggingface.co, once", value: true }, { label: "No", value: false }]);
+      if (yes === undefined) return left(print);
+      const problem = yes ? await downloadModel(join(ctx.dataDir, "whisper", "ggml-base.en.bin")) : undefined;
+      if (problem) print(problem);
+    }
+    if (!canHear(ctx)) {
+      parts(ctx);
+      print("");
+    }
+  }
+  const config = await choose(ctx, ask);
+  if (!config) return left(print);
+  const running = runningHey(ctx.dataDir);
+  if (!running) {
+    const yes = await ask.choose("All set. Start Hey Fry now?", [{ label: "Yes", value: true }, { label: "No", value: false }]);
+    if (!yes) {
+      print("Saved. `fry hey start` starts it.");
+      return 0;
+    }
+  } else {
+    // It reads its settings when it starts.
+    await call(running, "stop").catch(() => {});
+    for (const end = Date.now() + 10_000; runningHey(ctx.dataDir) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 100));
+  }
+  const started = await startInBackground({ ...ctx, config });
+  if (!started) return 1;
+  await call(started, "talk");
+  print("It is listening now: tell it what you want done.");
+  return 0;
+}
+
+function left(print: (line: string) => void): number {
+  print("Left setup. No setting was changed.");
+  return 1;
+}
 
 async function startInBackground(ctx: HeyContext): Promise<HeyInfo | undefined> {
   const main = process.argv[1];
@@ -206,6 +297,7 @@ async function run(ctx: HeyContext): Promise<number> {
     }
   }
   const heard = ears(ctx.live, ctx.dataDir, () => ctx.transcriber());
+  const standby = heard.standby && ctx.config.listen !== "hotkey";
   // The model loads while the rest starts.
   const loaded = heard.server?.start();
   loaded?.catch(() => {});
@@ -222,10 +314,10 @@ async function run(ctx: HeyContext): Promise<number> {
       cwd: work,
       helper,
       transcriber: heard.transcriber,
-      speaker: ctx.speaker ?? systemSpeaker(helper),
+      speaker: ctx.speaker ?? systemSpeaker(helper, { ...(ctx.config.voice ? { voice: ctx.config.voice } : {}), ...(ctx.config.pace ? { pace: ctx.config.pace } : {}) }),
       system: ctx.system ?? systemControl(),
-      standby: heard.standby,
-      openSession: () => ctx.openSession(work),
+      standby,
+      openSession: () => ctx.openSession(work, ctx.config.model),
       notify: ctx.notify,
       log,
       ...(ctx.jobsToday ? { jobsToday: ctx.jobsToday } : {}),
@@ -236,12 +328,14 @@ async function run(ctx: HeyContext): Promise<number> {
     const stopped = new Promise<void>((resolve) => (stop = resolve));
     const token = randomBytes(24).toString("hex");
     door = await heyServer(token, { talk: () => me.talk(), say: (t) => me.type(t), stop, state: () => me.state });
-    const info: HeyInfo = { pid: process.pid, port: (door.address() as AddressInfo).port, token, startedAt: Date.now(), hears: heard.transcriber.name, standby: heard.standby, names: me.names };
+    const info: HeyInfo = { pid: process.pid, port: (door.address() as AddressInfo).port, token, startedAt: Date.now(), hears: heard.transcriber.name, standby, names: me.names };
     writeFileSync(infoFile(ctx.dataDir), JSON.stringify(info), { mode: 0o600 });
     print(
-      heard.standby
+      standby
         ? `Say "Hey ${title(me.names[0]!)}". Listening with ${heard.transcriber.name}: nothing heard while it waits for its name leaves this computer. Ctrl+C stops it.`
-        : `Speech to text here is ${heard.transcriber.name}, a service on the internet, so Fry does not listen for its name. Press the hotkey or run \`fry hey talk\`, then speak. \`fry hey setup\` shows how to hear on this computer.`,
+        : heard.standby
+          ? "It listens only when you press the hotkey or run `fry hey talk`; `fry hey setup` gives it a name to wake to. Ctrl+C stops it."
+          : `Speech to text here is ${heard.transcriber.name}, a service on the internet, so Fry does not listen for its name. Press the hotkey or run \`fry hey talk\`, then speak. \`fry hey setup\` shows how to hear on this computer.`,
     );
     // Started by a click on its icon: the click meant "listen".
     if (process.env.FRY_HEY_TALK === "1") me.talk();
@@ -262,8 +356,73 @@ async function run(ctx: HeyContext): Promise<number> {
   }
 }
 
+/**
+ * `fry hey test`: what the microphone gives and what speech to text makes of it. The assistant
+ * keeps nothing of what is not for it, so when it does not wake there is nothing to look at.
+ */
+async function hearingTest(ctx: HeyContext): Promise<number> {
+  const { print } = ctx;
+  const heard = ears(ctx.live, ctx.dataDir, () => ctx.transcriber());
+  if (!heard.standby) {
+    print(`Speech to text here is ${heard.transcriber.name}, a service on the internet, so Fry does not listen for its name. \`fry hey setup\` shows how to hear on this computer.`);
+    return 1;
+  }
+  const names = (ctx.config.names ?? []).map((n) => n.trim()).filter(Boolean);
+  if (names.length === 0) names.push("fry");
+  print("Loading speech to text…");
+  let helper: HelperApi | undefined;
+  let loudest = -100;
+  let floor = 0;
+  let levels = 0;
+  let utterances = 0;
+  let woke = 0;
+  let broke: string | undefined;
+  let work: Promise<void> = Promise.resolve();
+  try {
+    await heard.server?.start();
+    helper = ctx.helper ?? (await startHelper());
+    let ended = () => {};
+    const closed = new Promise<void>((resolve) => (ended = resolve));
+    helper.onEvent((e) => {
+      if (e.event === "level") {
+        levels++;
+        loudest = Math.max(loudest, e.db);
+        floor = e.floor;
+        print(`  ${"█".repeat(Math.max(0, Math.min(30, Math.round((e.db + 80) / 2)))).padEnd(30)} ${Math.round(e.db)} dB`);
+      } else if (e.event === "listen-ended") {
+        broke = e.error ?? "the microphone closed";
+        ended();
+      } else if (e.event === "speech-end") {
+        utterances++;
+        const wav = Buffer.from(e.wav, "base64");
+        work = work.then(async () => {
+          const plain = await heard.transcriber.transcribe(wav);
+          const named = addressed(plain, names) ? plain : await hearName(heard.transcriber, wav, plain, names);
+          if (named) woke++;
+          print(`Heard: "${named ?? plain}"  ${named ? "✓ that wakes Fry" : "✗ not its name"}`);
+        }).catch((error: unknown) => print(`Speech to text failed: ${error instanceof Error ? error.message : String(error)}`));
+      }
+    });
+    const { microphone } = await helper.listen({ source: ctx.live?.voice?.source ?? "default", levelMs: 1000 });
+    print(`${microphone ? `Microphone: ${microphone}\n` : ""}Say "Hey ${title(names[0]!)}, what time is it?" a few times, for 20 seconds. What is heard shows here only, and is not kept.`);
+    await Promise.race([closed, ctx.until ?? new Promise((r) => setTimeout(r, 20_000))]);
+    await helper.unlisten().catch(() => {});
+    await work;
+  } finally {
+    await helper?.stop();
+    heard.server?.stop();
+  }
+  const settings = process.platform === "darwin" ? "System Settings › Sound › Input" : "the sound settings";
+  if (broke && utterances === 0) print(`\nThe microphone stopped: ${broke}`);
+  else if (woke > 0) print(`\nFry hears its name (${woke} of ${utterances}). If the assistant still does not wake, restart it: \`fry hey stop\`, then \`fry hey start\`.`);
+  else if (utterances > 0) print("\nFry hears you, but not its name. Speak a little slower and closer, or give it another name with `fry hey setup`: \"Hey Computer\" is understood most surely.");
+  else if (levels > 0 && loudest <= -80) print(`\nThe microphone gives only silence. Choose another one in ${settings}, and check that the app that runs Fry may use the microphone.`);
+  else print(`\nNo speech stood out${levels > 0 ? ` (loudest ${Math.round(loudest)} dB, the room ${Math.round(floor)} dB)` : ""}. Turn the input volume up in ${settings}, and check that it shows the microphone you speak into.`);
+  return woke > 0 ? 0 : 1;
+}
+
 /** What is here and what is missing, with the command that adds it. Nothing is downloaded. */
-function setup(ctx: HeyContext): number {
+function parts(ctx: HeyContext): number {
   const { program, model } = findWhisper(ctx.live?.voice?.stt, ctx.dataDir);
   const folder = join(ctx.dataDir, "whisper");
   const lines = [`Speech server: ${program ?? "missing"}`, `Speech model:  ${model ?? "missing"}`];
@@ -279,7 +438,7 @@ function setup(ctx: HeyContext): number {
   if (!model) {
     const file = join(folder, "ggml-base.en.bin");
     lines.push("", "Download its English model (148 MB; ggml-base.bin knows other languages):");
-    lines.push(process.platform === "win32" ? `  curl.exe -L --create-dirs -o "${file}" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin` : `  curl -L --create-dirs -o "${file}" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin`);
+    lines.push(process.platform === "win32" ? `  curl.exe -L --create-dirs -o "${file}" ${MODEL_URL}` : `  curl -L --create-dirs -o "${file}" ${MODEL_URL}`);
   }
   if (program && model) lines.push("", existsSync(infoFile(ctx.dataDir)) ? "Ready." : "Ready: `fry hey` starts it.");
   ctx.print(lines.join("\n"));

@@ -7,6 +7,8 @@ import { cleanLine, plural } from "./tools.js";
 export interface ApprovalAnswer {
   decision: "allow-once" | "allow-session" | "deny";
   feedback?: string;
+  /** Run this command instead. */
+  command?: string;
 }
 
 export interface ApprovalPanelOptions {
@@ -34,7 +36,9 @@ export class ApprovalPanel implements Component, Focusable {
   private request?: PermissionRequest;
   private position = { index: 1, total: 1 };
   private selected = 0;
-  private mode: "choose" | "feedback" = "choose";
+  private mode: "choose" | "feedback" | "command" = "choose";
+  /** Allow every waiting request that is not a review gate. */
+  onAllowAll?: () => void;
   private decided = false;
   private shownAt = 0;
   private isFocused = false;
@@ -51,6 +55,10 @@ export class ApprovalPanel implements Component, Focusable {
     this.input = new Input({ prompt: "", placeholder: "what should Fry do instead?", placeholderStyle: (s) => theme.fg("faint", s) });
     this.input.onSubmit = (value) => {
       const feedback = value.trim();
+      if (this.mode === "command") {
+        if (feedback) this.decide({ decision: "allow-once", ...(feedback === this.command() ? {} : { command: feedback }) });
+        return;
+      }
       this.decide({ decision: "deny", ...(feedback ? { feedback } : {}) });
     };
     this.input.onEscape = () => this.leaveFeedback();
@@ -62,7 +70,7 @@ export class ApprovalPanel implements Component, Focusable {
 
   set focused(value: boolean) {
     this.isFocused = value;
-    this.input.focused = value && this.mode === "feedback";
+    this.input.focused = value && this.mode !== "choose";
   }
 
   /** The request on screen. */
@@ -73,6 +81,13 @@ export class ApprovalPanel implements Component, Focusable {
   /** Whether the feedback input is open. */
   get typingFeedback(): boolean {
     return this.mode === "feedback";
+  }
+
+  /** The command being approved, when it is one line that can be changed here. */
+  private command(): string | undefined {
+    const r = this.request;
+    if (!r || r.tool !== "bash" || r.agent || r.gate || !r.title.startsWith("$ ") || r.title.includes("\n")) return undefined;
+    return r.title.slice(2).replace(/ {2}\(outside the sandbox\)$/, "");
   }
 
   /** Show a request. Showing the same request again only updates the "1 of N" count. */
@@ -95,7 +110,7 @@ export class ApprovalPanel implements Component, Focusable {
 
   handleInput(data: string): void {
     if (!this.request || this.decided) return;
-    if (this.mode === "feedback") {
+    if (this.mode !== "choose") {
       if (matchesKey(data, Key.escape)) this.leaveFeedback();
       else this.input.handleInput(data);
       return;
@@ -121,17 +136,24 @@ export class ApprovalPanel implements Component, Focusable {
       if (!this.armed()) return;
       const choice = choices[this.selected]!.value;
       if (choice === "feedback") this.setMode("feedback");
+      else if (choice === "all") this.onAllowAll?.();
+      else if (choice === "command") {
+        this.input.setValue(this.command() ?? "");
+        this.setMode("command");
+      }
       else this.decide({ decision: choice });
     }
   }
 
   /** The answers offered. A review gate (Phase 8) is allowed one action at a time, never for the session. */
-  private choices(): { label: string; value: "allow-once" | "allow-session" | "feedback" }[] {
+  private choices(): { label: string; value: "allow-once" | "allow-session" | "feedback" | "all" | "command" }[] {
     const r = this.request!;
     return [
       { label: "Yes", value: "allow-once" },
       ...(r.gate ? [] : [{ label: `Yes, and allow "${r.suggestedRule}" for this session`, value: "allow-session" as const }]),
       { label: "No, and tell Fry what to do instead", value: "feedback" },
+      ...(this.command() ? [{ label: "Change the command, then run it", value: "command" as const }] : []),
+      ...(this.position.total > 1 && !r.gate ? [{ label: `Yes to all ${this.position.total} that wait`, value: "all" as const }] : []),
     ];
   }
 
@@ -165,6 +187,7 @@ export class ApprovalPanel implements Component, Focusable {
     }
 
     lines.push(row(""));
+    if (r.undo) for (const l of wrapTextWithAnsi(r.undo, inner)) lines.push(row(t.fg("muted", l)));
     if (r.gate) lines.push(row(t.fg("warning", `Fry always asks: ${cleanLine(r.gate)}`)));
     const options = this.choices().map((c) => c.label);
     options.forEach((label, i) => {
@@ -172,13 +195,13 @@ export class ApprovalPanel implements Component, Focusable {
       const text = `${i + 1}. ${label}`;
       lines.push(row(chosen ? `${t.fg("accent", "›", { bold: true })} ${t.fg("gold", text, { bold: true })}` : `  ${t.fg("text", text)}`));
     });
-    if (this.mode === "feedback") {
+    if (this.mode !== "choose") {
       const prefix = `    ${t.fg("accent", "↳")} `;
       const field = this.input.render(Math.max(inner - visibleWidth(prefix), 4))[0] ?? "";
       lines.push(row(prefix + field));
     }
     lines.push(row(""));
-    const hint = this.mode === "feedback" ? "enter send · esc back" : "↑↓ choose · enter confirm · esc deny";
+    const hint = this.mode === "feedback" ? "enter send · esc back" : this.mode === "command" ? "enter run this · esc back" : "↑↓ choose · enter confirm · esc deny";
     lines.push(row(t.fg("faint", hint)));
     lines.push(border(`╰${"─".repeat(w - 2)}╯`));
     return lines;
@@ -198,9 +221,9 @@ export class ApprovalPanel implements Component, Focusable {
     this.setMode("choose");
   }
 
-  private setMode(mode: "choose" | "feedback"): void {
+  private setMode(mode: "choose" | "feedback" | "command"): void {
     this.mode = mode;
-    this.input.focused = this.isFocused && mode === "feedback";
+    this.input.focused = this.isFocused && mode !== "choose";
   }
 
   private decide(answer: ApprovalAnswer): void {

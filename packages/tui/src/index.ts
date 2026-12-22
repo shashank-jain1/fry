@@ -13,5 +13,5 @@ export { TodoPanel, todoLine } from "./todos.js";
 export { renderDiff, ToolCardView, type ToolResultInfo } from "./tools.js";
 export { renderTranscript, TranscriptBuilder, type TranscriptOptions, viewsForEvents } from "./transcript.js";
 export { ProcessTerminal, type Terminal } from "@earendil-works/pi-tui";
-export { COMMANDS, INIT_PROMPT, readAttachment, withAttachments } from "./shared.js";
+export { COMMANDS, INIT_PROMPT, pauseWork, readAttachment, typedText, withAttachments } from "./shared.js";
 export { CONTEXT_COMMANDS, type CommandOutput, runContextCommand } from "./context-commands.js";

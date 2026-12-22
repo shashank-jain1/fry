@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventLog, Session } from "@fry/core";
-import { type HelperApi, LiveController, startHelper } from "@fry/live";
+import { addressed, type HelperApi, hearName, LiveController, startHelper } from "@fry/live";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
 import { buildForm, sayToFile } from "../../live/test/fixtures/windows/form.js";
@@ -75,10 +75,10 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
     // What was heard, for the log: this speech is made up.
     ears = {
       ...server,
-      transcribe: async (wav2, signal) => {
+      transcribe: async (wav2, signal, hint) => {
         const t = performance.now();
-        const heard = await server.transcribe(wav2, signal).catch((e: unknown) => `(${String(e)})`);
-        console.log(`heard in ${Math.round(performance.now() - t)} ms, ${((wav2.length - 44) / 32_000).toFixed(1)} s of sound: ${heard}`);
+        const heard = await server.transcribe(wav2, signal, hint).catch((e: unknown) => `(${String(e)})`);
+        console.log(`heard in ${Math.round(performance.now() - t)} ms, ${((wav2.length - 44) / 32_000).toFixed(1)} s of sound${hint ? ", told the name" : ""}: ${heard}`);
         return heard;
       },
     };
@@ -99,6 +99,23 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
     form?.kill();
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it.skipIf(!mac)("knows its name from many voices", async () => {
+    const list = execFileSync("say", ["-v", "?"], { encoding: "utf8" });
+    const voices = [...list.matchAll(/^(.+?)\s{2,}(en_\w+)\s/gm)].map((m) => ({ voice: m[1]!, lang: m[2]! })).filter((v) => /^(Samantha|Daniel|Karen|Moira|Rishi|Tessa|Veena|Fred|Alex)\b/.test(v.voice)).slice(0, 8);
+    let woke = 0;
+    for (const { voice, lang } of voices) {
+      const file = join(dir, "name.wav");
+      execFileSync("say", ["-v", voice, "-o", file, `--data-format=LEI16@${RATE}`, "Hey Fry, what time is it?"]);
+      const wav = readFileSync(file);
+      const plain = await ears.transcribe(wav);
+      const named = addressed(plain, ["fry"]) ? plain : await hearName(ears, wav, plain, ["fry"]);
+      if (named) woke++;
+      console.log(`${voice} (${lang}): ${named ? "woke" : "did not wake"}`);
+    }
+    expect(voices.length).toBeGreaterThan(0);
+    expect(woke / voices.length).toBeGreaterThanOrEqual(0.7);
+  }, 60_000);
 
   it("sleeps through talk, wakes on its name, shows the orb, and asks before it sends", async () => {
     const { wav, ends } = speech(dir, PHRASES, 25);

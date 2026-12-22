@@ -40,12 +40,12 @@ export interface HelperApi {
   /** Whether takeover can be noticed on this desktop. */
   takeover(): Promise<{ available: boolean }>;
   /** Start listening (§14.3): the default microphone, or `file:<wav>` played in real time. */
-  listen(opts: ListenOptions): Promise<{ ok: boolean }>;
+  listen(opts: ListenOptions): Promise<{ ok: boolean; microphone?: string }>;
   unlisten(): Promise<{ ok: boolean }>;
   /** Drop audio while Fry speaks. */
   mute(on: boolean): Promise<{ ok: boolean }>;
   /** Windows: read text aloud; answers when it has been said or was hushed. */
-  say?(text: string): Promise<{ ok: boolean }>;
+  say?(text: string, how?: { voice?: string; rate?: number }): Promise<{ ok: boolean }>;
   hush?(): Promise<{ ok: boolean }>;
   openApp(name: string): Promise<{ ok: boolean; desktopId: string; name: string }>;
   startInput(restoreToken?: string): Promise<{ restoreToken?: string }>;
@@ -86,6 +86,8 @@ export interface ListenOptions {
   /** Also send the first this many ms of each utterance as soon as they are in (Phase 10 §4). */
   partialMs?: number;
   likelihood?: "very-low" | "low" | "moderate" | "high";
+  /** Say how loud it is this often, in ms, where the driver can (macOS). */
+  levelMs?: number;
 }
 
 export interface AppInfo {
@@ -119,6 +121,8 @@ export type HelperEvent =
   /** The start of an utterance that is still going on, when `partialMs` was asked for. */
   | { event: "speech-partial"; ms: number; wav: string }
   | { event: "speech-dropped"; ms: number }
+  /** The loudest moment since the last one, and the room's own noise, in dB. */
+  | { event: "level"; db: number; floor: number }
   | { event: "listen-ended"; error?: string };
 
 /** A failure the helper reported in words. */
@@ -230,7 +234,7 @@ export function connectHelper(child: ChildProcess): Promise<HelperApi> {
     listen: (opts) => call("listen", { ...opts }),
     unlisten: () => call("unlisten"),
     mute: (on) => call("mute", { on }),
-    say: (text) => call("say", { text }, 120_000),
+    say: (text, how = {}) => call("say", { text, ...how }, 120_000),
     hush: () => call("hush"),
     act: (req) => call("act", { ...req }),
     keys: (req) => call("keys", { ...req }),

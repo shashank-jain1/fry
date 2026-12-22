@@ -60,8 +60,9 @@ On a narrow window or a phone, the session list and the side panel become drawer
 - **`/`** shows the commands, as in the terminal. Every terminal command works here: `/model`, `/mode`, `/usage`, `/rewind`, `/memory`, `/workflow <name>`, `/delegate`, `/review` and the rest, plus your own commands and skills.
 - **`!command`** runs a shell command yourself, and **`@path`** attaches a file.
 - **↑ and ↓** go through what you sent before.
-- **Esc** stops Fry. Work so far is kept.
-- Typing while Fry works queues the message for its next step.
+- **Esc** stops Fry. Work so far is kept, and messages it had not read come back into the box.
+- A message you send while Fry works waits above the box until its next step. **Edit** takes it back, **Send now** makes Fry read it at once. `/next`, `/btw`, `/status` and `/pause` work [as in the terminal](getting-started.md#talking-to-fry-while-it-works).
+- Fry's questions and plans show as a card with buttons and a box for your own answer. Something it assumed shows with a button for each other choice.
 
 ### Keys
 
@@ -75,7 +76,7 @@ On a narrow window or a phone, the session list and the side panel become drawer
 
 ### Approvals
 
-When Fry asks before a tool runs, a card shows what it wants to do (the command, or the edit as a diff) with **Allow**, **Allow for this session** (the rule it adds is shown), **Deny** and **Deny and say why**. The keys y, a, n and f answer it. If the window is in the background, the browser shows a notification. It asks to allow notifications the first time you click in the window.
+When Fry asks before a tool runs, a card shows what it wants to do (the command, or the edit as a diff) with **Allow**, **Allow for this session** (the rule it adds is shown), **Deny** and **Deny and say why**. The keys y, a, n and f answer it. **Change it** (e) lets you edit a command before it runs. The card also says whether `/undo` can bring the change back. If the window is in the background, the browser shows a notification. It asks to allow notifications the first time you click in the window.
 
 ### Themes
 
@@ -117,7 +118,7 @@ The Fry extension adds a Fry view to VS Code's side bar. It runs `fry acp` in th
 
 ```bash
 node scripts/package-vscode.mjs
-code --install-extension dist-release/fry-vscode-0.2.1.vsix
+code --install-extension dist-release/fry-vscode-0.3.0.vsix
 ```
 
 **Using it.** Click Fry in the activity bar.

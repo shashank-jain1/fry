@@ -11,7 +11,15 @@ export type LoggedEventData =
   | ContextEventData
   /** Volatile environment facts, sent to the model as a user-role note only when they change. */
   | { type: "context.snapshot"; values: Record<string, string> }
-  | { type: "user.message"; text: string }
+  /** `steer`: sent while the model was working and delivered in the middle of its turn. */
+  | { type: "user.message"; text: string; steer?: boolean }
+  // ── Phase 11: messages sent while Fry works ──
+  /** A message waits: for the next step of this turn, or for the next turn. */
+  /** A side question (`/btw`): kept for the record and its cost, never part of the conversation. */
+  | { type: "aside.answered"; question: string; answer: string; model: string; usage: Usage; durationMs: number }
+  | { type: "inbox.added"; id: string; text: string; when: "steer" | "next" }
+  /** It no longer waits: the model got it, it went back to the user, or it moved to the session this one goes on in. */
+  | { type: "inbox.removed"; id: string; reason: "delivered" | "returned" | "moved" }
   | {
       type: "assistant.message";
       model: string;
@@ -159,6 +167,11 @@ export type TransientEvent =
   | { type: "tool.progress"; sessionId: string; callId: string; text: string }
   | { type: "permission.requested"; sessionId: string; request: PermissionRequest }
   | { type: "permission.resolved"; sessionId: string; callId: string }
+  /** The model, or an MCP server, asks the user something. Answer with Session.answer. */
+  | { type: "question.asked"; sessionId: string; request: import("./tools/ask-user.js").QuestionRequest }
+  | { type: "question.closed"; sessionId: string; id: string }
+  /** The model went on with this; the user can object with Session.object. */
+  | { type: "assumption.made"; sessionId: string; assumption: import("./tools/ask-user.js").Assumption }
   /** The session continues under a new id after a handoff, or went back. */
   | { type: "session.switched"; sessionId: string; from: string; to: string }
   /** Fry is summarising or handing off; shown in the working indicator. */
@@ -187,6 +200,8 @@ export interface PermissionRequest {
   detail?: string;
   /** The rule "allow for this session" would add, e.g. "bash(pnpm test*)". */
   suggestedRule: string;
+  /** Whether it can be taken back afterwards; worked out by Fry, never by the model. */
+  undo?: string;
   /** Auto mode: why the guardian passed this to the user. */
   review?: string;
   /** A review gate (Phase 8 §10): why Fry asks whatever the mode. Answered one action at a time. */
