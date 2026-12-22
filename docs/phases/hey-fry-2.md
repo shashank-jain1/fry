@@ -1,6 +1,6 @@
 # Hey Fry 2: quiet, interruptible, and it learns
 
-**Status:** built, 22 Dec 2026; not released. The Mac and Windows drivers are written but not yet compiled, and Gemini Live has only been tested against a stand-in (§9).
+**Status:** built, 22 Dec 2026, released in 0.4.0. Gemini Live has only been tested against a stand-in (§9).
 
 **Why:** the user tried 0.3.0 on their Mac.
 
@@ -117,10 +117,14 @@ GNOME: the overlay is version 4 and must be installed again for Escape.
 
 ## 9. Tested, and not
 
-**Tested:** the behaviour above with a stand-in for the driver, the model and Google; the echo guard with recorded voices in simulated rooms; streaming and playing on the Linux driver, without sound.
+**Tested**
+- The behaviour above, with a stand-in for the driver, the model and Google.
+- The echo guard, with recorded voices in simulated rooms.
+- On GitHub's Macs and Windows machines, with the real drivers: Escape while the light is on, and not while Fry presses it or sleeps; the microphone stream; the whole way from "Hey Fry" to a sent form with recorded speech, where the order is carried out without a word.
+- Playing sound piece by piece and stopping it: on a Mac, and on Linux without sound.
 
-**Not tested:**
-- The Mac and Windows drivers: they compile only on those systems.
-- Escape on a real desktop, on any system.
+**Not tested**
+- Playing sound on Windows: GitHub's Windows machines have no speakers.
+- Escape on GNOME.
 - Gemini Live with a real key. The messages follow Google's reference; how often it speaks when it should not, only use will show.
 - A person speaking over Fry in a real room.

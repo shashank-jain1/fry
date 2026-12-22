@@ -13,7 +13,9 @@ const dirs: string[] = [];
 const closers: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const c of closers.splice(0)) await c();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  for (const d of dirs.splice(0))
+    // On Windows a folder stays for a moment after a program that ran in it was stopped.
+    rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 export const folder = () => {
   const d = mkdtempSync(join(tmpdir(), "fry-hey-"));

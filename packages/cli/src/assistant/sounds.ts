@@ -22,12 +22,26 @@ function distance(a: string, b: string): number {
 
 const near = (a: string, b: string) => (a === b ? 1 : 1 - distance(a, b) / Math.max(a.length, b.length, 1));
 
+/** The same words come again and again: the task list is compared with every sentence. */
+const known = new Map<string, { letters: string; sound: string }>();
+
+function parts(text: string): { letters: string; sound: string } {
+  let p = known.get(text);
+  if (!p) {
+    const words = normalizeSpeech(text).split(" ");
+    p = { letters: words.join(""), sound: words.map(soundOf).join("") };
+    if (known.size > 4000) known.clear();
+    known.set(text, p);
+  }
+  return p;
+}
+
 /** 0 to 1: the better of how the two are written and how they sound, with the sound counting most. */
 export function alike(a: string, b: string): number {
-  const [x, y] = [a, b].map((s) => normalizeSpeech(s).replace(/ /g, ""));
+  const { letters: x, sound: p } = parts(a);
+  const { letters: y, sound: q } = parts(b);
   if (!x || !y) return 0;
   if (x === y) return 1;
-  const [p, q] = [normalizeSpeech(a).split(" ").map(soundOf).join(""), normalizeSpeech(b).split(" ").map(soundOf).join("")];
   const written = near(x, y);
   // A sound of one letter fits too much.
   const sound = Math.min(p.length, q.length) < 2 ? written : near(p, q);

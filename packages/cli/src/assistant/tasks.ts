@@ -122,7 +122,10 @@ export function findTask(text: string, platform: NodeJS.Platform = process.platf
     said = said.replace(FILLER, "").trim();
   }
   if (!said || said.split(" ").length > 9) return undefined;
-  const scored = TASKS.filter((t) => howTo(t.id, platform)).map((task) => ({ task, score: Math.max(...task.say.map((w) => fits(said, w))) })).sort((a, b) => b.score - a.score);
+  const here = TASKS.filter((t) => howTo(t.id, platform));
+  const exactly = here.find((t) => t.say.includes(said));
+  if (exactly) return exactly;
+  const scored = here.map((task) => ({ task, score: Math.max(...task.say.map((w) => fits(said, w))) })).sort((a, b) => b.score - a.score);
   const [first, second] = scored;
   if (!first || first.score < least) return undefined;
   return first.score === 1 || first.score - (second?.score ?? 0) > 0.04 ? first.task : undefined;
