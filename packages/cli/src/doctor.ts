@@ -188,11 +188,13 @@ export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
   } else if (exec?.backend === "ssh" && exec.ssh?.host) {
     const ssh = await run("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", exec.ssh.host, "true"], 15_000);
     const rsync = await run("rsync", ["--version"], 5000);
+    // The rsync that comes with macOS cannot read the filter rules Fry uses.
+    const apples = /openrsync/i.test(rsync.out);
     add({
       area: "Exec: SSH",
-      status: ssh.code === 0 && rsync.code === 0 ? "ok" : "fail",
-      detail: ssh.code === 0 ? `${exec.ssh.host} reachable${rsync.code === 0 ? "" : "; rsync missing locally"}` : `${exec.ssh.host}: ${ssh.out.split("\n").at(-1) || "not reachable"}`,
-      ...(ssh.code === 0 && rsync.code === 0 ? {} : { fix: "Check `ssh <host>` works without a password prompt (keys and known_hosts are yours to set up), and that rsync is installed on both ends." }),
+      status: ssh.code === 0 && rsync.code === 0 ? (apples ? "warn" : "ok") : "fail",
+      detail: ssh.code === 0 ? `${exec.ssh.host} reachable${rsync.code === 0 ? "" : "; rsync missing locally"}${apples ? "; the rsync that comes with macOS cannot bring changes back" : ""}` : `${exec.ssh.host}: ${ssh.out.split("\n").at(-1) || "not reachable"}`,
+      ...(ssh.code === 0 && rsync.code === 0 ? (apples ? { fix: "brew install rsync" } : {}) : { fix: "Check `ssh <host>` works without a password prompt (keys and known_hosts are yours to set up), and that rsync is installed on both ends." }),
     });
   }
 

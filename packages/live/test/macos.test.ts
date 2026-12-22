@@ -1,9 +1,11 @@
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { LiveController } from "../src/controller.js";
+import { startLive } from "../src/live.js";
+import { macHelper } from "../src/macos.js";
 import { type HelperApi, type HelperEvent, startHelper } from "../src/helper.js";
 import type { RawNode } from "../src/tree.js";
 
@@ -62,7 +64,7 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
   afterAll(async () => {
     await helper?.stop();
     form?.kill();
-    for (const name of others) execFileSync("pkill", ["-x", name], { stdio: "ignore" });
+    for (const name of others) spawnSync("pkill", ["-x", name]);
     console.log("macOS driver timings (ms):", JSON.stringify(times));
   });
 
@@ -268,6 +270,53 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     expect(res.ok).toBe(true);
     expect((await live.look("Calculator")).text.replace(/[\u200e\u200f]/g, "")).toMatch(/"42"/);
   }, 90_000);
+
+  it.each(["Safari", "Google Chrome"])("fills in a web form in %s, and the page hears it", async (browser) => {
+    if (!existsSync(`/Applications/${browser}.app`)) return console.warn(`${browser} is not on this Mac`);
+    others.push(browser);
+    const page = join(import.meta.dirname, "fixtures/form.html");
+    execFileSync("open", ["-a", browser, page, ...(browser === "Safari" ? [] : ["--args", "--no-first-run", "--no-default-browser-check"])]);
+    await waitFor(async () => (await helper.apps()).some((a) => a.name === browser && a.windows.some((w) => w.title.includes("Fry web form"))), `the page in ${browser}`, 25_000);
+    const live = new LiveController(helper, { apps: [browser], working: () => false });
+    await live.init();
+    const look = await timed(`first look ${browser}`, () => live.look(browser));
+    console.log(look.text.split("\n").slice(0, 60).join("\n"));
+    const ref = (text: string) => new RegExp(`(e\\d+) ${text}`).exec(look.text)?.[1] ?? "none";
+    const res = await timed(`batch ${browser}`, () =>
+      live.act(browser, [
+        { do: "set", ref: ref('text "City"'), text: "Porto" },
+        { do: "set", ref: ref('text "Note"'), text: "two\nlines" },
+        { do: "toggle", ref: ref('check box "Fast delivery"'), on: true },
+        { do: "click", ref: ref('button "Save"'), expect: { appears: { name: "Saved: Porto fast=true" } } },
+      ]),
+    );
+    console.log(res.text);
+    expect(res.text).toContain("Done 4 of 4");
+    expect(look.text).toContain('"Secret" [password field]');
+  }, 60_000);
+
+  it("starts the way /live does", async () => {
+    const live = await startLive({ dataDir: mkdtempSync(join(tmpdir(), "fry-live-")), apps: ["form"], imagesAllowed: () => true });
+    try {
+      expect(live).toMatchObject({ overlay: true, takeover: true });
+      expect(live.prompt).toContain("This is a Mac");
+      const look = await live.controller.look("form", { pixels: true });
+      expect(look.image?.width).toBeGreaterThan(300);
+      await expect(live.controller.look("Finder")).rejects.toThrow(/not allowed/);
+    } finally {
+      await live.close();
+    }
+  });
+
+  it("compiles the driver once in a git checkout", async () => {
+    const env = { ...process.env, XDG_DATA_HOME: mkdtempSync(join(tmpdir(), "fry-build-")) };
+    delete env.FRY_LIVE_HELPER;
+    let builds = 0;
+    const path = await timed("compile", () => macHelper({ env, onBuild: () => builds++ }));
+    expect(existsSync(path)).toBe(true);
+    expect(await macHelper({ env, onBuild: () => builds++ })).toBe(path);
+    expect(builds).toBe(1);
+  }, 200_000);
 
   it("hears speech in a recording and leaves silence alone", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fry-say-"));

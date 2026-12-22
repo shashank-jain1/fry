@@ -259,7 +259,8 @@ export class SshBackend implements ExecBackend {
     const source = `${this.host}:${this.remoteDir}/`;
     const copy = await runCommand(this.rsync, ["-az", "--update", "--safe-links", ...this.filters(), "-e", this.rsyncShell(), source, `${this.workspace}/`], { timeoutMs: 30 * 60_000 });
     if (copy.code !== 0) {
-      notes.push(`Could not copy changes back from ${this.host}: ${copy.stderr.trim() || `rsync exit code ${copy.code}`}`);
+      const apples = /openrsync/i.test((await runCommand(this.rsync, ["--version"], { timeoutMs: 5000 })).stdout);
+      notes.push(`Could not copy changes back from ${this.host}: ${copy.stderr.trim() || `rsync exit code ${copy.code}`}${apples ? "\nThis is the rsync that comes with macOS, which cannot read all of Fry's filter rules. Install the usual one: brew install rsync" : ""}`);
       return notes;
     }
     const dry = await runCommand(this.rsync, ["-an", "--delete", "--out-format=%i %n", ...this.filters(), "-e", this.rsyncShell(), source, `${this.workspace}/`], {

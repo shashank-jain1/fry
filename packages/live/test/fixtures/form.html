@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fry web form</title>
+<label>City <input id="city"></label>
+<label><input type="checkbox" id="fast"> Fast delivery</label>
+<label>Note <textarea id="note"></textarea></label>
+<label>Secret <input type="password"></label>
+<button id="save">Save</button>
+<p id="heard">Nothing heard</p>
+<p id="saved">Nothing saved</p>
+<script>
+  // As a web app does: it knows only what the input event told it.
+  let city = "";
+  document.querySelector("#city").addEventListener("input", (e) => {
+    city = e.target.value;
+    document.querySelector("#heard").textContent = "Heard: " + city;
+  });
+  document.querySelector("#save").onclick = () => {
+    document.querySelector("#saved").textContent = `Saved: ${city} fast=${document.querySelector("#fast").checked}`;
+  };
+</script>

@@ -2,29 +2,42 @@
 
 ## Install
 
-Fry needs **Node.js 24.11 or newer** (it uses Node's built-in SQLite). Check with `node --version`; if it is older, install a current Node from [nodejs.org](https://nodejs.org) or with nvm, fnm or your package manager.
+One command, on **macOS** (13.5 or later, Apple silicon or Intel) and **Linux** (x64 or arm64). On Windows, use it inside [WSL](https://learn.microsoft.com/windows/wsl/install).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh
 ```
 
+Then open a new terminal and run `fry`. Nothing is needed beforehand, and nothing uses sudo.
+
 What the installer does:
 
-- downloads the latest release tarball and `SHA256SUMS` from GitHub and refuses to install if the checksum does not match;
-- unpacks it to `~/.local/share/fry/app/<version>` and points `~/.local/share/fry/app/current` at it;
-- links `~/.local/bin/fry`, and tells you if that folder is not on your `PATH`.
+- downloads the latest release and its `SHA256SUMS` from GitHub, and refuses to install if they do not match;
+- uses your Node.js if it is 24.11 or newer. Otherwise it downloads the official one from nodejs.org, checks it the same way, and keeps it in Fry's own folder. Your system's Node.js is not touched, and a project that pins an older one does not get in Fry's way;
+- unpacks to `~/.local/share/fry/app/<version>` and writes the command `~/.local/bin/fry`;
+- if that folder is not on your `PATH`, adds one marked line to your shell's settings (`.zshrc`, `.bashrc`, `.profile` or fish's), and says so.
 
-Settings for the installer, as environment variables:
+To remove Fry again, keeping your settings and sessions:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh -s -- --uninstall
+```
+
+Settings for the installer go before `sh`, as in `curl … | FRY_VERSION=0.1.0 sh`:
 
 | Variable | Effect |
 |---|---|
 | `FRY_VERSION=0.1.0` | Install that version instead of the latest |
 | `FRY_PREFIX=/opt/fry` | Install under another folder (`$FRY_PREFIX/share/fry/app`, `$FRY_PREFIX/bin/fry`) |
-| `FRY_TARBALL=./fry-0.1.0.tar.gz` | Install from a file you already have (offline); its `SHA256SUMS` is used if it sits next to it |
+| `FRY_NO_MODIFY_PATH=1` | Leave your shell's settings alone; the installer prints the line to add |
+| `FRY_NODE=own` | Use Fry's own Node.js even if yours is new enough |
+| `FRY_TARBALL=./fry-0.1.0.tar.gz` | Install from a file you already have; its `SHA256SUMS` is used if it sits next to it |
 
 To update later: `fry update` (see [Updating](#updating)).
 
 ### From source
+
+This needs Node.js 24.11 or newer and pnpm.
 
 ```bash
 git clone https://github.com/shashank-jain1/fry && cd fry

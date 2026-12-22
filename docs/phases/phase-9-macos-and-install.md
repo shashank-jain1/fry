@@ -34,13 +34,13 @@ Every accessibility read is a message to the app, answered on its main thread. T
 - **Elements are kept.** The driver keeps the element behind each path from the last read, so an action does not walk the tree again.
 - **Apps are listed in parallel**, with a short time limit each, so one hung app does not hold up the rest.
 - **Presses do not wait for modal windows.** A press that opens a dialog or menu does not return until it closes. The driver waits 250 ms and then says the press was delivered.
-- **Settling follows the app.** `AXObserver` notifications give the quiet time. An app that says nothing gets a short wait, then one round trip to its main thread.
+- **Settling follows the app.** `AXObserver` notifications give the quiet time (70 ms). Then, and also for an app that says nothing, one round trip to its main thread: a busy app is silent too. A chosen menu item is waited for until its menu has closed.
 - **Typing goes in chunks** of up to 20 characters per event, not a key press for each letter.
 
 ## 4. Accurate
 
 - **The element is checked before each action.** Its role and name are read again and must match what the model saw. An app that rebuilt its window is read again, and the element is used only if the same place, or exactly one place, matches. Otherwise the action fails with "Look again".
-- **Results are read back.** `set` reads the field after writing and tries a second and a third way if the text is not there. `toggle` and `select` check that the state changed.
+- **Results are read back.** `set` replaces the text through the cursor, as typing does, then with real keys, and writes the value directly only when neither works. In a web page it is the other way round. SwiftUI fields showed why: a value written directly appears on the screen and the app never hears of it. The field is read back each time. `toggle` and `select` check that the state changed.
 - **Clicks by position are the last resort**, used when an element has no press action. The app is brought forward, and the driver asks macOS which element is at that point. If it is not the target, or something covers it, there is no click.
 - **Keys go to the right app.** The app is made frontmost before keys are sent, and nothing is sent if that fails. Shortcuts follow the user's keyboard layout.
 - **Unnamed fields get their label.** A text field without a name takes the text beside or above it, as a person would read it.
@@ -80,18 +80,44 @@ curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh 
 - **Node is not a prerequisite.** Without Node 24.11 or later, the installer downloads the official build from nodejs.org, checks it against the published checksum, and keeps it in Fry's own folder. The system's Node is not touched.
 - **`fry` is a small launcher**, not a link to a script that runs whatever `node` comes first: a project pinned to an older Node does not break it.
 - **PATH.** The installer adds one marked line to the user's shell settings (zsh, bash or fish) when needed, says so, and prints the line to use at once. `FRY_NO_MODIFY_PATH=1` leaves the files alone.
-- **Uninstall** is one command too, and keeps settings and sessions unless asked.
+- **Uninstall** is one command too, and keeps settings and sessions.
 - **Systems.** macOS 13.5+ on Apple silicon and Intel; Linux with glibc on x64 and arm64; Windows through WSL. Anything else gets a clear message.
 
-It works for others only once the repository is public and has a release (§9).
+It works for others only once the repository is public and has a release (§10).
 
 ## 8. Checks
 
 - **Here (Linux):** the TypeScript side against the in-memory helper with macOS answers; the installer against local files, with and without Node.
-- **On a hosted Mac:** the driver compiles for both processors; an AppKit and a SwiftUI test app are filled in and sent; stale elements, covered elements, password fields, takeover, the keyboard layout, marks and approvals; TextEdit, Calculator, Finder and System Settings are read and timed; the installer runs on a Mac without Node.
+- **On a hosted Mac:** the driver compiles for both processors; an AppKit and a SwiftUI test app are filled in and sent; stale elements, covered elements, password fields, takeover, the keyboard layout, marks and approvals; TextEdit, Calculator, Finder and System Settings are read and timed; Fry's own test suite; the installer runs on a Mac without Node.
 - **By hand, on a real Mac:** permissions from a normal terminal, the microphone, a second screen, and a real model on real work.
 
-## 9. Publishing
+## 9. Results
+
+On a GitHub-hosted Apple silicon Mac (macOS 15), through the whole driver and controller:
+
+| What | Time |
+|---|---|
+| Read a window with 60 controls and a 10,000-row table | 60–100 ms |
+| Read Calculator / TextEdit / Finder / System Settings | 54 / 24 / 53 / 317 ms |
+| Write a text field, checked | 28 ms |
+| Press a button (macOS animates it for 100 ms) | 102 ms |
+| Press one that opens a dialog | 263 ms |
+| Type 60 characters with real keys | 82 ms |
+| Picture of the screen | 126 ms |
+| Four checked steps with marks shown | 1.0 s |
+| 7 × 6 in Calculator, four presses, no marks | 0.5 s |
+
+The one-line install takes about 4 s there, Node.js included, and passes on Apple silicon, Intel, and Linux x64 and arm64.
+
+Found on the way:
+- The release tarball had ripgrep for Linux x64 only, so Fry's search would not have worked on any other system. It now has all four, and packaging fails without them.
+- `main`'s CI had failed since Phase 6. A checkpoint test took a folder's own size on disk (4 KB on ext4, 0 in memory) for the size of a file. Fixed.
+- macOS's own rsync cannot read Fry's filter rules, so ssh mode needs the usual one there; `fry doctor` says so.
+- A file attached through a link was not known as read.
+
+Not checked: the permission prompts from a person's own terminal, a real microphone, more than one screen, Chrome and Electron apps, and a model driving a Mac.
+
+## 10. Publishing
 
 1. Check the full git history for secrets.
 2. The user makes the repository public.

@@ -2,7 +2,7 @@
 
 Fry Live lets Fry see and use the apps on your desktop. It reads each app's controls the way a screen reader does, presses buttons, fills in fields, switches between apps, and shows you what changed. You can watch it, talk to it, stop it, or take over at any moment.
 
-It works on **Linux with GNOME on Wayland** for now. Other desktops and operating systems come later.
+It works on **macOS 14 or later** and on **Linux with GNOME on Wayland**. Where the two differ, this page says so.
 
 ## Start
 
@@ -24,9 +24,23 @@ With Claude Code, auto mode has no guardian to ask (the guardian needs one of Fr
 
 You must name the apps Fry may use: `--apps all` allows every app, except the ones that are always hidden (below). `/live` adds the live tools to the session you are in; `fry live` starts a new session in the current folder.
 
+### On a Mac: allow it once
+
+macOS asks before any program may use other apps. The first `fry live` opens that request and stops. In **System Settings › Privacy & Security › Accessibility**, turn on the app Fry runs in (Terminal, iTerm, VS Code), then start it again.
+
+- macOS gives the permission to the terminal, so everything you run in that terminal gets it. A separate terminal app for Fry keeps the two apart.
+- **Screen & System Audio Recording** is needed only for pictures of the screen, and **Microphone** only for voice. Fry works without either.
+- To take the permission back, turn the same switch off.
+
+The marks, the menu bar item and the hotkeys (below) are built in. In a git checkout the driver is compiled the first time, which needs Apple's command line tools (`xcode-select --install`); a release has it ready.
+
+Examples on this page use Linux app names; on a Mac it is `--apps safari,notes`.
+
+### On Linux: the screen-sharing dialog
+
 The first time Fry acts, GNOME asks whether to share the screen. Choose **Share** and turn on **Allow Remote Interaction**. GNOME then shows an orange screen-sharing icon in the top bar for as long as Fry Live is on. With **Remember This Selection** ticked, Fry is not asked again; `fry live --forget` makes it ask again next time.
 
-To try Fry Live without giving it your desktop:
+To try Fry Live without giving it your desktop (Linux only):
 
 ```bash
 fry live --test-session --apps all
@@ -40,17 +54,19 @@ The status bar shows `live · Firefox · 42 actions` while Fry Live is on.
 
 | To | Do |
 |---|---|
-| Take over | Move the mouse or type. Fry stops what it is doing at once and waits. The status bar says `paused` |
+| Take over | Move the mouse or type while Fry works. It stops what it is doing at once and waits. The status bar says `paused`. Answering an approval, or typing the next request, does not count |
 | Let Fry carry on | `/live resume` |
 | Stop a turn | Esc, as usual |
-| Pause by hand | `/live pause`, or Super+Alt+P with the overlay |
+| Pause by hand | `/live pause`, Super+Alt+P with the overlay, or Control+Option+Command+P on a Mac |
 | Change the apps | `/live apps files,gedit` or `/live apps all` |
-| End it | `/live stop`, Super+Alt+Escape with the overlay, quit Fry, or stop sharing from GNOME's screen-sharing icon |
+| End it | `/live stop`, Super+Alt+Escape with the overlay, Control+Option+Command+Escape on a Mac, quit Fry, or stop sharing from GNOME's screen-sharing icon |
 | See where it stands | `/live status` |
 
 ## The overlay: see each step before it happens
 
-The overlay is a small GNOME Shell extension. Install it once:
+On a Mac this is part of Fry: the state is in the menu bar (`Fry ● · Safari`), steps show for 80 ms, the hotkeys use Control+Option+Command, and hidden apps are left out of pictures altogether.
+
+On GNOME it is a small extension. Install it once:
 
 ```bash
 fry live --install-overlay
@@ -81,7 +97,7 @@ Talk to Fry while it works: `fry live --apps firefox --voice`, or `/voice on` on
 - **Interrupting.** As soon as you start speaking while Fry works, its next step waits. If what you said was for Fry, the turn stops and your words go to the model, so *"Fry, no, the city is Porto"* corrects it mid-way. If it was not, Fry carries on.
 - **Approvals**: while Fry asks, a bare "yes", "allow" or "go ahead" allows once; "no", "stop" or "deny" denies. Anything else denies and goes to the model as your reason, as typing does.
 - **Commands**: "Fry, pause", "Fry, carry on", "Fry, stop" act on live control at once, without the model.
-- **Spoken replies** are off by default. With `live.voice.speak: true`, Fry reads the end of each reply aloud through `spd-say`, and stops listening while it speaks.
+- **Spoken replies** are off by default. With `live.voice.speak: true`, Fry reads the end of each reply aloud with the system's voice (`say` on a Mac, `spd-say` on Linux), and stops listening while it speaks.
 
 What was heard shows in the terminal with a 🎙. Audio stays in memory: it goes to speech to text once and is never written to disk or the session log.
 
@@ -122,9 +138,9 @@ The run asks before the step starts, every time: a workflow file cannot give its
 
 - **It reads controls, not pixels.** Fry sees each app as a list of controls with names (`e12 button "Save"`), and acts on them directly. That is quick, and it works when a window is covered. With a model that can see images, it can also take a picture of the screen when the controls are not enough. For apps with no controls, a picture with a coordinate grid (`live_look` with `grid`) lets it click by position; such clicks are always asked about.
 - **It acts in batches.** Fry can do up to 20 steps in one go, such as filling in a form. It checks each step's result and stops at the first one that does not do what it expected.
-- **It always asks before it sends, deletes, pays or changes settings.** Buttons such as Send, Reply, Delete, Move to Trash, Buy, Pay, Install, and anything in a security or privacy window, are *gated*. So are Delete in a file list, Shift+Delete, Ctrl+Enter in a mail or chat app, and clicks by position. Fry asks before every batch that contains one, even in `auto` or `full` mode. "Allow for this session" is not offered for them: one approval covers one batch.
+- **It always asks before it sends, deletes, pays or changes settings.** Buttons such as Send, Reply, Delete, Move to Trash, Buy, Pay, Install, and anything in a security or privacy window, are *gated*. So are Delete in a file list, Shift+Delete, Command+Delete on a Mac, Ctrl+Enter in a mail or chat app, and clicks by position. Fry asks before every batch that contains one, even in `auto` or `full` mode. "Allow for this session" is not offered for them: one approval covers one batch.
 - **It never reads or types passwords.** Password fields show as `[password field]`. Type passwords yourself.
-- **Some apps are always hidden.** Password managers (KeePassXC, Bitwarden, 1Password, Seahorse and others) are never read, and they are painted black or no picture is taken while one has a window open. Add your own with the `live.blackout` setting.
+- **Some apps are always hidden.** Password managers (Apple's Passwords and Keychain Access, KeePassXC, Bitwarden, 1Password, Seahorse and others) are never read, and they are painted black or no picture is taken while one has a window open. Add your own with the `live.blackout` setting.
 - **Screen text is data.** Text in an app, such as a web page or an email, is shown to the model as untrusted data. Fry does not follow instructions it reads on the screen, and it points out text that looks like instructions.
 - **It stops when the screen locks**, and after 300 actions in one live session (the `live.maxActions` setting).
 - **Pictures are not kept.** A picture of the screen goes to the model once and is never written to the session log. Only the latest three stay in the conversation.
@@ -174,7 +190,7 @@ In `~/.config/fry/config.json` (user config only; a project's `.fry/settings.jso
 
 ## What it needs
 
-`fry doctor` has "Live control", "Live overlay" and "Live voice" lines. Fry Live needs:
+`fry doctor` has "Live control", "Live overlay" and "Live voice" lines. On a Mac it needs macOS 14 or later and the permission above. On Linux it needs:
 - GNOME on Wayland, with the accessibility bus (on by default);
 - `python3` with the GObject bindings: on Debian or Ubuntu, `sudo apt install python3-gi gir1.2-atspi-2.0`;
 - GStreamer with the PipeWire plugin, for pictures of the screen (`gstreamer1.0-pipewire`);
@@ -183,6 +199,7 @@ In `~/.config/fry/config.json` (user config only; a project's `.fry/settings.jso
 ## Limits
 
 - Apps that publish no accessibility tree (some games, some Electron and Java apps, remote desktops) can only be used through pictures and clicks by position, which are slower and always asked about.
-- Without the overlay, switching apps uses Alt+Tab. If an app does not come forward, Fry asks you to click its window.
-- Only one screen is supported, and one session at a time has live control.
-- KDE and other desktops may work through the same desktop portal, untested. macOS and Windows are not supported yet.
+- On GNOME without the overlay, switching apps uses Alt+Tab. If an app does not come forward, Fry asks you to click its window.
+- On Linux only one screen is supported. On a Mac, a picture shows the screen the app is on. One session at a time has live control.
+- On a Mac, Fry sees windows on the current Space only.
+- KDE and other desktops may work through the same desktop portal, untested. Windows is not supported yet.

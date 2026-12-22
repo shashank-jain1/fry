@@ -89,7 +89,7 @@ fry --exec ssh:devbox      # on another machine, over your own ssh config
 ```
 
 - **Docker:** one container per session, running as your user, with only the project folder mounted at the same path. The network is `none` by default, so commands count as sandboxed. With a network, they are asked about. If the image is not there, Docker pulls it. The container is removed when the session ends.
-- **SSH:** the project is synced to the remote folder with rsync before each command and changes come back after. Deleted files come back as deletions only if you have not edited them locally meanwhile. Fry uses your ssh config, keys and known hosts, and never adds keys or host keys. There is no sandbox on the remote side, so commands are asked about (or reviewed in auto mode).
+- **SSH:** the project is synced to the remote folder with rsync before each command and changes come back after. Deleted files come back as deletions only if you have not edited them locally meanwhile. Fry uses your ssh config, keys and known hosts, and never adds keys or host keys. There is no sandbox on the remote side, so commands are asked about (or reviewed in auto mode). On a Mac, install the usual rsync first (`brew install rsync`): the one that comes with macOS cannot bring changes back.
 
 File tools (read, edit, write) always work on your local copy.
 

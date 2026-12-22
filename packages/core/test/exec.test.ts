@@ -241,7 +241,10 @@ exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c "$*"
   return { ssh, home, log };
 }
 
-describe("ssh backend (stand-in ssh, real rsync)", () => {
+// The rsync that comes with macOS cannot do this; `fry doctor` says to install the usual one.
+const openrsync = /openrsync/i.test(spawnSync("rsync", ["--version"], { encoding: "utf8" }).stdout ?? "");
+
+describe.skipIf(openrsync)("ssh backend (stand-in ssh, real rsync)", () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "fry-exec-ssh-")));
   const ws = join(base, "proj");
   const fake = fakeSsh(base);
