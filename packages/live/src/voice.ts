@@ -179,18 +179,32 @@ export function addressed(text: string, names: readonly string[]): boolean {
 }
 
 /**
+ * The first words of an utterance were heard as the name, but the whole of it came out as "Hey, for
+ * I, what time is it?": drop what stands where the name was.
+ */
+function withoutMisheardName(text: string): string {
+  const word = "[\\p{L}\\p{N}']+";
+  const hey = new RegExp(`^[^\\p{L}\\p{N}]*(?:hey|hay|hi|ok|okay)[^\\p{L}\\p{N}]+`, "iu").exec(text);
+  const rest = hey ? text.slice(hey[0].length) : text;
+  const upToComma = new RegExp(`^(?:${word}\\s+){0,${hey ? 2 : 1}}${word}\\s*(?:[,.!?]\\s*|$)`, "u").exec(rest);
+  if (upToComma) return rest.slice(upToComma[0].length);
+  return hey ? rest.replace(new RegExp(`^${word}\\s*`, "u"), "") : rest;
+}
+
+/**
  * Decide what an utterance means.
  * - In wake mode it must start with the wake word ("Fry, …", "hey Fry …"); the word is dropped.
  *   The wake word alone arms the next utterance. While an approval waits, a bare yes or no is
  *   taken without the wake word too.
  * - In talk mode only an armed utterance counts. Open mode takes everything.
  */
-export function interpretSpeech(text: string, ctx: { mode: VoiceMode; wakeWord?: string; wakeWords?: readonly string[]; armed?: boolean; approvalPending?: boolean }): VoiceIntent {
-  const plain = normalizeSpeech(text);
-  if (!plain) return { kind: "ignore", why: "empty" };
+export function interpretSpeech(said: string, ctx: { heardName?: boolean; mode: VoiceMode; wakeWord?: string; wakeWords?: readonly string[]; armed?: boolean; approvalPending?: boolean }): VoiceIntent {
   const names = ctx.wakeWords?.length ? ctx.wakeWords : [ctx.wakeWord ?? "fry"];
+  const text = ctx.heardName && !wakePattern(names, " ").test(normalizeSpeech(said)) ? withoutMisheardName(said) : said;
+  const plain = normalizeSpeech(text);
+  if (!plain) return ctx.heardName && normalizeSpeech(said) ? { kind: "wake" } : { kind: "ignore", why: "empty" };
   let rest = plain;
-  let addressed = ctx.mode === "open" || ctx.armed === true;
+  let addressed = ctx.mode === "open" || ctx.armed === true || ctx.heardName === true;
   const woke = wakePattern(names, " ").exec(plain);
   if (woke) {
     addressed = true;
@@ -499,7 +513,7 @@ export class VoiceControl {
     }
     this.lastSttMs = Date.now() - t0;
     const pending = this.target.pendingApproval();
-    const intent = interpretSpeech(text, { mode: this.mode, wakeWords: this.names, armed: this.armed || this.heardName, approvalPending: pending !== undefined });
+    const intent = interpretSpeech(text, { mode: this.mode, wakeWords: this.names, armed: this.armed, heardName: this.heardName, approvalPending: pending !== undefined });
     if (intent.kind !== "ignore") this.heardCount++;
     if (text.trim()) this.opts.heard?.(text, intent);
     this.heardName = false;

@@ -2,18 +2,24 @@
 
 A coding agent and personal assistant for the terminal. Fry reads and edits files, searches code and runs commands, shows each tool call as it happens, asks before anything risky (or lets a guardian model decide in auto mode), and logs every step so a session can be resumed, replayed and measured. It works with about 40 model providers, local Ollama models, and coding agents already on your machine (Claude Code, opencode, Copilot and anything that speaks ACP). As a personal assistant it remembers what you tell it, can be reached from Telegram, and runs jobs on a schedule or when a webhook arrives.
 
-**The user guide is in [docs/user](docs/user/README.md).** The design is in [PLAN.md](PLAN.md), and each phase's design doc is in [docs/phases](docs/phases/). Fry is at **Phase 9** (live computer control on Linux and macOS, and a one-line install).
+**The user guide is in [docs/user](docs/user/README.md).** The design is in [PLAN.md](PLAN.md), and each phase's design doc is in [docs/phases](docs/phases/). Fry is at **Phase 10** (Hey Fry, a voice assistant on Linux, macOS and Windows).
 
 ## Install
 
-One command, on macOS or Linux (on Windows, in WSL). Nothing is needed beforehand:
+One command, and nothing is needed beforehand. On macOS or Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh
 fry
 ```
 
-No sudo; every download is checked against its published checksum. Without Node 24.11 or later, the installer brings its own copy, used by Fry alone. To remove Fry: the same command with `sh -s -- --uninstall` at the end. The first run shows what it found on your machine (installed agents, providers with keys, Ollama) and lets you pick, add a key, or try the offline demo. `fry doctor` checks your setup; `fry update` updates. See [getting started](docs/user/getting-started.md).
+On Windows 10 or 11, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/shashank-jain1/fry/main/install.ps1 | iex
+```
+
+No sudo and no administrator; every download is checked against its published checksum. Without Node 24.11 or later, the installer brings its own copy, used by Fry alone. To remove Fry: the same command with `sh -s -- --uninstall` at the end (Windows: set `$env:FRY_UNINSTALL=1` first). The first run shows what it found on your machine (installed agents, providers with keys, Ollama) and lets you pick, add a key, or try the offline demo. `fry doctor` checks your setup; `fry update` updates. See [getting started](docs/user/getting-started.md).
 
 From source (needs Node 24.11 or later and pnpm):
 
@@ -158,9 +164,11 @@ Any provider pi-ai supports works with its usual API key: Anthropic, Google, Ope
 
 `fry gui [folder]` opens Fry in a window of its own. It has the conversation with streaming Markdown, tool cards and diffs, approval cards, the todo panel, the status bar and every slash command, on the same sessions as the terminal. It also has a task board for manager runs and a workflow viewer and editor. `fry serve` serves the same client to any browser on 127.0.0.1 behind a sign-in link. `/remote` inside `fry` shares the terminal's session with a browser or, with a QR code, a phone. Only one Fry writes to a session at a time; the others watch it read-only and can take over when it is free. A VS Code extension in `packages/vscode` puts the chat in the side bar over `fry acp`. See [the GUI](docs/user/gui.md).
 
-`fry live --apps files,firefox` (or `/live files,firefox` inside `fry`) lets Fry use apps on a Mac (macOS 14 or later) or a GNOME Wayland desktop. It reads each app's controls through the accessibility tree, as a screen reader does, and acts on them in checked batches of up to 20 steps, so filling in a form is one model call. Moving the mouse or typing pauses it at once. It always asks before anything that sends, deletes, pays or changes settings, even in `full` mode. It never reads password fields or password managers, and it keeps no pictures of the screen. `--test-session` runs it in a private, invisible GNOME session instead of your desktop. Each step is marked on the screen before it happens, and the menu bar shows what Fry is doing (on GNOME, once `fry live --install-overlay` has added the overlay). With `--voice` you can talk to it, correct it mid-task, and answer its questions with "yes" or "no". It also works from the GUI, from your phone through the gateway (owner only), and in workflow steps. See [Fry Live](docs/user/live.md).
+`fry live --apps files,firefox` (or `/live files,firefox` inside `fry`) lets Fry use apps on a Mac (macOS 14 or later), on Windows 10 or 11, or on a GNOME Wayland desktop. It reads each app's controls through the accessibility tree, as a screen reader does, and acts on them in checked batches of up to 20 steps, so filling in a form is one model call. Moving the mouse or typing pauses it at once. It always asks before anything that sends, deletes, pays or changes settings, even in `full` mode. It never reads password fields or password managers, and it keeps no pictures of the screen. `--test-session` runs it in a private, invisible GNOME session instead of your desktop. Each step is marked on the screen before it happens, and the menu bar shows what Fry is doing (on GNOME, once `fry live --install-overlay` has added the overlay). With `--voice` you can talk to it, correct it mid-task, and answer its questions with "yes" or "no". It also works from the GUI, from your phone through the gateway (owner only), and in workflow steps. See [Fry Live](docs/user/live.md).
 
 ## Personal assistant
+
+**Hey Fry.** Say "Hey Fry" and an orb appears: Fry is listening. It opens and uses your apps, controls the sound and music, sets timers, runs commands, looks things up and answers aloud. It asks out loud before it sends, deletes, pays, installs or changes security settings. Its name is heard on your own computer; nothing said while it sleeps leaves it. `fry hey setup` says what voice needs, `fry hey` starts it, and `fry shortcuts install` adds icons for Fry and Hey Fry, a hotkey and, with `--login`, a start at login. See [Hey Fry](docs/user/hey-fry.md).
 
 **Memory.** Fry keeps what it should remember in plain Markdown files you can read and edit: `USER.md` (about you), `MEMORY.md` (notes and facts; long facts get their own file under `memory/`), and a memory per project folder kept in Fry's data folder. Each new session gets them as a snapshot; the model saves to them with its `memory` tool, and you can with `/remember <text>` (which also works with agent backends and in chat). Entries that look like instructions or secrets are refused. `/memory` shows them and `/memory edit user` opens one in your editor. `SOUL.md` sets Fry's personality. Anything never saved can still be found: `fry search` and the `session_search` tool look through every past session.
 

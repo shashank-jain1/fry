@@ -30,6 +30,17 @@ describe("what an utterance means", () => {
     expect(interpretSpeech("  ", wake)).toEqual({ kind: "ignore", why: "empty" });
   });
 
+  it("drops a name that was recognised at first and misheard in the whole sentence", () => {
+    const heard = { ...wake, heardName: true };
+    expect(interpretSpeech("Hey, for I, what time is it?", heard)).toEqual({ kind: "message", text: "what time is it?" });
+    expect(interpretSpeech("Hey Frau open the settings", heard)).toEqual({ kind: "message", text: "open the settings" });
+    expect(interpretSpeech("Fly, open the settings", heard)).toEqual({ kind: "message", text: "open the settings" });
+    expect(interpretSpeech("Hey Fry, open the settings, please", heard)).toEqual({ kind: "message", text: "open the settings, please" });
+    expect(interpretSpeech("Hey, for I.", heard)).toEqual({ kind: "wake" });
+    expect(interpretSpeech("Open the settings and turn the sound off", heard)).toEqual({ kind: "message", text: "Open the settings and turn the sound off" });
+    expect(interpretSpeech("Hey, for I, what time is it?", wake)).toEqual({ kind: "ignore", why: "not addressed" });
+  });
+
   it("answers an approval with a bare yes or no, even without the wake word", () => {
     const pending = { ...wake, approvalPending: true };
     expect(interpretSpeech("Yes.", pending)).toEqual({ kind: "approve", decision: "allow" });

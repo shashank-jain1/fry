@@ -43,6 +43,7 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `keybindings` | path | `~/.config/fry/keybindings.json` | The key bindings file |
 | `statusLine` | `{ command, position }` | none | Your own status line; `position` is `below` or `replace` |
 | `updates` | `{ "check": true }` | off | Look for a newer release at most once a day and say so |
+| `assistant` | `{ names, speak, followUpSeconds, model, apps }` | none | Hey Fry, the voice assistant. User config only; see [hey-fry.md](hey-fry.md#settings) |
 | `live` | `{ apps, blackout, maxActions, previewMs, voice }` | none | Fry Live: default apps, apps and window titles never read, the action limit, the overlay's preview time, and voice (mode, wake word, spoken replies, speech to text). User config only; see [live.md](live.md#settings) |
 | `mcpServers`, `hooks` | objects | none | See [extending.md](extending.md) |
 

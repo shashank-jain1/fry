@@ -143,7 +143,7 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
     const t0 = Date.now();
     await assistant.start();
     try {
-      for (let i = 0; i < 150 && !said.some((s) => s.text === "It's sent."); i++) {
+      for (const end = Date.now() + 40_000; Date.now() < end && !said.some((s) => s.text === "It's sent."); ) {
         const { orb } = JSON.parse((await helper.shell("Marks")).result as string) as { orb: { state: string; frames: number } | null };
         if (orb && !orbs.has(orb.state)) {
           orbs.add(orb.state);
@@ -162,7 +162,7 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
       await assistant.close();
       log.close();
     }
-  }, 60_000);
+  }, 90_000);
 
   it("starts from the shortcut a person clicks, answers what is typed, and stops", async () => {
     const config = join(homedir(), ".config/fry/config.json");

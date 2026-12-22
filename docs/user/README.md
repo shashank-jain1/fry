@@ -4,11 +4,13 @@ Fry is a coding agent and personal assistant for the terminal, with a GUI for a 
 
 ## Install
 
-You need Node.js 24.11 or newer. Then:
+On macOS or Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh
 ```
+
+On Windows, in PowerShell: `irm https://raw.githubusercontent.com/shashank-jain1/fry/main/install.ps1 | iex`
 
 The installer does not use sudo. It puts Fry in `~/.local/share/fry` and the `fry` command in `~/.local/bin`, after checking the download against its published checksum. If you prefer to build from source, see [getting-started.md](getting-started.md#from-source).
 
@@ -30,6 +32,7 @@ The first time, Fry shows what it found on your machine: coding agents that are 
 | [Models and agents](models-and-agents.md) | Use other providers, roles, fallbacks, agent backends and manager mode |
 | [The GUI](gui.md) | Use Fry in a window, a browser, from your phone, or in VS Code |
 | [Fry Live](live.md) | Let Fry use apps on your screen while you watch, and take over at any time |
+| [Hey Fry](hey-fry.md) | Talk to your computer: the voice assistant, its icons and its hotkey |
 | [Personal assistant](assistant.md) | Memory, search, Telegram, scheduled jobs, webhooks, profiles |
 | [Extending Fry](extending.md) | Skills, commands, agents, hooks, MCP, workflows, themes, keys, status line |
 | [Configuration](configuration.md) | Every setting, with its default |

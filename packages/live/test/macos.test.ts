@@ -53,7 +53,8 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     execFileSync("swiftc", ["-o", join(dir, "form"), FIXTURE], { stdio: "inherit" });
     form = spawn(join(dir, "form"), [], { stdio: ["ignore", "pipe", "inherit"] });
     form.stdout!.on("data", (b: Buffer) => (printed += b.toString()));
-    helper = await startHelper();
+    // GitHub's Macs have "Reduce motion" on, and the orb would rightly stand still.
+    helper = await startHelper({ env: { ...process.env, FRY_ORB_MOTION: "1" } });
     helper.onEvent((e) => events.push(e));
     await waitFor(() => printed.includes("ready"), "the form");
     await waitFor(async () => (await helper.apps()).some((a) => a.name === "form" && a.windows.length === 2), "its windows");

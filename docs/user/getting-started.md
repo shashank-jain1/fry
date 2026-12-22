@@ -2,7 +2,7 @@
 
 ## Install
 
-One command, on **macOS** (13.5 or later, Apple silicon or Intel) and **Linux** (x64 or arm64). On Windows, use it inside [WSL](https://learn.microsoft.com/windows/wsl/install).
+One command, on **macOS** (13.5 or later, Apple silicon or Intel) and **Linux** (x64 or arm64). **Windows** 10 and 11 have [their own command](#windows).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh
@@ -34,6 +34,18 @@ Settings for the installer go before `sh`, as in `curl … | FRY_VERSION=0.1.0 s
 | `FRY_TARBALL=./fry-0.1.0.tar.gz` | Install from a file you already have; its `SHA256SUMS` is used if it sits next to it |
 
 To update later: `fry update` (see [Updating](#updating)).
+
+### Windows
+
+In PowerShell (no administrator needed):
+
+```powershell
+irm https://raw.githubusercontent.com/shashank-jain1/fry/main/install.ps1 | iex
+```
+
+It checks its downloads the same way, installs to `%LOCALAPPDATA%\fry`, brings its own Node.js if yours is older than 24.11, and adds `fry` to your `PATH`. The same variables work, set before the command: `$env:FRY_VERSION="0.2.0"; irm … | iex`. To remove Fry again, set `$env:FRY_UNINSTALL=1` first.
+
+Fry runs shell commands with the bash that comes with [Git for Windows](https://git-scm.com/downloads/win). Without it everything else works, and the installer says how to add it: `winget install Git.Git`. The command sandbox and `--exec ssh:<host>` need macOS or Linux; inside [WSL](https://learn.microsoft.com/windows/wsl/install) Fry is the Linux version, and cannot see Windows' apps.
 
 ### From source
 

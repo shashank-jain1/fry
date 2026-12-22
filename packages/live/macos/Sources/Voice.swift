@@ -33,6 +33,8 @@ private struct Biquad {
 final class Voice {
   private let engine = AVAudioEngine()
   private let queue = DispatchQueue(label: "voice")
+  /// macOS slows down programs without a window; one that listens must keep up.
+  private let awake = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Fry is listening")
   private var timer: DispatchSourceTimer?
   private var converter: AVAudioConverter?
   private let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(RATE), channels: 1, interleaved: true)!
@@ -100,18 +102,23 @@ final class Voice {
     do { file = try AVAudioFile(forReading: URL(fileURLWithPath: path)) } catch { throw Fail("The recording could not be opened: \(error.localizedDescription)") }
     guard let all = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)), (try? file.read(into: all)) != nil, let samples = convert(all) else { throw Fail("The recording could not be read.") }
     var at = 0
+    let start = now()
     let t = DispatchSource.makeTimerSource(queue: queue)
     t.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(1))
     t.setEventHandler { [weak self] in
       guard let self else { return }
-      if at >= samples.count {
-        self.timer?.cancel()
-        self.finish()
-        send(["event": "listen-ended"])
-        return
+      // By the clock: a busy Mac skips ticks, and a microphone would not wait.
+      let due = Int((now() - start) * Double(RATE))
+      while at <= due {
+        if at >= samples.count {
+          self.timer?.cancel()
+          self.finish()
+          send(["event": "listen-ended"])
+          return
+        }
+        self.hear(Array(samples[at..<min(at + FRAME, samples.count)]))
+        at += FRAME
       }
-      self.hear(Array(samples[at..<min(at + FRAME, samples.count)]))
-      at += FRAME
     }
     timer = t
     t.resume()
@@ -221,6 +228,7 @@ final class Voice {
   }
 
   func stop() {
+    ProcessInfo.processInfo.endActivity(awake)
     timer?.cancel()
     NotificationCenter.default.removeObserver(self)
     if engine.isRunning {

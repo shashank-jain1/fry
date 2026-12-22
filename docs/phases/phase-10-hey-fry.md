@@ -85,6 +85,7 @@ The user's choice: ask for risky things only. The session runs in `ask` mode, an
 |---|---|
 | Anything with a review gate (send, delete, pay, install, security: Phase 8 §10) | asked aloud |
 | Live control without a gate | allowed |
+| Typing into a terminal, or keys that open a place to type a command (Win+R, Alt+F2) | asked aloud: it is a shell command by another way |
 | `pc` actions; ending the session, shutting down, sleeping | allowed; asked aloud |
 | A new file | allowed |
 | Changing or replacing a file | asked aloud |
@@ -116,7 +117,7 @@ macOS: a click-through panel drawn with Core Animation. GNOME: the overlay exten
 |---|---|---|---|
 | Linux | `.desktop` files in the user's applications | Super+Alt+Space (GNOME custom shortcut running `fry hey talk`) | `~/.config/autostart` |
 | macOS | `Fry.app` and `Hey Fry.app` in `~/Applications` | Control+Option+Command+Space, held by the driver | a LaunchAgent |
-| Windows | Start menu and desktop | Ctrl+Alt+Space | the Startup folder |
+| Windows | Start menu | Ctrl+Alt+Space | the Startup folder |
 
 Every file carries a mark, and `remove` deletes only marked ones.
 
@@ -125,7 +126,7 @@ Every file carries a mark, and `remove` deletes only marked ones.
 Fry has run on Windows only inside WSL, where it cannot see Windows apps. Natively it needs:
 - **`install.ps1`:** `irm …/install.ps1 | iex`. The same checks as `install.sh`, with its own Node.js.
 - **The driver:** C#, compiled by the compiler every Windows has (`csc.exe` of .NET Framework 4), so there is nothing to install. UI Automation for reading and acting, `SendInput` for keys, the same JSON-lines protocol.
-- **The shell:** Git Bash when present, else PowerShell.
+- **The shell:** Git for Windows' bash. No fallback to PowerShell: the model writes bash, and the rules that sort commands into harmless and risky read bash. Without it, the shell tool says how to install it.
 
 ## 10. Settings
 

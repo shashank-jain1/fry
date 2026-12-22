@@ -230,7 +230,7 @@ private final class Orb {
   private func draw(_ state: String, _ colour: NSColor) {
     let base = size * 0.24
     // Someone who turned motion off gets the colours, standing still.
-    let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && ProcessInfo.processInfo.environment["FRY_ORB_MOTION"] != "1"
     art.sublayers = nil
     let core = CALayer()
     core.frame = CGRect(x: 0, y: 0, width: size, height: size)

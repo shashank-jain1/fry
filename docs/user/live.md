@@ -86,6 +86,8 @@ The marks never appear in the pictures Fry takes: they are hidden for that momen
 
 ## Voice
 
+This is voice during live control. For an assistant that is always there and wakes when you say its name, see [Hey Fry](hey-fry.md).
+
 Talk to Fry while it works: `fry live --apps firefox --voice`, or `/voice on` once live control is on.
 
 ```
@@ -97,7 +99,7 @@ Talk to Fry while it works: `fry live --apps firefox --voice`, or `/voice on` on
 - **Interrupting.** As soon as you start speaking while Fry works, its next step waits. If what you said was for Fry, the turn stops and your words go to the model, so *"Fry, no, the city is Porto"* corrects it mid-way. If it was not, Fry carries on.
 - **Approvals**: while Fry asks, a bare "yes", "allow" or "go ahead" allows once; "no", "stop" or "deny" denies. Anything else denies and goes to the model as your reason, as typing does.
 - **Commands**: "Fry, pause", "Fry, carry on", "Fry, stop" act on live control at once, without the model.
-- **Spoken replies** are off by default. With `live.voice.speak: true`, Fry reads the end of each reply aloud with the system's voice (`say` on a Mac, `spd-say` on Linux), and stops listening while it speaks.
+- **Spoken replies** are off by default. With `live.voice.speak: true`, Fry reads the end of each reply aloud with the system's voice (`say` on a Mac, Windows' own on Windows, `spd-say` on Linux), and stops listening while it speaks.
 
 What was heard shows in the terminal with a 🎙. Audio stays in memory: it goes to speech to text once and is never written to disk or the session log.
 
@@ -190,7 +192,7 @@ In `~/.config/fry/config.json` (user config only; a project's `.fry/settings.jso
 
 ## What it needs
 
-`fry doctor` has "Live control", "Live overlay" and "Live voice" lines. On a Mac it needs macOS 14 or later and the permission above. On Linux it needs:
+`fry doctor` has "Live control", "Live overlay" and "Live voice" lines. On a Mac it needs macOS 14 or later and the permission above. On Windows 10 or 11 it needs nothing more: the first start compiles its driver with the compiler Windows has, which takes a few seconds. On Linux it needs:
 - GNOME on Wayland, with the accessibility bus (on by default);
 - `python3` with the GObject bindings: on Debian or Ubuntu, `sudo apt install python3-gi gir1.2-atspi-2.0`;
 - GStreamer with the PipeWire plugin, for pictures of the screen (`gstreamer1.0-pipewire`);
@@ -200,6 +202,7 @@ In `~/.config/fry/config.json` (user config only; a project's `.fry/settings.jso
 
 - Apps that publish no accessibility tree (some games, some Electron and Java apps, remote desktops) can only be used through pictures and clicks by position, which are slower and always asked about.
 - On GNOME without the overlay, switching apps uses Alt+Tab. If an app does not come forward, Fry asks you to click its window.
-- On Linux only one screen is supported. On a Mac, a picture shows the screen the app is on. One session at a time has live control.
+- On Linux only one screen is supported. On a Mac or Windows, a picture shows the screen the app is on. One session at a time has live control.
 - On a Mac, Fry sees windows on the current Space only.
-- KDE and other desktops may work through the same desktop portal, untested. Windows is not supported yet.
+- KDE and other desktops may work through the same desktop portal, untested.
+- On Windows, an app that runs as administrator cannot be driven.

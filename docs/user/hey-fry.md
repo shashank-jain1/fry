@@ -1,0 +1,124 @@
+# Hey Fry: talk to your computer
+
+Say **"Hey Fry"**. A glowing orb appears at the bottom of the screen: Fry is listening. Say what you want, in your own words. Fry does it with the apps on your computer, answers aloud, and goes back to sleep.
+
+> *"Hey Fry, open my email and find the invoice from Ada."*
+> *"Hey Fry, set a timer for ten minutes."*
+> *"Hey Fry, turn it down a bit and play the next song."*
+> *"Hey Fry, make a folder for the Lisbon trip and put the tickets from Downloads in it."*
+
+It works on macOS 14 or later, Windows 10 and 11, and Linux with GNOME on Wayland.
+
+## Set it up
+
+1. **Pick a model**, if you have not: run `fry` once. Any model Fry can use with its own tools will do; a fast one feels best here.
+2. **Give it ears.** Run `fry hey setup`. It says what is missing and prints the exact commands. The ears are [whisper.cpp](https://github.com/ggml-org/whisper.cpp), a free program that turns speech into text on your own computer, and its English model (148 MB).
+3. **Start it:** `fry hey` in a terminal, or `fry hey start` in the background.
+4. **Add the icons:** `fry shortcuts install`, see [below](#icons-hotkey-and-start-at-login).
+
+The first time, the system asks for what Fry needs:
+
+| System | What it asks |
+|---|---|
+| macOS | Microphone, Accessibility and Screen Recording for the app that runs Fry (your terminal, or **Hey Fry** when you start it from its icon). The last two are in System Settings › Privacy & Security |
+| Windows | Nothing. If Fry hears nothing, check Settings › Privacy & security › Microphone: it must be on, for desktop apps too |
+| Linux (GNOME) | The screen-sharing dialog. `fry live --install-overlay` adds the orb; without it a notification says that Fry is listening |
+
+## What you can say
+
+**These work at once, without a model, also offline:**
+
+| | |
+|---|---|
+| Time | "what time is it", "what's the date" |
+| Sound and music | "volume up", "set the volume to 30", "mute", "pause the music", "next song" |
+| Apps and sites | "open Spotify", "open YouTube", "search for train times to Porto" |
+| Timers | "set a timer for ten minutes", "remind me in an hour to call mum", "how long is left", "cancel the timer" |
+| The computer | "how's the battery", "lock the screen" |
+| Your morning | "good morning": the time, the battery, your timers, and the scheduled jobs still to come today |
+| Itself | "what can you do", "stop", "never mind" |
+
+**Everything else goes to the model.** It can see and use all your apps, run commands, read and write files, look things up on the web, use your [MCP servers](extending.md), and remember what you tell it. That memory is the same one [Fry has everywhere](assistant.md).
+
+After an answer Fry listens for 8 more seconds, so you can go on without its name. While it works you can talk over it: *"Hey Fry, no, the other folder"* corrects it, and *"Hey Fry, stop"* ends it.
+
+## What it asks first
+
+Fry gets on with ordinary things: opening apps, clicking, typing, searching, playing music, making a new file. It **asks out loud**, and shows the question with two buttons, before it:
+
+- sends, posts, pays, deletes, installs, or changes security settings;
+- runs a shell command that does more than read, or types into a terminal;
+- changes or replaces a file that is already there;
+- shuts down, restarts, sleeps or logs out.
+
+Say "yes" or "no", or click. No answer within 30 seconds means no. The list is fixed in Fry's code; the model does not decide what counts as risky. Password fields and password managers are never read. More in [Fry Live](live.md#what-fry-does-and-does-not-do).
+
+## The orb
+
+| Colour | Fry is |
+|---|---|
+| blue, breathing | listening |
+| purple, turning | thinking |
+| orange, turning | working, with the step written below |
+| green, waves | speaking |
+| yellow | waiting for your yes or no |
+
+No orb means Fry is asleep. It never takes your clicks or the keyboard. If you turned animations off in your system's settings, it stands still.
+
+## Icons, hotkey and start at login
+
+```bash
+fry shortcuts install            # the icons and the hotkey
+fry shortcuts install --login    # also start Hey Fry when you log in
+fry shortcuts remove
+```
+
+| | Icons "Fry" and "Hey Fry" | Hotkey: listen now, without the name |
+|---|---|---|
+| macOS | in Applications (your own, `~/Applications`) and Spotlight | Control+Option+Command+Space |
+| Windows | in the Start menu | Ctrl+Alt+Space |
+| Linux | among your apps | Super+Alt+Space on GNOME |
+
+On macOS and Windows the hotkey works while Hey Fry runs. On GNOME it also starts it. Clicking the **Hey Fry** icon starts it, or makes it listen if it is already running.
+
+## What it hears
+
+- **Nothing you say while Fry sleeps leaves your computer.** To hear its name Fry turns speech into text here, on your computer, and throws away what was not for it. It is not saved, logged or shown.
+- After its name, your words go to the model you chose, as if you had typed them.
+- Audio stays in memory and is never written to disk.
+- If you only set up speech to text on the internet (OpenAI, Groq), Fry does not listen for its name at all. Press the hotkey, then speak.
+- When the screen locks, the task in progress stops.
+- Anyone near the microphone can talk to it. It does not know who is speaking.
+
+## Settings
+
+In `~/.config/fry/config.json`:
+
+```json
+{
+  "assistant": {
+    "names": ["friday", "jarvis"],
+    "speak": true,
+    "followUpSeconds": 8,
+    "model": "sonnet",
+    "apps": "all"
+  }
+}
+```
+
+| Setting | |
+|---|---|
+| `names` | What it answers to. `["fry"]` when unset. Two syllables or more are heard best. A weekday such as "Friday" only counts after "hey" |
+| `speak` | `false`: answers are written under the orb, not spoken |
+| `followUpSeconds` | How long it listens on after an answer; `0` for not at all |
+| `model` | The model it uses, when it should not be Fry's usual one |
+| `apps` | `"all"`, or a list such as `["firefox", "files"]` |
+
+Another language: download whisper's `ggml-base.bin` instead of the English model and set `live.voice.stt.language`. Quick commands are understood in English only; the model understands the rest.
+
+## If something is wrong
+
+- **It does not wake up.** `fry hey status` says whether it runs and what it hears with. Its log is `~/.local/share/fry/assistant/hey.log` (started from the icon on a Mac: `~/Library/Logs/hey-fry.log`).
+- **It is slow to answer.** The time goes to the model. Set a faster one in `assistant.model`.
+- **The microphone was unplugged.** Fry says so, and listens again when it is back.
+- **It cannot use an app on Windows that runs as administrator.** Windows does not let ordinary programs do that. Do that step yourself.
