@@ -1,3 +1,5 @@
+import { bashPath, onWindows } from "./windows.js";
+
 /**
  * Just enough shell parsing to judge a command: split it into simple commands at
  * `;`, `&&`, `||`, `|`, `&` and newlines, honouring quotes, comments, here-documents and
@@ -622,6 +624,8 @@ function listingOnly(rest: string[], flags: RegExp, isList: (a: string) => boole
 export interface FloorContext {
   root: string;
   home: string;
+  /** Windows folders and Git's bash; this computer's system when unset. */
+  windows?: boolean;
 }
 
 /** The command a segment really runs, once wrappers like `sudo`, `env` or `sh -c` are seen through. */
@@ -842,7 +846,9 @@ export function effectiveCommands(command: string): EffectiveCommand[] {
  * Commands that are refused in every mode, whatever the rules say. Returns the reason, or
  * undefined when the command is not one of them.
  */
-export function hardFloorReason(command: string, ctx: FloorContext): string | undefined {
+export function hardFloorReason(command: string, given: FloorContext): string | undefined {
+  // On Windows folders are compared as Git's bash writes them, and case does not count.
+  const ctx = (given.windows ?? onWindows) ? { root: bashPath(given.root).toLowerCase(), home: bashPath(given.home).toLowerCase(), windows: true } : { ...given, windows: false };
   const compact = command.replace(/\s+/g, "");
   if (compact.includes(":(){:|:&};:") || /(?<!\w)(\w{1,64})\(\)\{\1\|\1&\};\1/.test(compact)) return "a fork bomb";
   for (const e of effectiveCommands(command)) {
@@ -854,8 +860,9 @@ export function hardFloorReason(command: string, ctx: FloorContext): string | un
 }
 
 function floorFor(e: EffectiveCommand, ctx: FloorContext): string | undefined {
-  const [cmd, ...args] = e.words;
-  if (!cmd) return undefined;
+  const [word, ...args] = e.words;
+  if (!word) return undefined;
+  const cmd = ctx.windows ? word.replace(/\.exe$/i, "") : word;
   if (cmd === TOO_DEEP) return "a command nested too deeply to check";
   if (/^mkfs(\.|$)/.test(cmd) || cmd === "mkswap" || cmd === "wipefs") return "formatting a disk";
   if (cmd === "dd" && args.some((a) => /^of=\/dev\/(sd|nvme|hd|vd|xvd|mmcblk|disk)/.test(a))) return "writing to a disk device";
@@ -915,12 +922,15 @@ function findDeletes(args: string[], ctx: FloorContext): string | undefined {
   return undefined;
 }
 
+/** The same on any drive, as Git's bash writes them; a whole drive too. */
+const WINDOWS_DIRS = /^\/[a-z](\/(windows(\/system32)?|users|program files( \(x86\))?|programdata))?$/;
 const SYSTEM_DIRS = ["/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/opt", "/proc", "/root", "/sbin", "/srv", "/sys", "/usr", "/var", "/Users", "/System", "/Applications", "/Library"];
 
 function normalise(target: string, ctx: FloorContext, keepGlobs = false): string {
   let t = target.replace(/^["']|["']$/g, "");
   if (t === "~" || t === "$HOME" || t === "${HOME}") return ctx.home;
   t = t.replace(/^(~|\$HOME|\$\{HOME\})\//, `${ctx.home}/`);
+  if (ctx.windows) t = bashPath(t).replace(/^\/(?:proc\/)?cygdrive\//i, "/").toLowerCase();
   if (!t.startsWith("/")) t = `${ctx.root}/${t}`;
   // Collapse ./ and ../ and trailing slashes or /* without touching the disk.
   const parts: string[] = [];
@@ -940,6 +950,7 @@ function isRootOrHome(target: string, ctx: FloorContext): boolean {
 /** The workspace, every folder above it, home, root and the system folders. */
 function protectedPaths(ctx: FloorContext): string[] {
   const paths = new Set(["/", ctx.home, ...SYSTEM_DIRS]);
+  if (ctx.windows) for (const d of ["", "/windows", "/users", "/program files", "/program files (x86)", "/programdata"]) paths.add(`/c${d}`);
   let root = ctx.root.replace(/\/+$/, "") || "/";
   while (root && root !== "/") {
     paths.add(root);
@@ -971,7 +982,7 @@ function protectedTarget(target: string, ctx: FloorContext, workspaceItself = tr
 function protectedPath(t: string, ctx: FloorContext, workspaceItself: boolean): string | undefined {
   if (t === "/") return "the root folder";
   if (t === ctx.home) return "the home folder";
-  if (SYSTEM_DIRS.includes(t)) return `the system folder ${t}`;
+  if (SYSTEM_DIRS.includes(t) || (ctx.windows && WINDOWS_DIRS.test(t))) return `the system folder ${t}`;
   const root = ctx.root.replace(/\/+$/, "");
   if ((workspaceItself && t === root) || root.startsWith(`${t}/`)) return "the workspace or a folder above it";
   return undefined;

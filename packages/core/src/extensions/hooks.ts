@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
+import { gitBash, killTree, onWindows, ownGroup } from "../windows.js";
 import type { PermissionMode } from "../permissions.js";
 import type { HookEventName, HookOutcome, HookPayload, HookRunner } from "./types.js";
 
@@ -299,7 +300,7 @@ function runProcess(opts: {
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(opts.shell, ["-c", opts.command], { cwd: opts.cwd, env: opts.env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(opts.shell, ["-c", opts.command], { cwd: opts.cwd, env: opts.env, ...ownGroup, stdio: ["pipe", "pipe", "pipe"] });
     } catch (error) {
       done({ code: null, signal: null, stdout: "", stderr: "", timedOut, aborted, spawnError: error instanceof Error ? error.message : String(error) });
       return;
@@ -307,6 +308,7 @@ function runProcess(opts: {
 
     const killGroup = (sig: NodeJS.Signals) => {
       if (child.pid === undefined) return;
+      if (onWindows) return killTree(child.pid, sig);
       try {
         process.kill(-child.pid, sig);
       } catch {
@@ -507,7 +509,7 @@ export interface HookRunnerOptions {
 
 export function createHookRunner(opts: HookRunnerOptions): HookRunner {
   const { config, projectDir } = opts;
-  const shell = opts.shell ?? "/bin/sh";
+  const shell = opts.shell ?? (onWindows ? (gitBash() ?? "C:\\Program Files\\Git\\bin\\bash.exe") : "/bin/sh");
   const defaultTimeout = opts.defaultTimeoutSec ?? 60;
 
   return {

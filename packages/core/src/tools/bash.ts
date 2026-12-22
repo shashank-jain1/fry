@@ -4,6 +4,7 @@ import { closeSync, openSync, readFileSync, realpathSync, rmSync, statSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CwdMarkerFilter, cwdScript, type ExecBackend, type ExecLaunch } from "../exec/types.js";
+import { gitBash, killTree as killGroup, NO_BASH, onWindows, ownGroup } from "../windows.js";
 import { type BackgroundJob, type ShellSandbox, type Tool, type ToolContext, ToolError, type ToolOutput } from "./types.js";
 
 interface Args {
@@ -68,7 +69,11 @@ export const bashTool: Tool<Args> = {
 /** How to start bash: directly, or wrapped by the sandbox. Throws a ToolError when the sandbox cannot start. */
 async function launcher(script: string, cwd: string, sandbox: ShellSandbox | undefined): Promise<{ file: string; args: string[]; env: NodeJS.ProcessEnv }> {
   const env = { ...process.env, ...SHELL_ENV };
-  if (!sandbox) return { file: "bash", args: ["-c", script], env };
+  if (!sandbox) {
+    const file = onWindows ? gitBash() : "bash";
+    if (!file) throw new ToolError(NO_BASH);
+    return { file, args: ["-c", script], env };
+  }
   try {
     return await sandbox.prepare(script, cwd, env);
   } catch (error) {
@@ -87,7 +92,7 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   // After the command, record where the shell ended up so the next call starts there.
   // In the sandbox the file goes in its private temp folder, which has the same path inside.
   const cwdFile = join(sandbox ? sandbox.tmpDir : tmpdir(), `fry-cwd-${randomUUID()}`);
-  const script = `exec 2>&1\n${args.command}\n__fry_status=$?\npwd -P >| ${shellQuote(cwdFile)} 2>/dev/null\nexit $__fry_status\n`;
+  const script = `exec 2>&1\n${args.command}\n__fry_status=$?\npwd ${onWindows ? "-W" : "-P"} >| ${shellQuote(onWindows ? cwdFile.replaceAll("\\", "/") : cwdFile)} 2>/dev/null\nexit $__fry_status\n`;
   const launch = await launcher(script, cwd, sandbox);
   let child: ChildProcess;
   try {
@@ -95,7 +100,7 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
       cwd,
       env: launch.env,
       stdio: ["ignore", "pipe", "pipe"],
-      detached: true, // its own process group, so the whole tree can be stopped
+      ...ownGroup, // so the whole tree can be stopped
     });
   } catch (error) {
     throw new ToolError(`Could not start bash: ${(error as Error).message}`);
@@ -190,7 +195,7 @@ async function startBackground(command: string, cwd: string, ctx: ToolContext, s
       cwd,
       env: launch.env,
       stdio: ["ignore", fd, fd],
-      detached: true,
+      ...ownGroup,
     });
   } catch (error) {
     throw new ToolError(`Could not start bash: ${(error as Error).message}`);
@@ -259,7 +264,7 @@ async function runForegroundExec(args: Args, cwd: string, ctx: ToolContext, note
   const { launch, notes: before } = await prepareExec(exec, cwdScript(args.command), cwd, false);
   let child: ChildProcess;
   try {
-    child = spawn(launch.file, launch.args, { cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    child = spawn(launch.file, launch.args, { cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"], ...ownGroup });
   } catch (error) {
     await launch.done();
     throw new ToolError(`Could not start ${exec.kind}: ${(error as Error).message}`);
@@ -348,7 +353,7 @@ async function startBackgroundExec(command: string, cwd: string, ctx: ToolContex
   const fd = openSync(logPath, "a");
   let child: ChildProcess;
   try {
-    child = spawn(launch.file, launch.args, { cwd, env: launch.env, stdio: ["ignore", fd, fd], detached: true });
+    child = spawn(launch.file, launch.args, { cwd, env: launch.env, stdio: ["ignore", fd, fd], ...ownGroup });
   } catch (error) {
     await launch.done();
     throw new ToolError(`Could not start ${exec.kind}: ${(error as Error).message}`);
@@ -383,20 +388,13 @@ async function startBackgroundExec(command: string, cwd: string, ctx: ToolContex
   };
 }
 
-function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
-  if (pid === undefined) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    // already gone
-  }
-}
-
 /** The shell's final directory, if the command changed it. */
 function readCwd(file: string, before: string): string | undefined {
   try {
-    const now = readFileSync(file, "utf8").trim();
-    if (!now || !isDirectory(now)) return undefined;
+    const said = readFileSync(file, "utf8").trim();
+    if (!said || !isDirectory(said)) return undefined;
+    // Git's bash writes C:/Users/me.
+    const now = onWindows ? realpath(said) : said;
     return now === realpath(before) ? undefined : now;
   } catch {
     return undefined;

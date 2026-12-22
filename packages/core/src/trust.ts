@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { realish } from "./sandbox/policy.js";
 
 /**
@@ -49,7 +49,7 @@ export class TrustStore {
       const parsed: unknown = JSON.parse(readFileSync(this.file, "utf8"));
       const paths = (parsed as { paths?: unknown } | null)?.paths;
       if (!Array.isArray(paths)) return [];
-      return paths.filter((p): p is string => typeof p === "string" && p.startsWith("/"));
+      return paths.filter((p): p is string => typeof p === "string" && isAbsolute(p));
     } catch {
       return [];
     }

@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { commandSegments, effectiveCommands, hardFloorReason, isReadOnlyCommand, isReadOnlySegment, parseCommand } from "./commands.js";
 import { isInside } from "./tools/files.js";
+import { nativePath, onWindows } from "./windows.js";
 import type { ToolKind } from "./tools/types.js";
 
 /** The tool that runs MCP server tools; `mcp(...)` rules match it. */
@@ -104,18 +105,30 @@ function isProjectConfig(root: string, path: string): boolean {
 }
 
 /** True when a word of the command is a path outside the project: absolute, `~`, or climbing out with `..`. */
-export function shellPathsOutside(command: string, root: string, home: string): boolean {
+export function shellPathsOutside(command: string, root: string, home: string, windows = onWindows): boolean {
   for (const segment of commandSegments(command)) {
     for (const raw of segment.words.slice(1)) {
       const word = raw.startsWith("-") && raw.includes("=") ? raw.slice(raw.indexOf("=") + 1) : raw;
       if (!word || word.startsWith("-")) continue;
+      // On Windows a drive, a backslash or a share can lead anywhere. Bash may have eaten the
+      // backslashes already, so such a word counts as inside only when it plainly is.
+      if (windows && /^[a-z]:|\\|^\/\//i.test(word)) {
+        if (/^[a-z]:[\\/]/i.test(word) && !/(^|[\\/])\.\.([\\/]|$)/.test(word) && within(root, word)) continue;
+        return true;
+      }
       if (!(word.startsWith("/") || word.startsWith("~") || word.split("/").includes(".."))) continue;
       if (/^\/dev\/(null|stdin|stdout|stderr|tty)$/.test(word)) continue;
-      const abs = word === "~" ? home : word.startsWith("~/") ? join(home, word.slice(2)) : word.startsWith("~") ? "/" : resolve(root, word);
+      const abs = word === "~" ? home : word.startsWith("~/") ? join(home, word.slice(2)) : word.startsWith("~") ? "/" : resolve(root, windows ? nativePath(word) : word);
       if (!isInside(root, abs)) return true;
     }
   }
   return false;
+}
+
+/** Whether a full Windows path is the folder or in it, whatever the slashes and case. */
+function within(root: string, path: string): boolean {
+  const plain = (p: string) => p.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+  return plain(path) === plain(root) || plain(path).startsWith(`${plain(root)}/`);
 }
 
 function modeDefault(kind: ToolKind, mode: PermissionMode, outside: boolean, readOnlyShell: boolean, sandboxed: boolean): Verdict["decision"] {
@@ -135,7 +148,8 @@ function floorReason(input: PermissionInput, home: string): string | undefined {
     if (input.kind === "exec" && input.command) return hardFloorReason(input.command, { root: input.root, home });
   } else if (input.kind === "exec" && input.tool !== MCP_TOOL) return hardFloorReason(input.subject, { root: input.root, home });
   if (input.kind === "write") {
-    for (const p of input.paths) {
+    for (const path of input.paths) {
+      const p = onWindows ? path.replaceAll("\\", "/") : path;
       if (/(^|\/)\.git\/(?!info\/exclude$)/i.test(p) || /\/\.git$/i.test(p)) return "writing inside .git directly (use git commands)";
     }
   }
@@ -221,7 +235,7 @@ function shellWords(command: string): string[] {
 function resolvePathWord(word: string, root: string, home: string): string {
   if (word === "~") return home;
   if (word.startsWith("~/")) return join(home, word.slice(2));
-  return resolve(root, word);
+  return resolve(root, onWindows ? nativePath(word) : word);
 }
 
 /** A deny or ask rule: any part of the command, seen through wrappers, is enough. */
