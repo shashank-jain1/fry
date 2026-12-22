@@ -393,7 +393,7 @@ final class Overlay: NSObject {
       refresh()
     case "Marks":
       let list: [JSON] = marks.map { ["kind": $0.kind, "x": whole($0.rect.minX), "y": whole($0.rect.minY), "w": whole($0.rect.width), "h": whole($0.rect.height), "text": $0.text] }
-      let state: JSON = ["marks": list, "bar": item?.button?.title ?? NSNull(), "asks": asks.map { ["id": $0.id] }, "hidden": hidden, "visible": panels.contains(where: \.isVisible), "orb": orb.map { ["state": $0.state, "text": $0.text, "visible": $0.visible, "x": whole($0.frame.minX), "y": whole($0.frame.minY)] as JSON } ?? NSNull()]
+      let state: JSON = ["marks": list, "bar": item?.button?.title ?? NSNull(), "asks": asks.map { ["id": $0.id] }, "hidden": hidden, "visible": panels.contains(where: \.isVisible), "orb": orb.flatMap { $0.state == "asleep" ? nil : $0 }.map { ["state": $0.state, "text": $0.text, "visible": $0.visible, "x": whole($0.frame.minX), "y": whole($0.frame.minY)] as JSON } ?? NSNull()]
       return ["result": String(data: (try? JSONSerialization.data(withJSONObject: state)) ?? Data(), encoding: .utf8) ?? "{}"]
     case "State": return ["result": "{\"locked\":\(screenLocked())}"]
     default: throw Fail("Unknown overlay method \(method).")

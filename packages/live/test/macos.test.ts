@@ -228,6 +228,9 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
       await helper.shell("Orb", [JSON.stringify({ state, ...(text ? { text } : {}) })]);
       await wait(600);
       expect(await orb()).toMatchObject({ state, ...(text ? { text } : {}) });
+      // Nothing else on the screen moves, so two pictures differ only when the orb does.
+      const [a, b] = [await helper.frame(1280, { keepOverlay: true }), (await wait(150), await helper.frame(1280, { keepOverlay: true }))];
+      expect(a.png !== b.png, `${state} moves`).toBe(true);
       if (process.env.FRY_TEST_OUT) writeFileSync(join(process.env.FRY_TEST_OUT, `orb-${state}.png`), Buffer.from((await helper.frame(1280, { keepOverlay: true })).png, "base64"));
     }
     await helper.shell("Clear");

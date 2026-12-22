@@ -91,7 +91,7 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
     expect(all.find((n) => n.role === "password text")).toMatchObject({ password: true });
     expect(all.filter((n) => n.role === "list item").length).toBeLessThan(150);
     // A closed menu is not read.
-    expect(has("menu item", "Say Hello")).toBe(false);
+    expect(all.filter((n) => n.name === "Say Hello")).toEqual([]);
   });
 
   it("fills in and sends the form, and the app reacts as to typing", async () => {

@@ -274,12 +274,13 @@ export default class FryLiveExtension extends Extension {
         this._orb.ease({opacity: 255, scale_x: 1, scale_y: 1, duration: 220, mode: Clutter.AnimationMode.EASE_OUT_BACK});
         // With animations turned off in the settings it stands still and only changes colour. The
         // setting itself, not St's: that is off too wherever the screen is drawn in software.
-        if (new Gio.Settings({schema_id: 'org.gnome.desktop.interface'}).get_boolean('enable-animations')) {
-            this._orbTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ORB_FRAME_MS, () => {
+        const desktop = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
+        this._orbTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ORB_FRAME_MS, () => {
+            // Asked each time: a change in the settings counts at once.
+            if (desktop.get_boolean('enable-animations'))
                 this._orbArt.queue_repaint();
-                return GLib.SOURCE_CONTINUE;
-            });
-        }
+            return GLib.SOURCE_CONTINUE;
+        });
     }
 
     _orbPlace() {

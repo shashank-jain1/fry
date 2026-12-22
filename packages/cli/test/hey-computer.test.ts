@@ -71,7 +71,17 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
   beforeAll(async () => {
     if (!program || !model) throw new Error(`no whisper here: ${JSON.stringify({ program, model })}`);
     if (OUT) mkdirSync(OUT, { recursive: true });
-    ears = whisperServer({ program, model });
+    const server = whisperServer({ program, model });
+    // What was heard, for the log: this speech is made up.
+    ears = {
+      ...server,
+      transcribe: async (wav2, signal) => {
+        const t = performance.now();
+        const heard = await server.transcribe(wav2, signal).catch((e: unknown) => `(${String(e)})`);
+        console.log(`heard in ${Math.round(performance.now() - t)} ms, ${((wav2.length - 44) / 32_000).toFixed(1)} s of sound: ${heard}`);
+        return heard;
+      },
+    };
     let file = "";
     if (mac) {
       file = join(dir, "form");
@@ -79,7 +89,9 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
     } else file = buildForm();
     form = spawn(file, [], { stdio: ["ignore", "pipe", "inherit"] });
     form.stdout!.on("data", (b: Buffer) => (printed += b.toString()));
+    const t = performance.now();
     await ears.start();
+    console.log(`speech server ready in ${Math.round(performance.now() - t)} ms`);
   }, 240_000);
 
   afterAll(() => {

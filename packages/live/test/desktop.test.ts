@@ -303,6 +303,10 @@ describe.skipIf(skip)("Fry Live in a private GNOME session", () => {
     await waitFor(async () => (await orb()) === null, 2000);
     const animations = (on: boolean) => execFileSync("gsettings", ["set", "org.gnome.desktop.interface", "enable-animations", String(on)], { env: session.env });
     animations(true);
+    // The new setting reaches the shell a moment later.
+    await helper.shell("Orb", ['{"state":"listening"}']);
+    const first = (await orb())!.frames;
+    await waitFor(async () => (await orb())!.frames > first + 3, 5000);
     for (const [state, text, shown] of [["listening", undefined, "Listening…"], ["thinking", undefined, "Thinking…"], ["working", "Working in Files", "Working in Files"], ["speaking", "It's 9:05 AM.", "It's 9:05 AM."], ["asking", undefined, "Yes or no?"]] as const) {
       await helper.shell("Orb", [JSON.stringify({ state, ...(text ? { text } : {}) })]);
       await new Promise((r) => setTimeout(r, 350));

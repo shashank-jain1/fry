@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readdirSync } from "node:fs";
 import { createServer } from "node:net";
+import { availableParallelism } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { cleanTranscript, type SttConfig, type Transcriber } from "@fry/live";
 
@@ -67,8 +68,28 @@ function freePort(): Promise<number> {
   });
 }
 
+/**
+ * How many threads whisper gets. It waits for all of them at each step by spinning, so more threads
+ * than cores makes it many times slower, and half the logical ones are often not cores at all.
+ */
+export function whisperThreads(cores = availableParallelism()): number {
+  return cores <= 4 ? Math.max(1, cores - 1) : Math.min(8, Math.ceil(cores / 2));
+}
+
 /** Seconds of audio in a 16 kHz mono 16-bit WAV. */
 const seconds = (wav: Buffer) => Math.max(0, wav.length - 44) / 32_000;
+
+/** One second of nothing, as a WAV. */
+function silence(): Buffer {
+  const wav = Buffer.alloc(44 + 32_000);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write("WAVEfmt ", 8);
+  [16, 0x00010001, 16_000, 32_000, 0x00100002].forEach((v, i) => wav.writeUInt32LE(v, 16 + i * 4));
+  wav.write("data", 36);
+  wav.writeUInt32LE(32_000, 40);
+  return wav;
+}
 
 export function whisperServer(opts: { program: string; model: string; threads?: number; language?: string }): WhisperServer {
   let child: ChildProcess | undefined;
@@ -77,7 +98,7 @@ export function whisperServer(opts: { program: string; model: string; threads?: 
 
   const boot = async () => {
     port = await freePort();
-    const args = ["-m", opts.model, "--host", "127.0.0.1", "--port", String(port), "-t", String(opts.threads ?? 8), "-nt", ...(opts.language ? ["-l", opts.language] : [])];
+    const args = ["-m", opts.model, "--host", "127.0.0.1", "--port", String(port), "-t", String(opts.threads ?? whisperThreads()), "-nt", ...(opts.language ? ["-l", opts.language] : [])];
     let said = "";
     const started = spawn(opts.program, args, { stdio: ["ignore", "ignore", "pipe"] });
     child = started;
@@ -93,13 +114,28 @@ export function whisperServer(opts: { program: string; model: string; threads?: 
       if (ended) throw new Error(`The speech server did not start (${ended}).`);
       try {
         await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) });
-        return;
       } catch {
         await new Promise((r) => setTimeout(r, 60));
+        continue;
       }
+      // The first time takes longer (on a Mac the GPU's programs are built): better now than on the first words.
+      await infer(silence(), AbortSignal.timeout(20_000)).catch(() => {});
+      return;
     }
     started.kill();
     throw new Error("The speech server did not start in time.");
+  };
+  const infer = async (wav: Buffer, signal: AbortSignal): Promise<string> => {
+    const form = new FormData();
+    form.append("file", new Blob([new Uint8Array(wav)], { type: "audio/wav" }), "speech.wav");
+    form.append("response_format", "json");
+    form.append("temperature", "0");
+    // The part of whisper's 30-second window to work on: an utterance is short, and this is most of the time.
+    form.append("audio_ctx", String(Math.min(1500, Math.max(512, Math.ceil((seconds(wav) + 2) * 50)))));
+    const res = await fetch(`http://127.0.0.1:${port}/inference`, { method: "POST", body: form, signal });
+    if (!res.ok) throw new Error(`Speech to text failed: ${res.status}`);
+    const body = (await res.json()) as { text?: unknown };
+    return typeof body.text === "string" ? cleanTranscript(body.text) : "";
   };
   const start = () => (starting ??= boot().catch((e: unknown) => {
     starting = undefined;
@@ -117,17 +153,8 @@ export function whisperServer(opts: { program: string; model: string; threads?: 
     async transcribe(wav, signal) {
       if (!child) starting = undefined;
       await start();
-      const form = new FormData();
-      form.append("file", new Blob([new Uint8Array(wav)], { type: "audio/wav" }), "speech.wav");
-      form.append("response_format", "json");
-      form.append("temperature", "0");
-      // The part of whisper's 30-second window to work on: an utterance is short, and this is most of the time.
-      form.append("audio_ctx", String(Math.min(1500, Math.max(512, Math.ceil((seconds(wav) + 2) * 50)))));
       const timeout = AbortSignal.timeout(30_000);
-      const res = await fetch(`http://127.0.0.1:${port}/inference`, { method: "POST", body: form, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-      if (!res.ok) throw new Error(`Speech to text failed: ${res.status}`);
-      const body = (await res.json()) as { text?: unknown };
-      return typeof body.text === "string" ? cleanTranscript(body.text) : "";
+      return infer(wav, signal ? AbortSignal.any([signal, timeout]) : timeout);
     },
   };
 }

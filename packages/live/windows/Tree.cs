@@ -181,6 +181,8 @@ class Tree {
       bool list = parent.Role == "list" || parent.Role == "tree" || parent.Role == "table";
       if (list && Uia.Has(k, AutomationElement.IsOffscreenProperty) && i > 100) { parent.Data["truncated"] = true; continue; }
       if (budget-- <= 0) { Truncated = true; parent.Data["truncated"] = true; return; }
+      // Older apps keep a menu's items when it is closed, and say only that they are not shown.
+      if (type == ControlType.MenuItem && parent.Role == "menu item" && (Uia.Has(k, AutomationElement.IsOffscreenProperty) || k.Cached.BoundingRectangle.IsEmpty || k.Cached.BoundingRectangle.Width <= 0)) continue;
       var n = Describe(k, parent.Path.Concat(new[] { i }).ToArray(), origin);
       parent.Children.Add(n);
       // It says the window's title again, and changes with it.
