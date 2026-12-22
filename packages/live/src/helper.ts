@@ -223,7 +223,7 @@ export function connectHelper(child: ChildProcess): Promise<HelperApi> {
     permissions: (opts = {}) => call("permissions", { ...opts }),
     activate: (app) => call("activate", { app }),
     apps: () => call("apps"),
-    tree: (app, maxNodes) => call("tree", { app, ...(maxNodes ? { maxNodes } : {}) }),
+    tree: (app, maxNodes) => call("tree", { app, ...(maxNodes ? { maxNodes } : {}) }, 20_000),
     bounds: (req) => call("bounds", { ...req }),
     shell: ((method: string, args: unknown[] = []) => call("shell", { method, args })) as HelperApi["shell"],
     takeover: () => call("takeover"),

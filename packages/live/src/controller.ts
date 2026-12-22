@@ -1,4 +1,4 @@
-import { appBlackedOut, type Blackout, blackout as defaultBlackout, gateForElement, gateForKeys, titleBlackedOut } from "./gates.js";
+import { appBlackedOut, type Blackout, blackout as defaultBlackout, gateForElement, gateForKeys, gateForText, titleBlackedOut } from "./gates.js";
 import type { AppInfo, HelperApi, Rect, ShellWindow } from "./helper.js";
 import { diffLines, type Element, formatTree, RefTable } from "./tree.js";
 
@@ -465,8 +465,15 @@ export class LiveController {
   /** Why a batch needs the user's approval whatever the mode, or undefined (§10). */
   gate(app: string, actions: LiveAction[]): string | undefined {
     const v = this.viewFor(app);
-    const focus = v ? [...v.elements.values()].find((e) => e.states.includes("focused")) : undefined;
+    let focus = v ? [...v.elements.values()].find((e) => e.states.includes("focused")) : undefined;
     for (const a of actions) {
+      const target = "ref" in a && a.ref ? v?.elements.get(a.ref) : undefined;
+      // What an earlier step of the batch puts the cursor in is where a later one types.
+      if (target && (a.do === "focus" || a.do === "click" || a.do === "set") && /text|entry|terminal|document/.test(target.role)) focus = target;
+      if (a.do === "type" || a.do === "set") {
+        const why = gateForText(a.text, a.do === "set" ? target : focus, app);
+        if (why) return `${app}: ${JSON.stringify(a.text.trim().slice(0, 80))} — ${why}`;
+      }
       if (a.do === "key") {
         const why = gateForKeys(a.keys, focus, app);
         if (why) return `${app}: ${a.keys} — ${why}`;

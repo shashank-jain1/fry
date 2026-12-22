@@ -79,6 +79,23 @@ describe.skipIf(skip)("Fry Live on Windows", () => {
     expect(await helper.locked()).toEqual({ locked: false });
   });
 
+  it("reads an app that has only just started", async () => {
+    const program = buildForm();
+    const took: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const pids = new Set((await helper.apps()).flatMap((a) => (a.name === APP ? [a.windows.length] : [])));
+      const again = spawn(program, [], { stdio: ["ignore", "ignore", "inherit"] });
+      await waitFor(async () => (await helper.apps()).some((a) => a.name === APP && !pids.has(a.windows.length)), "another form");
+      const t = performance.now();
+      const tree = await helper.tree(APP);
+      took.push(Math.round(performance.now() - t));
+      expect(tree.root.children!.length).toBeGreaterThan(2);
+      again.kill();
+      await waitFor(async () => (await helper.apps()).some((a) => a.name === APP && a.windows.length === 2), "it to close");
+    }
+    console.log("trees of an app that just started (ms):", took.join(", "));
+  }, 90_000);
+
   it("reads controls with the names a person would give them", async () => {
     const tree = await timed("tree: form", () => helper.tree(APP));
     const all = walk(tree.root);

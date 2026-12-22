@@ -2,7 +2,7 @@ import { EventLog, Session, type SessionEvent } from "@fry/core";
 import { describe, expect, it } from "vitest";
 import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
 import { describeAction, LiveController, screenOrigin, unmet } from "../src/controller.js";
-import { appBlackedOut, blackout, gateForElement, gateForKeys } from "../src/gates.js";
+import { appBlackedOut, blackout, gateForElement, gateForKeys, gateForText } from "../src/gates.js";
 import { liveTools } from "../src/tools.js";
 import { diffLines, formatTree, type RawTree, RefTable } from "../src/tree.js";
 import { FakeHelper, mailApp } from "./fake-helper.js";
@@ -97,6 +97,18 @@ describe("the tree as the model reads it", () => {
 });
 
 describe("review gates and blackout", () => {
+  it("gates typing where typing runs a command", () => {
+    const code = { role: "text", name: "Terminal 1, bash" };
+    expect(gateForText("rm -rf build\n", code, "Code")).toMatch(/runs a command/);
+    expect(gateForText("rm -rf build", code, "Code")).toBeUndefined();
+    expect(gateForKeys("Return", { ...code, window: "" }, "Code")).toMatch(/runs a command/);
+    expect(gateForText("two\nlines", { role: "text", name: "Notes" }, "Notes")).toBeUndefined();
+    const bar = { role: "text", name: "Address Bar" };
+    for (const t of ["cmd /c del *", "powershell", "C:\\Windows\\System32\\calc.exe", "calc"]) expect(gateForText(t, bar, "Windows Explorer"), t).toMatch(/start a program/);
+    for (const t of ["C:\\Users\\me\\Downloads", "Documents", "%USERPROFILE%\\Desktop", "D:/photos"]) expect(gateForText(t, bar, "Windows Explorer"), t).toBeUndefined();
+    expect(gateForText("cmd", { role: "text", name: "Address and search bar" }, "Microsoft Edge")).toBeUndefined();
+  });
+
   it("gates presses that send, delete, pay or install, and not lookalikes", () => {
     const gated = (role: string, name: string, title = "") => gateForElement({ role, name }, title);
     expect(gated("button", "Send")).toMatch(/sends/);

@@ -68,6 +68,24 @@ static class Clock {
   }
 }
 
+/// Work that asks another program, which may never answer.
+static class Limited {
+  /// Do it on a thread of its own; false when it takes longer than this. The thread is left to end by itself.
+  public static bool Run<T>(int ms, Func<T> f, out T result) {
+    T got = default(T);
+    Exception problem = null;
+    var done = new ManualResetEvent(false);
+    var t = new Thread(delegate() { try { got = f(); } catch (Exception e) { problem = e; } done.Set(); });
+    t.IsBackground = true;
+    t.SetApartmentState(ApartmentState.MTA);
+    t.Start();
+    bool intime = done.WaitOne(ms);
+    result = intime ? got : default(T);
+    if (intime && problem != null) throw problem;
+    return intime;
+  }
+}
+
 /// One thread that does its jobs in order.
 class Worker {
   readonly Queue<Action> jobs = new Queue<Action>();
@@ -110,6 +128,7 @@ static class Native {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);

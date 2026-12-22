@@ -133,14 +133,16 @@ class Tree {
   Node Window(IntPtr h, int index, string title, IntPtr front) {
     AutomationElement e;
     try {
-      e = Uia.Read(AutomationElement.FromHandle(h));
+      e = ReadWindow(h, title);
+      if (e == null) return null;
       // Browsers and Electron apps build their page only once someone asks for it.
       if (Native.Class(h).StartsWith("Chrome_WidgetWin") && !Native.IsIconic(h)) {
         var seen = e;
         Clock.Until(3000, delegate { seen = Uia.Read(AutomationElement.FromHandle(h)); return PageReady(seen, 0); }, 80);
         e = seen;
       }
-    } catch (Exception) { return null; }
+    } catch (Fail) { throw; }
+    catch (Exception) { return null; }
     var frame = Native.Frame(h);
     var origin = new System.Windows.Rect(frame.Left, frame.Top, Math.Max(0, frame.Width), Math.Max(0, frame.Height));
     var n = Describe(e, new[] { index }, origin);
@@ -156,6 +158,18 @@ class Tree {
     }
     Fill(n, e, origin, 1);
     return n;
+  }
+
+  /// An app that has just started, or is busy, can leave a question unanswered for good: ask again.
+  static AutomationElement ReadWindow(IntPtr h, string title) {
+    AutomationElement e;
+    foreach (int ms in new[] { 2500, 4000, 5000 }) {
+      if (Limited.Run(ms, () => Uia.Read(AutomationElement.FromHandle(h)), out e)) return e;
+      if (Native.IsHungAppWindow(h)) break;
+    }
+    // A menu or list that went away meanwhile is no reason to fail.
+    if (title == null || !Native.IsWindow(h)) return null;
+    throw new Fail("The window \"" + title + "\" is not answering. It may be busy: wait a little and look again.");
   }
 
   /// A page with something in it: an empty one is still being built.

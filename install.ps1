@@ -60,7 +60,7 @@
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
     try {
       $old = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-      $new = (@(& $change @($old -split ';' | Where-Object { $_ })) -join ';')
+      $new = [string](& $change $old)
       if ($new -eq $old) { return $false }
       $key.SetValue('Path', $new, 'ExpandString')
     } finally { $key.Close() }
@@ -85,7 +85,8 @@
     try { Remove-Item -Recurse -Force -LiteralPath $app } catch { throw "Some files in $app are in use. Stop Fry (fry hey stop) and run this again." }
     Remove-Item -Force -LiteralPath $command
     if (-not (Get-ChildItem $bin)) { Remove-Item -LiteralPath $bin }
-    Edit-UserPath { param($parts) $parts | Where-Object { $_ -ne $bin } } | Out-Null
+    # Taken out the way it was put in, so the rest is exactly as it was.
+    Edit-UserPath { param($old) if ($old.EndsWith(";$bin")) { $old.Substring(0, $old.Length - $bin.Length - 1) } else { $old.Replace("$bin;", '') } } | Out-Null
     Write-Host "Fry is removed. Your settings ($HOME\.config\fry) and sessions ($HOME\.local\share\fry) are still there."
     return
   }
@@ -162,7 +163,7 @@
     if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) { Write-Host 'Fry runs commands in the shell that comes with Git for Windows, which is not here yet. To add it: winget install Git.Git' }
     if ($env:FRY_NO_MODIFY_PATH -eq '1') { Write-Host "$bin is not added to your PATH. Run Fry with: $command" }
     else {
-      if (Edit-UserPath { param($parts) @($parts | Where-Object { $_ -ne $bin }) + $bin }) { Write-Host "Added $bin to your PATH." }
+      if (Edit-UserPath { param($old) if (($old -split ';') -contains $bin) { $old } elseif ($old -eq '') { $bin } elseif ($old.EndsWith(';')) { "$old$bin;" } else { "$old;$bin" } }) { Write-Host "Added $bin to your PATH." }
       if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$env:Path;$bin" }
       Write-Host 'Run: fry'
     }

@@ -8,7 +8,7 @@ import type { Element } from "./tree.js";
 /** Words that make pressing an element irreversible, with why, in the order they are checked. */
 const GATED: [RegExp, string][] = [
   [/\b(send|post|publish|reply( all)?|tweet|share|submit (order|payment))\b/i, "it sends or publishes something"],
-  [/\b(delete|remove|erase|discard|destroy|wipe|empty (the )?trash|move to (the )?trash|uninstall|format)\b/i, "it deletes something"],
+  [/\b(delete|remove|erase|discard|destroy|wipe|don['’]?t save|empty (the )?trash|move to (the )?trash|uninstall|format)\b/i, "it deletes something"],
   [/\b(pay|buy|purchase|order|check ?out|subscribe|donate|transfer|place order|confirm payment)\b/i, "it spends money"],
   [/\b(install|update (the )?system|upgrade|sign out|log ?out|shut ?down|restart|reboot|power off)\b/i, "it changes the system or ends the session"],
   [/\b(security|privacy|firewall|password|passkey|two-factor|2fa|encryption|permissions?)\b/i, "it changes security settings"],
@@ -31,9 +31,22 @@ export function gateForElement(el: Pick<Element, "role" | "name">, windowTitle =
   return undefined;
 }
 
+/** A terminal, also as a part of another app: an editor's terminal panel. */
+const isTerminal = (el: Pick<Element, "role" | "name"> | undefined): boolean => el !== undefined && (el.role === "terminal" || (/text|entry|document/.test(el.role) && /^terminal\b/i.test(el.name.trim())));
+
+/** Why typing this text there is gated, or undefined: some places run what they are given. */
+export function gateForText(text: string, el: Pick<Element, "role" | "name"> | undefined, appName = ""): string | undefined {
+  if (isTerminal(el) && /[\r\n]/.test(text)) return "it runs a command";
+  // Windows Explorer's address bar starts programs. A folder's address is harmless.
+  if (/^(windows |file )?explorer$/i.test(appName) && el && /address|location/i.test(el.name) && !/^\s*([a-z]:[\\/][^"&|]*|\\\\[^"&|]*|%\w+%[^"&|.]*|downloads|documents|desktop|pictures|music|videos)\s*$/i.test(text)) return "it may start a program";
+  if (/^(windows |file )?explorer$/i.test(appName) && el && /address|location/i.test(el.name) && /\.(exe|bat|cmd|com|ps1|vbs|js|msi|lnk|scr|hta)\s*$/i.test(text)) return "it may start a program";
+  return undefined;
+}
+
 /** Why a key combination is gated where focus is, or undefined. */
 export function gateForKeys(combo: string, focus?: Pick<Element, "role" | "name" | "window">, appName = ""): string | undefined {
   const keys = combo.toLowerCase().replace(/\s+/g, "");
+  if (/(^|\+)(return|enter)$/.test(keys) && isTerminal(focus)) return "it runs a command";
   if (/(^|\+)delete$/.test(keys) && focus && /list|table|tree|icon|layered pane|canvas/.test(focus.role)) return "it deletes the selection";
   if (/(^|\+)delete$/.test(keys) && keys.includes("shift")) return "it deletes for good";
   // macOS: Command-Delete moves the selection to the Trash, in the Finder wherever focus is.

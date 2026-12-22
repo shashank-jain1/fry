@@ -3,8 +3,9 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync } from "node
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { sandboxAvailable } from "@fry/core";
-import { liveMissing, macHelperState, overlayStatus, startHelper } from "@fry/live";
+import { gitBash, sandboxAvailable } from "@fry/core";
+import { liveMissing, macHelperState, overlayStatus, startHelper, windowsHelperState } from "@fry/live";
+import { findWhisper, staysLocal } from "./assistant/whisper.js";
 import { type FryConfig, loadConfig, withProjectSettings } from "./config.js";
 
 /**
@@ -199,8 +200,13 @@ export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
   }
 
   // Fry Live (Phases 8 and 9): optional.
-  if (process.platform === "linux" || process.platform === "darwin") {
+  if (process.platform === "win32") {
+    const bash = gitBash(ctx.env);
+    add({ area: "Shell", status: bash ? "ok" : "warn", detail: bash ? `Git for Windows' bash at ${bash}` : "no bash: Fry cannot run shell commands", ...(bash ? {} : { fix: "winget install Git.Git" }) });
+  }
+  if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") {
     const mac = process.platform === "darwin";
+    const windows = process.platform === "win32";
     const missing = liveMissing(ctx.env);
     const desktop = ctx.env.XDG_CURRENT_DESKTOP ?? "";
     add({
@@ -210,13 +216,15 @@ export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
         missing.length === 0
           ? mac
             ? await macLive(ctx.env)
+            : windows
+              ? `ready${windowsHelperState(ctx.env).path ? "" : "; its driver is compiled the first time"} · \`fry live --apps notepad\``
             : `ready on ${desktop || "this desktop"}${/gnome/i.test(desktop) ? "" : " (made for GNOME; elsewhere taking over and switching apps may not work)"} · \`fry live --apps …\``
           : `not available (optional): needs ${missing.join("; ")}`,
       ...(missing.length === 0 ? {} : { fix: "See docs/user/live.md." }),
     });
     if (missing.length === 0) {
       const o = overlayStatus(ctx.env);
-      if (!mac) add({
+      if (!mac && !windows) add({
         area: "Live overlay",
         status: "ok",
         // No state: GNOME has not seen the files yet, which on Wayland takes a new login.
@@ -246,6 +254,10 @@ export async function runDoctor(ctx: DoctorContext): Promise<Check[]> {
         detail: sttText ? `speech to text: ${sttText} · /voice on, or fry live --voice` : "off (optional): needs speech to text",
         ...(sttText ? {} : { fix: "fry auth set openai (or groq), or set live.voice.stt to a local whisper; see docs/user/live.md" }),
       });
+      // Hey Fry (Phase 10 §4): its name is heard only with speech to text on this computer.
+      const ears = findWhisper(stt, ctx.dataDir);
+      const local = (ears.program !== undefined && ears.model !== undefined) || staysLocal(stt);
+      add({ area: "Hey Fry", status: "ok", detail: local ? "ready: say its name once `fry hey` runs" : "cannot hear its name yet (optional)", ...(local ? {} : { fix: "fry hey setup" }) });
     }
   }
 
