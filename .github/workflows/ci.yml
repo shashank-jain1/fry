@@ -2,15 +2,23 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, macos-driver]
   pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -19,6 +27,7 @@ jobs:
           node-version: 24
       - run: corepack enable
       - name: Sandbox tools
+        if: runner.os == 'Linux'
         # bubblewrap needs unprivileged user namespaces, which Ubuntu 24.04 restricts by default.
         run: |
           sudo apt-get update -qq
@@ -27,10 +36,70 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
-      - run: pnpm build
-      - name: Package and install from the tarball
-        run: |
-          node scripts/package.mjs --skip-build --out "$RUNNER_TEMP/rel"
-          HOME="$RUNNER_TEMP/home" FRY_TARBALL="$RUNNER_TEMP/rel/fry.tar.gz" sh install.sh
-          "$RUNNER_TEMP/home/.local/bin/fry" --version
-          (cd "$RUNNER_TEMP" && HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/home/.local/bin/fry" -p -m demo "hello")
+
+  # Fry Live's macOS driver (Phase 9): built for both processors, then driving real apps.
+  mac-driver:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: packages/live/macos/build.sh "$RUNNER_TEMP/fry-live-helper" arm64 x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fry-live-helper
+          path: ${{ runner.temp }}/fry-live-helper
+      - name: Drive real apps
+        env:
+          FRY_MAC_DESKTOP_TESTS: "1"
+          FRY_LIVE_HELPER: ${{ runner.temp }}/fry-live-helper
+          FRY_TEST_OUT: ${{ runner.temp }}
+        run: pnpm exec vitest run packages/live/test/macos.test.ts --testTimeout 30000
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: ${{ runner.temp }}/*.png
+
+  package:
+    needs: mac-driver
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: fry-live-helper
+          path: ${{ runner.temp }}/mac
+      - run: node scripts/package.mjs --out "$RUNNER_TEMP/rel" --mac-helper "$RUNNER_TEMP/mac/fry-live-helper"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/rel
+
+  # The one-line install on computers with no Node.js, on every system there is a build for.
+  install:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/rel
+      - name: Install, run and remove
+        run: sh scripts/check-install.sh "$RUNNER_TEMP/rel/fry.tar.gz"
