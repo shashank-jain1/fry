@@ -57,14 +57,18 @@ export function mayGoAhead(request: PermissionRequest, args: Record<string, unkn
 const PRIVATE_PART = /^(\..+|library|appdata|programdata)$/i;
 const full = (path: string, cwd: string, home: string) => (path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : isAbsolute(path) ? resolve(path) : resolve(cwd, path));
 
+/** Whether a full path is the folder or in it. On another Windows drive, "relative" gives a full path. */
+const inside = (folder: string, path: string) => {
+  const rel = relative(folder, path);
+  return !rel.startsWith("..") && !isAbsolute(rel);
+};
+
 /** A place that holds no keys, mail stores or settings. */
 function ordinaryPath(path: string, cwd: string, home: string): boolean {
   const at = full(path, cwd, home);
-  const own = relative(cwd, at);
-  if (!own.startsWith("..") && !isAbsolute(own)) return true;
-  const inHome = relative(home, at);
+  if (inside(cwd, at)) return true;
   // Only the part below the user's folder says what a place is: that folder itself may lie anywhere.
-  if (!inHome.startsWith("..") && !isAbsolute(inHome)) return !inHome.split(sep).some((p) => PRIVATE_PART.test(p));
+  if (inside(home, at)) return !relative(home, at).split(sep).some((p) => PRIVATE_PART.test(p));
   return !at.split(/[\\/]/).some((p) => PRIVATE_PART.test(p)) && !/^(\/(etc|private|proc|sys|root|var)|[a-z]:\\windows)([\\/]|$)/i.test(at);
 }
 
@@ -107,7 +111,7 @@ export function ordinaryCommand(command: string, cwd: string, home: string): boo
     // By its bare name, or where the system keeps its programs: "./say" is anybody's.
     switch (name.replace(/^(\/usr)?\/s?bin\/(?=[^/]+$)/, "")) {
       case "cd":
-        return args.length === 1 && ordinaryPath(args[0]!, cwd, home) && !relative(home, full(args[0]!, cwd, home)).startsWith("..");
+        return args.length === 1 && ordinaryPath(args[0]!, cwd, home) && inside(home, full(args[0]!, cwd, home));
       case "say":
         return !args.some((a) => /^(-o|--output|-f|--input|-n|--network)/.test(a));
       case "wpctl":
@@ -202,10 +206,9 @@ const RUNS = /\.(pyw?|rb|pl|php|js|jse|mjs|wsf|hta|reg|scr|com|msc|appimage|run|
 /** A file or folder in the user's own folder, and not one that settings or start-up live in. */
 export function ownFile(path: string, cwd: string, home: string): boolean {
   const at = full(path, cwd, home);
-  const inHome = relative(home, at);
-  const own = !relative(cwd, at).startsWith("..") && !isAbsolute(relative(cwd, at));
-  if (!own && (inHome.startsWith("..") || isAbsolute(inHome))) return false;
-  const parts = (own ? relative(cwd, at) : inHome).split(sep);
+  const own = inside(cwd, at);
+  if (!own && !inside(home, at)) return false;
+  const parts = relative(own ? cwd : home, at).split(sep);
   // Dot files, macOS's Library (LaunchAgents) and Windows's AppData (Startup) can start programs.
   return !parts.some((p) => p.startsWith(".") || /^(library|appdata|bin|scripts)$/i.test(p)) && !STARTS.test(at);
 }
