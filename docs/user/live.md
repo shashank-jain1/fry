@@ -18,6 +18,10 @@ Or, inside `fry` (or the GUI, `fry gui`):
 /live files,firefox
 ```
 
+**Which model.** Fry Live runs on any of Fry's own models (with an API key), or on **Claude Code** (`agent/claude/…`, your own Claude login, no key needed). With Claude Code, Fry hands it the live tools through a small server on `127.0.0.1`, protected by a random token kept in a private file, that lives only as long as the session; every call still goes through Fry's approvals and gates, on the tool card claude already shows. Turning live control on or off restarts `claude` on the same conversation, so the tools appear or go. Other agents (OpenCode, Copilot, Hermes) cannot take Fry's tools yet, and `/live` says so.
+
+With Claude Code, auto mode has no guardian to ask (the guardian needs one of Fry's own models), so every batch is asked about. Use `/mode full` to let batches run, while gates (send, delete, pay, settings) still ask.
+
 You must name the apps Fry may use: `--apps all` allows every app, except the ones that are always hidden (below). `/live` adds the live tools to the session you are in; `fry live` starts a new session in the current folder.
 
 The first time Fry acts, GNOME asks whether to share the screen. Choose **Share** and turn on **Allow Remote Interaction**. GNOME then shows an orange screen-sharing icon in the top bar for as long as Fry Live is on. With **Remember This Selection** ticked, Fry is not asked again; `fry live --forget` makes it ask again next time.

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +10,11 @@ import {
   type AgentSpec,
   type AgentTransport,
   type AgentUpdate,
+  type AnyTool,
   agentModel,
+  claudeToolArgs,
+  fryToolName,
+  startToolServer,
   agentParts,
   checkPermission,
   claudeCodeArgs,
@@ -930,5 +934,119 @@ describe("setting agents up", () => {
     expect(agentRecipe("copilot")?.setup?.command).toEqual(["copilot", "login"]);
     expect(agentRecipe("claude")?.setup?.command).toEqual(["claude", "auth", "login"]);
     expect(providerRecipe("github-copilot")).toMatchObject({ agent: "copilot", keyWorks: false });
+  });
+});
+
+// ── Fry's own tools for Claude Code (Phase 8: live control) ──────
+
+describe("Fry's tools for an agent", () => {
+  const FAKE = fileURLToPath(new URL("./fixtures/claude-code.mjs", import.meta.url));
+  const claudeHost = (env: Record<string, string> = {}) => {
+    const spec: AgentSpec = { id: "claude", name: "Claude Agent", command: process.execPath, args: [FAKE, "--tools", "Read,Bash"], protocol: "claude-code", env, source: "known", status: "ready" };
+    return { host: createAcpHost({ agents: () => [spec], cancelGraceMs: 500 }), spec };
+  };
+  const ran: Record<string, unknown>[] = [];
+  const liveAct: AnyTool = {
+    name: "live_act",
+    description: "Act on an app.",
+    parameters: { type: "object", properties: { app: { type: "string" }, send: { type: "boolean" } }, required: ["app"] },
+    kind: "exec",
+    describe: (args: { app: string; send?: boolean }) => ({ subject: args.app, paths: [], title: `act on ${args.app}`, ...(args.send ? { gate: "it sends a message" } : {}) }),
+    execute: async (args: Record<string, unknown>) => {
+      ran.push(args);
+      return { content: `did ${String(args.app)}`, images: [{ data: "aGk=", mimeType: "image/png" }] };
+    },
+  };
+  afterEach(() => {
+    ran.length = 0;
+  });
+
+  it("serves tools over MCP only with the token, never to a browser page", async () => {
+    const server = await startToolServer({ list: () => [{ name: "t", description: "d", parameters: { properties: {} } }], call: async (_n, a, id) => ({ content: `ok ${JSON.stringify(a)} ${id}`, isError: false }) });
+    try {
+      const post = (body: unknown, headers: Record<string, string> = {}) =>
+        fetch(server.url, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${server.token}`, ...headers }, body: JSON.stringify(body) });
+      expect((await post({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { authorization: "Bearer nope" })).status).toBe(401);
+      expect((await post({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { origin: "http://evil.example" })).status).toBe(403);
+      expect((await fetch(server.url, { headers: { authorization: `Bearer ${server.token}` } })).status).toBe(405);
+      expect((await post({ jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
+      const init = (await (await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } })).json()) as { result: { protocolVersion: string; capabilities: unknown } };
+      expect(init.result).toMatchObject({ protocolVersion: "2025-03-26", capabilities: { tools: {} } });
+      const list = (await (await post({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json()) as { result: { tools: { name: string; inputSchema: { type: string } }[] } };
+      expect(list.result.tools).toEqual([{ name: "t", description: "d", inputSchema: { type: "object", properties: {} } }]);
+      const call = (await (await post({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "t", arguments: { a: 1 }, _meta: { "claudecode/toolUseId": "tu9" } } })).json()) as { result: unknown };
+      expect(call.result).toEqual({ content: [{ type: "text", text: 'ok {"a":1} tu9' }], isError: false });
+      const missing = (await (await post({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "rm" } })).json()) as { error: { message: string } };
+      expect(missing.error.message).toMatch(/no tool called rm/);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("names Fry's tools and writes claude's MCP config privately, then removes it", () => {
+    expect(fryToolName("mcp__fry__live_act", ["live_act"])).toBe("live_act");
+    // Only tools Fry offered: anything else under the prefix is claude's business.
+    expect(fryToolName("mcp__fry__other", ["live_act"])).toBeUndefined();
+    expect(fryToolName("Bash", ["live_act"])).toBeUndefined();
+    const out = claudeToolArgs({ url: "http://127.0.0.1:1/mcp", token: "secret", names: ["live_act"], prompt: "Use live." }, ["--tools", "Read,Bash"]);
+    const file = out.args[out.args.indexOf("--mcp-config") + 1]!;
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ mcpServers: { fry: { type: "http", url: "http://127.0.0.1:1/mcp", headers: { Authorization: "Bearer secret" } } } });
+    expect(out.args).toEqual(expect.arrayContaining(["--append-system-prompt", "Use live."]));
+    expect(out.extra).toEqual(["--tools", "Read,Bash,mcp__fry__live_act"]);
+    out.cleanup();
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("runs claude's calls to attached tools through Fry's gates, on claude's own card", async () => {
+    const dir = tmp();
+    const argsFile = join(dir, "args.json");
+    const logFile = join(dir, "log.txt");
+    const { host, spec } = claudeHost({ FAKE_CLAUDE_ARGS: argsFile, FAKE_CLAUDE_LOG: logFile });
+    const { session, seen } = agentSession(host, { model: agentModel(spec), mode: "full" });
+    expect(session.attachedToolsReach()).toBe(true);
+    await session.prompt("hello");
+    // No tools yet: claude starts without Fry's server.
+    expect(JSON.parse(readFileSync(argsFile, "utf8"))).not.toContain("--mcp-config");
+
+    session.attachTools("live", [liveAct], "Live control is on.");
+    await session.prompt('fry live_act {"app":"gedit"}');
+    const args = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
+    // Started again on the same conversation, with the tools and their prompt.
+    expect(args).toEqual(expect.arrayContaining(["--mcp-config", "--append-system-prompt", "Live control is on.", "--resume"]));
+    expect(args[args.indexOf("--tools") + 1]).toBe("Read,Bash,mcp__fry__live_act");
+    const log = readFileSync(logFile, "utf8");
+    expect(log).toContain("fry-permission:allow");
+    expect(log).toContain("fry-tools:live_act");
+    expect(ran).toEqual([{ app: "gedit" }]);
+    expect(replies(session).at(-1)).toBe("tool said: did gedit (+1 image)");
+    // Full mode runs it without asking, and no second Fry card is drawn.
+    expect(seen.filter((e) => e.type === "permission.requested")).toHaveLength(0);
+    expect(seen.filter((e) => e.type === "tool.started")).toHaveLength(0);
+
+    // A gate asks in every mode, on claude's card (its tool_use id).
+    const asked: string[] = [];
+    session.subscribe((e) => {
+      if (e.type !== "permission.requested") return;
+      asked.push(`${e.request.callId} ${e.request.gate}`);
+      session.respond(e.request.callId, { decision: "deny" });
+    });
+    await session.prompt('fry live_act {"app":"gedit","send":true}');
+    expect(asked).toEqual(["tu5 it sends a message"]);
+    expect(ran).toHaveLength(1);
+    expect(session.events().filter((e) => e.type === "permission.decided").at(-1)).toMatchObject({ callId: "tu5", name: "live_act", decision: "deny", by: "user" });
+
+    // Detached: the next turn starts claude without them.
+    session.detachTools("live");
+    await session.prompt("bye");
+    expect(JSON.parse(readFileSync(argsFile, "utf8"))).not.toContain("--mcp-config");
+  });
+
+  it("says when the model cannot take Fry's tools", async () => {
+    const { session } = agentSession(memoryHost({ turns: [{ steps: [{ text: "hi" }] }] }));
+    expect(session.attachedToolsReach()).toMatch(/Fixture Agent cannot use Fry's own tools/);
+    session.attachTools("live", [liveAct]);
+    await session.prompt("hello");
+    expect(session.events().some((e) => e.type === "notice" && /cannot use Fry's own tools \(live_act\)/.test(e.text))).toBe(true);
   });
 });

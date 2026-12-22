@@ -556,6 +556,34 @@ The targets that need a real model (time from the end of an instruction to the f
 - The realtime spike and the stream adapter (§14.4).
 - macOS and Windows helpers, and testing on KDE (§14.5).
 
+## 19. Live control on Claude Code (18 Dec 2026)
+
+**The gap.** Fry's default model here is `agent/claude/opus`: the user's own `claude`, signed in with their account. An agent backend runs its own loop with its own tools, and Fry started it with none of its own, so `/live` reported "on" while the model could not see or use any app.
+
+**The fix.**
+- `packages/core/src/agents/tool-server.ts`: a minimal MCP server (streamable HTTP, plain JSON answers; `initialize`, `ping`, `tools/list`, `tools/call`) on 127.0.0.1. It needs a random bearer token, refuses any request with an `Origin` header (a browser page), and serves only the tools attached with `attachTools`. It starts the first time an agent session needs it and stops with the session.
+- Claude Code gets it through `--mcp-config` (a 0600 file in its own temporary folder, removed when claude exits), the live prompt section through `--append-system-prompt`, and the tool names added to its `--tools` list. When the attached tools change, the bridge restarts claude with `--resume` on the same conversation.
+- Each call goes into `Session.startCall`, the same path as Fry's own model's calls: mode, rules, gates, hooks and redaction apply, and an approval carries claude's own `tool_use` id (sent by claude as `_meta["claudecode/toolUseId"]`), so it lands on the tool card claude already shows. claude's own permission request for `mcp__fry__<tool>` is allowed without asking, since Fry asks when the call reaches it; only names Fry offered are treated this way.
+- ACP agents are not given the tools: their permission requests carry only a title, which the model could make look like one of Fry's tools. `Session.attachedToolsReach()` says so, and `/live` refuses with that reason instead of starting.
+- With an agent model there is no guardian (it needs one of Fry's own models), so in `auto` mode every batch is asked; `full` lets batches run while gates still ask.
+
+**Checks.** Four core tests (the server's token, Origin and protocol; claude's config and names; a Session on the stand-in claude calling `live_act` through Fry's gates, restarting with `--resume` when tools come and go, and drawing no second card; the refusal for an ACP agent) and one CLI test (`/live` refused on OpenCode, started on Claude Code).
+
+**Real claude, private session.** `claude` 2.1.345 with Opus, the GTK 3 form, the task "type Porto in the Name field, tick I agree, and press Send", `full` mode with the gate allowed by the script:
+
+| What | Time |
+|---|---|
+| First look done | 2.4 s |
+| One batch of three actions asked at the Send gate | 5.6 s |
+| Batch done; the form printed `Sent: Porto agree=True` | 7.1 s |
+| Turn over, with claude's reply | 11.3 s |
+
+**Real desktop (the user's GNOME 51 session, with their OK; one app, Text Editor; no overlay yet).** Claude Code with Opus, `full` mode, gates denied by the script; the task: type one line into the empty draft without saving.
+- Look 2.6 s; the first batch failed and claude tried again; the line was in the draft at 10.9 s; claude read it back and the turn ended at 13.1 s. No screen-sharing dialog was needed: setting a text field goes through the accessibility tree, not input.
+- `fry doctor` said "installed" for an overlay GNOME had not loaded yet (it needs a new login on Wayland). It now says "not loaded by GNOME yet" with the fix.
+
+**Voice on the real desktop.** Local speech to text: whisper.cpp's `whisper-cli` (already installed) with `ggml-base.en.bin` (sha256 checked against the published one); a test phrase read correctly in 1.4 s. Two 90–120 s listening runs heard no words: the built-in microphone's input sits at about −9 dB RMS with peaks at 0 dB in a quiet room (normal is −50 to −60 dB), so speech is buried in noise. whisper labelled it `[BLANK_AUDIO]`, `(crowd chattering)` and `(speaking in foreign language)`; Fry now drops such sound labels from transcripts and no longer reports empty utterances as heard. Voice on this desktop waits on the microphone's input level.
+
 ## Sources
 
 Launch coverage read on 15 Dec 2026:

@@ -72,7 +72,7 @@ export function apiTranscriber(opts: { provider?: "openai" | "groq"; baseUrl?: s
       });
       if (!res.ok) throw new Error(`Speech to text failed: ${res.status} ${(await res.text().catch(() => "")).slice(0, 200)}`);
       const body = (await res.json()) as { text?: unknown };
-      return typeof body.text === "string" ? body.text.trim() : "";
+      return typeof body.text === "string" ? cleanTranscript(body.text) : "";
     },
   };
 }
@@ -103,11 +103,20 @@ export function commandTranscriber(argv: string[], opts: { timeoutMs?: number } 
   };
 }
 
-/** whisper.cpp prints "[00:00:00.000 --> 00:00:02.000]  text" lines; keep only the words. */
-function cleanTranscript(out: string): string {
+/**
+ * Only the words: whisper.cpp prints "[00:00:00.000 --> 00:00:02.000]  text" lines, and marks
+ * sounds that are not words as "[BLANK_AUDIO]", "(crowd chattering)", "*sighs*" or "♪".
+ */
+export function cleanTranscript(out: string): string {
   return out
     .split("\n")
-    .map((l) => l.replace(/^\s*\[[^\]]*-->[^\]]*\]\s*/, "").trim())
+    .map((l) =>
+      l
+        .replace(/^\s*\[[^\]]*-->[^\]]*\]\s*/, "")
+        .replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
     .filter(Boolean)
     .join(" ")
     .trim();
@@ -373,7 +382,7 @@ export class VoiceControl {
     const pending = this.target.pendingApproval();
     const intent = interpretSpeech(text, { mode: this.mode, ...(this.opts.wakeWord ? { wakeWord: this.opts.wakeWord } : {}), armed: this.armed, approvalPending: pending !== undefined });
     if (intent.kind !== "ignore") this.heardCount++;
-    this.opts.heard?.(text, intent);
+    if (text.trim()) this.opts.heard?.(text, intent);
     if (intent.kind === "wake") {
       this.armed = true;
       this.letGo();

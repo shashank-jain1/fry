@@ -6,6 +6,7 @@
 //   "todo"         sends a TodoWrite
 //   "wait"         streams one word, then waits to be interrupted
 //   "fail"         ends the turn with an error result
+//   "fry <tool> <json>"  asks for mcp__fry__<tool>, then calls it on the --mcp-config server
 //   anything else  streams "echo: <text>"
 // Every turn's result carries usage. Logs its argv to $FAKE_CLAUDE_ARGS when set.
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
@@ -87,6 +88,34 @@ async function turn(prompt) {
     text("working ");
     await new Promise((r) => (waiting = r));
     return result({ subtype: "error_during_execution", is_error: true });
+  }
+  if (prompt.startsWith("fry ")) {
+    const [, tool, ...rest] = prompt.split(" ");
+    const args = rest.length ? JSON.parse(rest.join(" ")) : {};
+    const name = `mcp__fry__${tool}`;
+    toolUse("tu5", name, args);
+    const answer = await ask(name, args, "tu5");
+    log(`fry-permission:${answer.behavior}`);
+    if (answer.behavior !== "allow") {
+      toolResult("tu5", "denied", true);
+      text("denied");
+      return result();
+    }
+    const at = process.argv.indexOf("--mcp-config");
+    const server = JSON.parse(readFileSync(process.argv[at + 1], "utf8")).mcpServers.fry;
+    const rpc = async (method, params) => {
+      const res = await fetch(server.url, { method: "POST", headers: { ...server.headers, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++n, method, params }) });
+      return (await res.json()).result;
+    };
+    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
+    const listed = await rpc("tools/list", {});
+    log(`fry-tools:${listed.tools.map((t) => t.name).join(",")}`);
+    const called = await rpc("tools/call", { name: tool, arguments: args, _meta: { "claudecode/toolUseId": "tu5" } });
+    const textOut = called.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+    const images = called.content.filter((c) => c.type === "image").length;
+    toolResult("tu5", textOut, called.isError);
+    text(`tool said: ${textOut}${images ? ` (+${images} image)` : ""}`);
+    return result();
   }
   if (prompt === "fail") return result({ subtype: "error_during_execution", is_error: true, result: "Invalid API key · Please run /login" });
   if (prompt === "die") process.exit(3);

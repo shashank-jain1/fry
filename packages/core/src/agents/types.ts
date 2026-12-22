@@ -118,6 +118,27 @@ export interface AgentOpenOptions {
   model?: string;
   callbacks: AgentCallbacks;
   signal?: AbortSignal;
+  /** Fry's own tools for this session (attached with attachTools), when the agent can take them. */
+  tools?: AgentToolsOffer;
+}
+
+/** An MCP server with tools Fry adds to a session, such as live control. */
+export interface AgentToolsOffer {
+  url: string;
+  token: string;
+  /** The tools' names as Fry knows them. */
+  names: string[];
+  /** What the session's system prompt says about them. */
+  prompt?: string;
+}
+
+/**
+ * Whether Fry can hand an agent its own tools. Only Claude Code's headless mode, for now: its
+ * permission requests name the tool exactly, so Fry can tell its own tools from the agent's.
+ * An ACP agent's request only carries a title, which the model could make look like anything.
+ */
+export function agentTakesTools(spec: Pick<AgentSpec, "protocol"> | undefined): boolean {
+  return spec?.protocol === "claude-code";
 }
 
 export interface AgentBackendHost {

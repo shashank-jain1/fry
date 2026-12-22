@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import { LiveController } from "../src/controller.js";
-import { apiTranscriber, commandTranscriber, interpretSpeech, speakable, type Transcriber, VoiceControl, type VoiceIntent, type VoiceTarget } from "../src/voice.js";
+import { apiTranscriber, cleanTranscript, commandTranscriber, interpretSpeech, speakable, type Transcriber, VoiceControl, type VoiceIntent, type VoiceTarget } from "../src/voice.js";
 import { FakeHelper, mailApp } from "./fake-helper.js";
 
 // Phase 8 §14.3: voice. The helper's events are played by hand; speech to text is a stand-in.
@@ -12,6 +12,13 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 
 describe("what an utterance means", () => {
   const wake = { mode: "wake" as const };
+  it("keeps only the words of a transcript, without whisper's timestamps or sound labels", () => {
+    expect(cleanTranscript("[00:00:00.000 --> 00:00:02.000]   Fry, type hello.\n")).toBe("Fry, type hello.");
+    expect(cleanTranscript(" [BLANK_AUDIO]\n")).toBe("");
+    expect(cleanTranscript("(crowd chattering) (crowd chattering)")).toBe("");
+    expect(cleanTranscript("♪ *sighs* Fry, [MUSIC] carry on")).toBe("Fry, carry on");
+  });
+
   it("acts in wake mode only on what starts with the wake word, and drops the word", () => {
     expect(interpretSpeech("Open the settings.", wake)).toEqual({ kind: "ignore", why: "not addressed" });
     expect(interpretSpeech("Fry, open the settings.", wake)).toEqual({ kind: "message", text: "open the settings." });

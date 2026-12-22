@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EventLog, Session, type SessionEvent } from "@fry/core";
+import { type AgentBackendHost, type AgentSpec, agentModel, EventLog, Session, type SessionEvent } from "@fry/core";
 import { forgetLive, formatLiveStats, liveStats, restoreTokenPath } from "@fry/live";
 import { afterEach, describe, expect, it } from "vitest";
 import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
@@ -48,6 +48,26 @@ describe("live control on a terminal", () => {
     expect(session.toolNames).toEqual([]);
     expect(control.status()).toBeUndefined();
     session.close();
+    log.close();
+  });
+
+  it("refuses agents that cannot take Fry's tools, and starts on Claude Code", async () => {
+    const { control, log } = setup();
+    const acp: AgentSpec = { id: "opencode", name: "OpenCode", command: "opencode", args: [], source: "known", status: "ready" };
+    const claude: AgentSpec = { id: "claude", name: "Claude Agent", command: "claude", args: [], protocol: "claude-code", source: "known", status: "ready" };
+    const host: AgentBackendHost = { list: () => [acp, claude], get: (id) => [acp, claude].find((a) => a.id === id), open: async () => Promise.reject(new Error("not in this test")) };
+    const on = (spec: AgentSpec) => Session.create({ log, provider: new ScriptedProvider(), model: agentModel(spec), agentBackends: host, cwd: "/repo", version: "test", snapshot: () => ({ cwd: "/repo" }), instructions: false, tools: [], mode: "auto" });
+    const opencode = on(acp);
+    const refused = await control.command("geary", opencode);
+    expect(refused).toMatchObject({ level: "warning", text: expect.stringContaining("OpenCode cannot use Fry's own tools") });
+    expect(control.running()).toBe(false);
+    expect(opencode.toolNames).toEqual([]);
+    const viaClaude = on(claude);
+    expect((await control.command("geary", viaClaude)).level).toBe("success");
+    expect(viaClaude.toolNames).toEqual(expect.arrayContaining(["live_act", "live_look"]));
+    await control.command("stop", viaClaude);
+    opencode.close();
+    viaClaude.close();
     log.close();
   });
 

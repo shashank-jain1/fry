@@ -11,11 +11,14 @@
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Usage } from "../provider.js";
-import type { AgentBackendSession, AgentOpenOptions, AgentPermissionOption, AgentPromptBlock, AgentSpec, AgentStopReason, AgentUpdate } from "./types.js";
+import { TOOL_SERVER_NAME } from "./tool-server.js";
+import type { AgentBackendSession, AgentOpenOptions, AgentPermissionOption, AgentPromptBlock, AgentSpec, AgentStopReason, AgentToolsOffer, AgentUpdate } from "./types.js";
 
 const STDERR_BYTES = 8192;
 const RESULT_CLIP = 4000;
@@ -55,6 +58,38 @@ export const CLAUDE_MODELS = [
   { id: "haiku", name: "Haiku", description: "fastest, cheapest" },
 ];
 
+/** What claude calls one of Fry's own tools: `mcp__fry__live_act`. */
+const FRY_TOOL_PREFIX = `mcp__${TOOL_SERVER_NAME}__`;
+
+/** Fry's own tool behind a name claude uses, or undefined. */
+export function fryToolName(name: string, offered: readonly string[] = []): string | undefined {
+  if (!name.startsWith(FRY_TOOL_PREFIX)) return undefined;
+  const rest = name.slice(FRY_TOOL_PREFIX.length);
+  return offered.includes(rest) ? rest : undefined;
+}
+
+/**
+ * The flags that hand claude Fry's tools: an MCP config file (mode 0600, in a folder of its own
+ * that `cleanup` removes, since it holds the server's token) and the system prompt section.
+ * claude's `--tools` limits its built-in tools only; MCP tools are added to that list anyway so
+ * a later claude that filters them too still sees them.
+ */
+export function claudeToolArgs(offer: AgentToolsOffer, extra: readonly string[]): { args: string[]; extra: string[]; cleanup: () => void } {
+  const dir = mkdtempSync(join(tmpdir(), "fry-mcp-"));
+  const file = join(dir, "mcp.json");
+  const config = { mcpServers: { [TOOL_SERVER_NAME]: { type: "http", url: offer.url, headers: { Authorization: `Bearer ${offer.token}` } } } };
+  writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+  const names = offer.names.map((n) => `${FRY_TOOL_PREFIX}${n}`);
+  const widened = [...extra];
+  const at = widened.indexOf("--tools");
+  if (at >= 0 && widened[at + 1] !== undefined) widened[at + 1] = [widened[at + 1], ...names].join(",");
+  return {
+    args: ["--mcp-config", file, ...(offer.prompt ? ["--append-system-prompt", offer.prompt] : [])],
+    extra: widened,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
 /** claude's tools, in ACP's kinds, so Fry's rules and cards treat them like any agent's. */
 export function claudeToolKind(name: string): string {
   if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(name)) return "edit";
@@ -84,6 +119,10 @@ function shortPath(cwd: string, path: string): string {
  * is just the file; for the approval panel `withName` keeps the tool's name in front.
  */
 function toolTitle(name: string, input: Json, cwd: string, withName = false, description?: string): string {
+  if (name.startsWith(FRY_TOOL_PREFIX)) {
+    const short = name.slice(FRY_TOOL_PREFIX.length);
+    return str(input.app) ? `${short} ${str(input.app)}` : short;
+  }
   const path = toolPath(input);
   if (name === "Bash") return str(input.description) ?? str(input.command) ?? "Bash";
   if (path) return withName ? `${name} ${shortPath(cwd, path)}` : shortPath(cwd, path);
@@ -156,7 +195,10 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
   const resume = options.resume;
   const sessionId = resume ?? randomUUID();
   const group = process.platform !== "win32";
-  const child: ChildProcess = spawn(spec.command, claudeCodeArgs(sessionId, resume !== undefined, spec.args, options.model), {
+  const offered = options.tools?.names ?? [];
+  const withTools = options.tools ? claudeToolArgs(options.tools, spec.args) : undefined;
+  // The spec's own arguments come first: they may start with a script for the command.
+  const child: ChildProcess = spawn(spec.command, claudeCodeArgs(sessionId, resume !== undefined, [...(withTools?.extra ?? spec.args), ...(withTools?.args ?? [])], options.model), {
     cwd: options.cwd,
     env: { ...process.env, ...spec.env },
     stdio: ["pipe", "pipe", "pipe"],
@@ -181,10 +223,12 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
 
   const exited = new Promise<string>((resolve) => {
     child.once("error", (error: NodeJS.ErrnoException) => {
+      withTools?.cleanup();
       exitedWith = error.code === "ENOENT" ? `\`${spec.command}\` was not found on your PATH${spec.installHint ? `. Install it with: ${spec.installHint}` : ""}` : `Could not start \`${spec.command}\`: ${error.message}`;
       resolve(exitedWith);
     });
     child.once("exit", (code, signal) => {
+      withTools?.cleanup();
       exitedWith ??= signal ? `${spec.name} was stopped (${signal})` : `${spec.name} exited with code ${code}`;
       resolve(exitedWith);
     });
@@ -223,6 +267,11 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
   const onPermission = async (id: string, request: Json) => {
     const name = str(request.tool_name) ?? "tool";
     const input = (request.input as Json | undefined) ?? {};
+    // Fry's own tools are judged by Fry when the call reaches it, with its gates: not asked twice.
+    if (fryToolName(name, offered)) {
+      send({ type: "control_response", response: { subtype: "success", request_id: id, response: { behavior: "allow", updatedInput: input } } });
+      return;
+    }
     const path = toolPath(input);
     const kind = claudeToolKind(name);
     const content = toolContent(name, input);

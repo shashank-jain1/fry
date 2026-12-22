@@ -60,7 +60,8 @@ import {
 } from "./tools/types.js";
 import { coerceArgs, validateArgs } from "./tools/validate.js";
 import { AgentBridge } from "./agents/session-bridge.js";
-import type { AgentBackendHost } from "./agents/types.js";
+import { agentTakesTools, type AgentBackendHost, type AgentSpec, type AgentToolsOffer } from "./agents/types.js";
+import { type ServedResult, startToolServer, type ToolServer } from "./agents/tool-server.js";
 
 export interface SessionOptions {
   log: EventLog;
@@ -241,6 +242,11 @@ export class Session {
   private sandbox: SandboxRuntime | undefined;
   /** The agent backend behind this session, once a turn has used one. */
   private agentBridge: AgentBridge | undefined;
+  /** The MCP server that hands attached tools (live control) to an agent backend; started when first needed. */
+  private toolServer: Promise<ToolServer> | undefined;
+  /** Orders the agent's calls to attached tools within one turn, as a step orders Fry's own. */
+  private agentScheduler: Scheduler | undefined;
+  private warnedAgentTools = false;
 
   private constructor(id: string, opts: SessionOptions, mode: PermissionMode) {
     this.currentId = id;
@@ -381,6 +387,17 @@ export class Session {
     if (clash) throw new Error(`This session already has a tool called ${clash.name}.`);
     this.attached.set(group, { tools, ...(prompt ? { prompt } : {}) });
     this.rebuildTools();
+  }
+
+  /**
+   * Whether tools attached now would reach the model: always for Fry's own models; for an
+   * agent backend only when Fry can hand it tools (Claude Code). A string says why not.
+   */
+  attachedToolsReach(): true | string {
+    if (this.modelInfo.provider !== "agent") return true;
+    const spec = this.opts.agentBackends?.get(agentParts(this.modelInfo).agentId);
+    if (agentTakesTools(spec)) return true;
+    return `${this.modelInfo.name} cannot use Fry's own tools; live control works with Fry's models (an API key) or with Claude Code (agent/claude). Switch with /model.`;
   }
 
   /** Remove a group added with attachTools. */
@@ -909,8 +926,9 @@ export class Session {
   }
 
   /** Validate, check permission, and schedule one tool call. Never rejects. */
-  private startCall(call: ToolCallPart, scheduler: Scheduler, signal: AbortSignal): Promise<CallOutcome> {
-    this.emit({ type: "tool.started", sessionId: this.id, call, ts: Date.now() });
+  private startCall(call: ToolCallPart, scheduler: Scheduler, signal: AbortSignal, quiet = false): Promise<CallOutcome> {
+    // An agent's call already has its own card: `quiet` draws no second one.
+    if (!quiet) this.emit({ type: "tool.started", sessionId: this.id, call, ts: Date.now() });
     const fail = (content: string): Promise<CallOutcome> => Promise.resolve({ content, isError: true, durationMs: 0 });
 
     const tool = this.toolsByName.get(call.name);
@@ -1795,6 +1813,7 @@ export class Session {
         reason = "error";
       } else {
         this.agentBridge ??= new AgentBridge(this.agentBridgeHost(), this.opts.agentBackends);
+        this.agentScheduler = new Scheduler();
         reason = await this.agentBridge.runTurn(text, controller.signal);
       }
     } catch (error) {
@@ -1826,7 +1845,52 @@ export class Session {
       },
       ...(this.opts.secretFiles ? { secretFiles: this.opts.secretFiles } : {}),
       redact: (text) => this.redactor.redact(text),
+      tools: (spec) => this.agentTools(spec),
     };
+  }
+
+  /** The attached tools, offered to an agent backend over MCP; undefined when there are none or it cannot take them. */
+  private async agentTools(spec: AgentSpec): Promise<AgentToolsOffer | undefined> {
+    const groups = [...this.attached.values()];
+    const names = groups.flatMap((g) => g.tools.map((t) => t.name));
+    if (names.length === 0) return undefined;
+    if (!agentTakesTools(spec)) {
+      if (!this.warnedAgentTools) {
+        this.warnedAgentTools = true;
+        this.record({ type: "notice", level: "warning", text: `${spec.name} cannot use Fry's own tools (${names.join(", ")}), so it does not see them. Use Claude Code or one of Fry's models.` });
+      }
+      return undefined;
+    }
+    this.toolServer ??= startToolServer({
+      list: () => [...this.attached.values()].flatMap((g) => g.tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))),
+      call: (name, args, callId) => this.callForAgent(name, args, callId),
+    });
+    let server: ToolServer;
+    try {
+      server = await this.toolServer;
+    } catch (error) {
+      this.toolServer = undefined;
+      this.record({ type: "notice", level: "error", text: `Could not hand Fry's tools to ${spec.name}: ${error instanceof Error ? error.message : String(error)}` });
+      return undefined;
+    }
+    const prompt = groups.flatMap((g) => (g.prompt ? [g.prompt.trim()] : [])).join("\n\n");
+    return { url: server.url, token: server.token, names, ...(prompt ? { prompt } : {}) };
+  }
+
+  /** An agent called one of the attached tools: judged and run exactly as Fry's own model's call would be. */
+  private async callForAgent(name: string, args: Record<string, unknown>, callId?: string): Promise<ServedResult> {
+    const signal = this.controller?.signal;
+    if (!signal || signal.aborted) return { content: "No turn is running in Fry, so this did not run.", isError: true };
+    if (![...this.attached.values()].some((g) => g.tools.some((t) => t.name === name))) return { content: `There is no tool called ${name} any more.`, isError: true };
+    this.agentScheduler ??= new Scheduler();
+    const call: ToolCallPart = { type: "toolCall", id: callId ?? `fry_${randomUUID()}`, name, args };
+    const outcome = await this.startCall(call, this.agentScheduler, signal, true);
+    const d = outcome.decision;
+    if (d?.review && !d.interrupted) this.record({ type: "permission.reviewed", callId: call.id, name, ...d.review });
+    if (d && !d.interrupted && !(d.allow && d.by === "mode")) {
+      this.record({ type: "permission.decided", callId: call.id, name, decision: d.allow ? "allow" : "deny", by: d.by, ...(d.rule ? { rule: d.rule } : {}), ...(d.feedback ? { feedback: d.feedback } : {}) });
+    }
+    return { content: outcome.content, ...(outcome.images?.length ? { images: outcome.images } : {}), isError: outcome.isError };
   }
 
   /** Wait for the user's answer to an agent's request, through the same path as Fry's own tools; in auto mode the guardian looks first. */
@@ -1867,6 +1931,8 @@ export class Session {
     this.leased.clear();
     void this.agentBridge?.close();
     this.agentBridge = undefined;
+    void this.toolServer?.then((s) => s.close()).catch(() => {});
+    this.toolServer = undefined;
     if (this.hooks.has("SessionEnd")) void this.hooks.run("SessionEnd", this.hookPayload({ source: "other" })).catch(() => {});
     this.abort();
     if (this.jobTimer) clearInterval(this.jobTimer);

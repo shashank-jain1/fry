@@ -13,7 +13,7 @@ import { visibleEvents } from "../context/view.js";
 import { renderMemory } from "../instructions.js";
 import { agentParts } from "../models/resolve.js";
 import { displayPath, isInside, resolvePath } from "../tools/files.js";
-import type { AgentBackendHost, AgentBackendSession, AgentPermissionOption, AgentPermissionRequest, AgentPromptBlock, AgentStopReason, AgentUpdate } from "./types.js";
+import type { AgentBackendHost, AgentBackendSession, AgentPermissionOption, AgentPermissionRequest, AgentPromptBlock, AgentSpec, AgentStopReason, AgentToolsOffer, AgentUpdate } from "./types.js";
 
 /** What the bridge decides about a permission request, in the session's terms. */
 export interface BridgeDecision {
@@ -41,6 +41,11 @@ export interface AgentBridgeHost {
   setTodos(todos: { content: string; status: "pending" | "in_progress" | "completed" }[]): void;
   /** Files never shown to an agent, such as Fry's key file. */
   secretFiles?: readonly string[];
+  /**
+   * Fry's own tools attached to the session (live control), served for this agent; undefined
+   * when there are none. The host records a notice when the agent cannot take them.
+   */
+  tools?(spec: AgentSpec): Promise<AgentToolsOffer | undefined>;
   redact(text: string): string;
 }
 
@@ -109,6 +114,8 @@ export class AgentBridge {
   /** Set when the agent session is new and Fry's conversation so far must be passed on. */
   private needsBriefing = false;
   private memoryBriefed = false;
+  /** The tools offered when the agent session opened: a change starts it again, resumed. */
+  private backendTools = "";
 
   constructor(
     private readonly host: AgentBridgeHost,
@@ -210,6 +217,13 @@ export class AgentBridge {
   // ── backend lifecycle ──────────────────────────────────────────
 
   private async ensureBackend(agentId: string, signal: AbortSignal, model?: string): Promise<AgentBackendSession> {
+    const spec = this.backends.get(agentId);
+    const tools = spec ? await this.host.tools?.(spec) : undefined;
+    const toolsKey = tools ? `${tools.names.join(",")}\u0000${tools.prompt ?? ""}` : "";
+    if (this.backend?.agentId === agentId && toolsKey !== this.backendTools) {
+      // claude reads its MCP servers when it starts: start it again on the same conversation.
+      await this.close();
+    }
     if (this.backend?.agentId === agentId) {
       if (model !== this.backendModel) {
         const ok = (await this.backend.setModel?.(model)) ?? false;
@@ -226,7 +240,6 @@ export class AgentBridge {
     if (this.backend) await this.close();
     this.backendModel = model;
     this.reportedModel = undefined;
-    const spec = this.backends.get(agentId);
     if (!spec) throw new Error(`There is no agent called "${agentId}". See \`fry agents\`.`);
     const events = this.host.events();
     const logged = events.findLast((e) => e.type === "agent.session" && e.agent === agentId);
@@ -236,6 +249,7 @@ export class AgentBridge {
       cwd: this.host.cwd,
       ...(resume ? { resume } : {}),
       ...(model ? { model } : {}),
+      ...(tools ? { tools } : {}),
       signal,
       callbacks: {
         update: (u) => this.onUpdate(u),
@@ -251,6 +265,7 @@ export class AgentBridge {
       this.opening = undefined;
     }
     this.backend = backend;
+    this.backendTools = toolsKey;
     // A resumed agent session already had the memory snapshot; a fresh one gets it.
     this.memoryBriefed = backend.agentSessionId === resume;
     if (backend.agentSessionId !== resume) {

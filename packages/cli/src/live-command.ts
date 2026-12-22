@@ -130,7 +130,8 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
       ...(opts.config ? { config: opts.config } : {}),
       ...(opts.testSession ? { testSession: true } : {}),
       ...(opts.helper ? { helper: opts.helper } : {}),
-      imagesAllowed: () => session?.model.images === true,
+      // Claude Code takes pictures in a tool's result, whatever Fry knows of its model.
+      imagesAllowed: () => session?.model.images === true || (session?.model.provider === "agent" && session.attachedToolsReach() === true),
       onStatus: (s) => {
         changed();
         // Stopped from the desktop or the helper died: the tools go with it.
@@ -200,6 +201,8 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
         if (SUBCOMMANDS.has(word)) return { level: "info", text: "Live control is off. /live <apps|all> starts it, e.g. /live firefox,files." };
         const apps = arg.trim() ? parseApps(arg) : opts.config?.apps;
         if (!apps || (apps !== "all" && apps.length === 0)) return { level: "info", text: "Name the apps Fry may use: /live firefox,files, or /live all." };
+        const reach = target.attachedToolsReach();
+        if (reach !== true) return { level: "warning", text: reach };
         return { level: "success", text: await start(apps, target) };
       }
       if (!SUBCOMMANDS.has(word)) return { level: "info", text: "Live control is already on. /live apps <a,b> changes the apps; /live stop ends it." };
