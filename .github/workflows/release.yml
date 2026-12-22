@@ -25,7 +25,9 @@ jobs:
         env:
           FRY_MAC_DESKTOP_TESTS: "1"
           FRY_LIVE_HELPER: ${{ runner.temp }}/fry-live-helper
-        run: pnpm exec vitest run packages/live/test/macos.test.ts --testTimeout 30000
+        run: |
+          pnpm exec vitest run packages/live/test/macos-start.test.ts --testTimeout 30000
+          pnpm exec vitest run packages/live/test/macos.test.ts --testTimeout 30000
       - uses: actions/upload-artifact@v4
         with:
           name: fry-live-helper

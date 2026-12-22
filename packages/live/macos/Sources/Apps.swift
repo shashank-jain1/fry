@@ -171,7 +171,7 @@ func openApp(_ name: String) throws -> JSON {
 final class Waking {
   private let lock = NSLock()
   private var woken: [pid_t: (AXUIElement, String)] = [:]
-  private static let chromium: Set<String> = ["com.google.chrome", "com.google.chrome.beta", "com.google.chrome.canary", "org.chromium.chromium", "com.brave.browser", "com.microsoft.edgemac", "com.vivaldi.vivaldi", "company.thebrowser.browser", "company.thebrowser.dia", "com.operasoftware.opera"]
+  private static let chromium: Set<String> = ["com.google.chrome", "com.google.chrome.beta", "com.google.chrome.canary", "com.google.chrome.for.testing", "org.chromium.chromium", "com.brave.browser", "com.microsoft.edgemac", "com.vivaldi.vivaldi", "company.thebrowser.browser", "company.thebrowser.dia", "com.operasoftware.opera"]
 
   func wake(_ app: RunningApp) {
     lock.lock()

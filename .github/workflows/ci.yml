@@ -51,6 +51,7 @@ jobs:
           node-version: 24
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
+      - run: ls /Applications | grep -i "chrom\|edge\|firefox"; ls -ld@ /Applications/*Chrom* | head -20
       - run: packages/live/macos/build.sh "$RUNNER_TEMP/fry-live-helper" arm64 x86_64
       - uses: actions/upload-artifact@v4
         with:
@@ -62,7 +63,9 @@ jobs:
           FRY_MAC_DESKTOP_TESTS: "1"
           FRY_LIVE_HELPER: ${{ runner.temp }}/fry-live-helper
           FRY_TEST_OUT: ${{ runner.temp }}
-        run: pnpm exec vitest run packages/live/test/macos.test.ts --testTimeout 30000
+        run: |
+          pnpm exec vitest run packages/live/test/macos-start.test.ts --testTimeout 30000
+          pnpm exec vitest run packages/live/test/macos.test.ts --testTimeout 30000
       - uses: actions/upload-artifact@v4
         if: always()
         with:

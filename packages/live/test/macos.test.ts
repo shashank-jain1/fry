@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { LiveController } from "../src/controller.js";
-import { startLive } from "../src/live.js";
 import { macHelper } from "../src/macos.js";
 import { type HelperApi, type HelperEvent, startHelper } from "../src/helper.js";
 import type { RawNode } from "../src/tree.js";
@@ -271,26 +270,13 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     expect((await live.look("Calculator")).text.replace(/[\u200e\u200f]/g, "")).toMatch(/"42"/);
   }, 90_000);
 
-  it("starts the way /live does", async () => {
-    const live = await startLive({ dataDir: mkdtempSync(join(tmpdir(), "fry-live-")), apps: ["form"], imagesAllowed: () => true });
-    try {
-      expect(live).toMatchObject({ overlay: true, takeover: true });
-      expect(live.prompt).toContain("This is a Mac");
-      const look = await live.controller.look("form", { pixels: true });
-      expect(look.image?.width).toBeGreaterThan(300);
-      await expect(live.controller.look("Finder")).rejects.toThrow(/not allowed/);
-    } finally {
-      await live.close();
-    }
-  });
-
-  // Edge stands for Chrome too (the same engine): on GitHub's Macs Chrome waits for a person to allow its first start.
-  it.each(["Safari", "Microsoft Edge"])("fills in a web form in %s, and the page hears it", async (browser) => {
+  // Chrome for Testing stands for Chrome: on GitHub's Macs, Chrome and Edge wait for a person to allow their first start.
+  it.each(["Safari", "Google Chrome for Testing"])("fills in a web form in %s, and the page hears it", async (browser) => {
     if (!existsSync(`/Applications/${browser}.app`)) return console.warn(`${browser} is not on this Mac`);
     others.push(browser);
     const page = join(import.meta.dirname, "fixtures/form.html");
     // Not waited for: `open` can hang until a browser has finished its first start.
-    spawn("open", ["-a", browser, page, ...(browser === "Safari" ? [] : ["--args", "--no-first-run", "--no-default-browser-check"])], { stdio: "ignore" });
+    spawn("open", ["-a", browser, page, ...(browser === "Safari" ? [] : ["--args", "--use-mock-keychain", "--no-first-run", "--no-default-browser-check"])], { stdio: "ignore" });
     await waitFor(async () => (await helper.apps()).some((a) => a.name === browser && a.windows.some((w) => w.title.includes("Fry web form"))), `the page in ${browser}`, 25_000).catch(async (e: unknown) => {
       if (process.env.FRY_TEST_OUT) spawnSync("screencapture", ["-x", join(process.env.FRY_TEST_OUT, `no-${browser.replace(" ", "-")}.png`)], { timeout: 10_000 });
       console.log(JSON.stringify(await helper.apps()));
