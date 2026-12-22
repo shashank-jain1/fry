@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -140,8 +140,14 @@ export async function startPrivateSession(opts: PrivateSessionOptions = {}): Pro
   };
   try {
     // A private bus has no systemd to activate the accessibility registry, so start it by hand.
-    start("/usr/libexec/at-spi-bus-launcher", ["--launch-immediately"], env);
-    await waitFor(() => busHasName(busAddress, "org.a11y.Bus"), 15_000, "The accessibility bus did not start.");
+    const a11yLog = join(root, "a11y.log");
+    start("/usr/libexec/at-spi-bus-launcher", ["--launch-immediately"], env, false, a11yLog);
+    await waitFor(() => busHasName(busAddress, "org.a11y.Bus"), 15_000, () => {
+      const said = existsSync(a11yLog) ? readFileSync(a11yLog, "utf8") : "";
+      // Editors and desktop apps each take some of the file watchers a user may have (128 by default).
+      if (/Too many open files/.test(said)) return "The accessibility bus did not start: your programs have used up the file watchers one user may have. Close some (editors use the most), or raise fs.inotify.max_user_instances.";
+      return "The accessibility bus did not start.";
+    });
     start("/usr/libexec/at-spi2-registryd", [], env);
     start("pipewire", [], env);
     await new Promise((r) => setTimeout(r, 200));
@@ -193,10 +199,10 @@ function busHasName(address: string, name: string): boolean {
   }
 }
 
-async function waitFor(check: () => boolean, ms: number, message: string): Promise<void> {
+async function waitFor(check: () => boolean, ms: number, message: string | (() => string)): Promise<void> {
   const end = Date.now() + ms;
   while (!check()) {
-    if (Date.now() > end) throw new Error(message);
+    if (Date.now() > end) throw new Error(typeof message === "string" ? message : message());
     await new Promise((r) => setTimeout(r, 100));
   }
 }

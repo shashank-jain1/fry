@@ -277,7 +277,11 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     const page = join(import.meta.dirname, "fixtures/form.html");
     // Not waited for: `open` can hang until a browser has finished its first start.
     spawn("open", ["-a", browser, page, ...(browser === "Safari" ? [] : ["--args", "--no-first-run", "--no-default-browser-check"])], { stdio: "ignore" });
-    await waitFor(async () => (await helper.apps()).some((a) => a.name === browser && a.windows.some((w) => w.title.includes("Fry web form"))), `the page in ${browser}`, 25_000);
+    await waitFor(async () => (await helper.apps()).some((a) => a.name === browser && a.windows.some((w) => w.title.includes("Fry web form"))), `the page in ${browser}`, 25_000).catch(async (e: unknown) => {
+      if (process.env.FRY_TEST_OUT) spawnSync("screencapture", ["-x", join(process.env.FRY_TEST_OUT, `no-${browser.replace(" ", "-")}.png`)], { timeout: 10_000 });
+      console.log(JSON.stringify(await helper.apps()));
+      throw e;
+    });
     const live = new LiveController(helper, { apps: [browser], working: () => false });
     await live.init();
     const look = await timed(`first look ${browser}`, () => live.look(browser));

@@ -6,6 +6,7 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 private final class Box<T> { var value: T?; var error: Error? }
+private struct Late: Error {}
 
 /// Wait for an async call from a plain thread.
 private func wait<T>(_ seconds: Double, _ work: @escaping () async throws -> T) throws -> T {
@@ -15,7 +16,7 @@ private func wait<T>(_ seconds: Double, _ work: @escaping () async throws -> T) 
     do { box.value = try await work() } catch { box.error = error }
     done.signal()
   }
-  guard done.wait(timeout: .now() + seconds) == .success else { throw Fail("macOS did not give a screen image in time.") }
+  guard done.wait(timeout: .now() + seconds) == .success else { throw Late() }
   if let e = box.error { throw Fail("No screen image: \(e.localizedDescription)") }
   return box.value!
 }
@@ -48,17 +49,26 @@ func frame(_ p: JSON) throws -> JSON {
   let width = Int((bounds.width * scale).rounded())
   let height = Int((bounds.height * scale).rounded())
 
-  let image: CGImage = try wait(8) {
+  let step = Box<String>()
+  func shot() async throws -> CGImage {
+    step.value = "listing the windows"
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     guard let display = content.displays.first(where: { $0.displayID == id }) else { throw Fail("the screen is not available") }
     // Left out by macOS itself, wherever they are and whatever covers them.
     let out = content.applications.filter { hidden.contains($0.processID) || (!keepOverlay && $0.processID == ownPid) }
+    step.value = "taking the picture"
     let config = SCStreamConfiguration()
     config.width = width
     config.height = height
     config.showsCursor = false
     config.captureResolution = .best
     return try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, excludingApplications: out, exceptingWindows: []), configuration: config)
+  }
+  // macOS now and then never answers one request; the next one works.
+  let image: CGImage
+  do { image = try wait(4, shot) } catch is Late {
+    log("screen image: no answer while \(step.value ?? "starting"); asking again")
+    do { image = try wait(6, shot) } catch is Late { throw Fail("macOS did not give a screen image in time (\(step.value ?? "starting")).") }
   }
   frameOrigin = bounds.origin
   let paint = (p["paint"] as? [[NSNumber]] ?? []).filter { $0.count == 4 }.map { CGRect(x: $0[0].doubleValue, y: $0[1].doubleValue, width: $0[2].doubleValue, height: $0[3].doubleValue).offsetBy(dx: -bounds.minX, dy: -bounds.minY) }
