@@ -141,7 +141,7 @@ export async function startPrivateSession(opts: PrivateSessionOptions = {}): Pro
   try {
     // A private bus has no systemd to activate the accessibility registry, so start it by hand.
     start("/usr/libexec/at-spi-bus-launcher", ["--launch-immediately"], env);
-    await waitFor(() => busHasName(busAddress, "org.a11y.Bus"), 5000, "The accessibility bus did not start.");
+    await waitFor(() => busHasName(busAddress, "org.a11y.Bus"), 15_000, "The accessibility bus did not start.");
     start("/usr/libexec/at-spi2-registryd", [], env);
     start("pipewire", [], env);
     await new Promise((r) => setTimeout(r, 200));

@@ -275,7 +275,8 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     if (!existsSync(`/Applications/${browser}.app`)) return console.warn(`${browser} is not on this Mac`);
     others.push(browser);
     const page = join(import.meta.dirname, "fixtures/form.html");
-    execFileSync("open", ["-a", browser, page, ...(browser === "Safari" ? [] : ["--args", "--no-first-run", "--no-default-browser-check"])]);
+    // Not waited for: `open` can hang until a browser has finished its first start.
+    spawn("open", ["-a", browser, page, ...(browser === "Safari" ? [] : ["--args", "--no-first-run", "--no-default-browser-check"])], { stdio: "ignore" });
     await waitFor(async () => (await helper.apps()).some((a) => a.name === browser && a.windows.some((w) => w.title.includes("Fry web form"))), `the page in ${browser}`, 25_000);
     const live = new LiveController(helper, { apps: [browser], working: () => false });
     await live.init();
@@ -293,6 +294,17 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     console.log(res.text);
     expect(res.text).toContain("Done 4 of 4");
     expect(look.text).toContain('"Secret" [password field]');
+    // Each text is in its own field, also when going back to one already filled in.
+    const again = await live.act(browser, [
+      { do: "set", ref: ref('text "City"'), text: "Faro" },
+      { do: "set", ref: ref('text "Note"'), text: "three" },
+      { do: "set", ref: ref('text "City"'), text: "Braga" },
+    ]);
+    console.log(again.text);
+    const after = (await live.look(browser)).text;
+    expect(after).toContain('text "City" = "Braga"');
+    expect(after).toContain('text "Note" = "three"');
+    expect(after).toContain("Heard: Braga");
   }, 60_000);
 
   it("starts the way /live does", async () => {

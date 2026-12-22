@@ -179,8 +179,20 @@ final class Hands {
       return done("cursor")
     }
     let web = inWebPage(e)
+    // Safari writes at the page's own cursor, whichever field was asked for. So the page's focus
+    // must be seen to be in this field before anything is written.
+    var other: (element: AXUIElement, was: String?)?
+    if web, !hasFocus(app, e) {
+      if let f = isElement(attribute(app.element, kAXFocusedUIElementAttribute)), let role = attribute(f, kAXRoleAttribute) as? String, isText(role) { other = (f, value(f)) }
+      set(e, kAXFocusedAttribute, true)
+      if !until(0.3, { hasFocus(app, e) }) {
+        try clickInPlace(app, node)
+        guard until(0.4, { hasFocus(app, e) }) else { throw Fail("That field did not take the keyboard focus, so nothing was written.") }
+      }
+    }
     if web, let r = byValue() { return r }
     if let r = byCursor() { return r }
+    if let other, value(other.element) != other.was { throw Fail("The page put the text in another field. Look again and correct it.") }
     // A field takes the cursor only in the front window of some apps.
     let front = bringForward(app, window: window(of: e))
     if front, let r = byCursor() { return r }
@@ -198,6 +210,13 @@ final class Hands {
     if !web, let r = byValue() { return r }
     if let v = value(e), v != before { return ["ok": true, "text": v] }
     throw Fail("\(app.name) did not take the text.")
+  }
+
+  /// Whether the app itself says the keyboard is in this element. The element's own answer can run
+  /// ahead of a web page.
+  private func hasFocus(_ app: RunningApp, _ e: AXUIElement) -> Bool {
+    guard let f = isElement(attribute(app.element, kAXFocusedUIElementAttribute)) else { return false }
+    return CFEqual(f, e) || within(f, e, 4)
   }
 
   private func inWebPage(_ element: AXUIElement) -> Bool {
@@ -238,7 +257,8 @@ final class Hands {
   private func focus(_ app: RunningApp, _ node: Node) throws -> JSON {
     if node.axRole == "AXWindow" { return ["ok": bringForward(app, window: node.element)] }
     let e = node.element
-    let isFocused = { (attribute(e, kAXFocusedAttribute) as? NSNumber)?.boolValue == true }
+    let web = inWebPage(e)
+    let isFocused = { (attribute(e, kAXFocusedAttribute) as? NSNumber)?.boolValue == true && (!web || self.hasFocus(app, e)) }
     if isFocused() { return ["ok": true] }
     _ = bringForward(app, window: window(of: e))
     set(e, kAXFocusedAttribute, true)

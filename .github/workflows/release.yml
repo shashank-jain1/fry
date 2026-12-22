@@ -21,6 +21,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: packages/live/macos/build.sh "$RUNNER_TEMP/fry-live-helper" arm64 x86_64
       - name: Drive real apps
+        timeout-minutes: 8
         env:
           FRY_MAC_DESKTOP_TESTS: "1"
           FRY_LIVE_HELPER: ${{ runner.temp }}/fry-live-helper

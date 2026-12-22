@@ -57,6 +57,7 @@ jobs:
           name: fry-live-helper
           path: ${{ runner.temp }}/fry-live-helper
       - name: Drive real apps
+        timeout-minutes: 8
         env:
           FRY_MAC_DESKTOP_TESTS: "1"
           FRY_LIVE_HELPER: ${{ runner.temp }}/fry-live-helper
