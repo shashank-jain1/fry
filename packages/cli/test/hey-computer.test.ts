@@ -182,7 +182,7 @@ describe.skipIf(skip)("Hey Fry on this computer", () => {
       else spawnSync("explorer.exe", [join(process.env.APPDATA!, "Microsoft\\Windows\\Start Menu\\Programs\\Hey Fry.lnk")]);
       const running = () => spawnSync(process.execPath, [MAIN, "hey", "status"], { encoding: "utf8" });
       let status = running();
-      for (let i = 0; i < 40 && status.status !== 0; i++) {
+      for (let i = 0; i < 40 && !status.stdout.includes(": listening"); i++) {
         await wait(500);
         status = running();
       }

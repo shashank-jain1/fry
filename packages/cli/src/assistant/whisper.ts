@@ -91,14 +91,17 @@ function silence(): Buffer {
   return wav;
 }
 
-export function whisperServer(opts: { program: string; model: string; threads?: number; language?: string }): WhisperServer {
+/** How long the speech server may take to load its model, before it is started again without the GPU. */
+const START_MS = 60_000;
+
+export function whisperServer(opts: { program: string; model: string; threads?: number; language?: string; startMs?: number }): WhisperServer {
   let child: ChildProcess | undefined;
   let port = 0;
   let starting: Promise<void> | undefined;
 
-  const boot = async () => {
+  const boot = async (gpu = true): Promise<void> => {
     port = await freePort();
-    const args = ["-m", opts.model, "--host", "127.0.0.1", "--port", String(port), "-t", String(opts.threads ?? whisperThreads()), "-nt", ...(opts.language ? ["-l", opts.language] : [])];
+    const args = ["-m", opts.model, "--host", "127.0.0.1", "--port", String(port), "-t", String(opts.threads ?? whisperThreads()), "-nt", ...(opts.language ? ["-l", opts.language] : []), ...(gpu ? [] : ["-ng"])];
     let said = "";
     const started = spawn(opts.program, args, { stdio: ["ignore", "ignore", "pipe"] });
     child = started;
@@ -109,7 +112,7 @@ export function whisperServer(opts: { program: string; model: string; threads?: 
       ended ??= `exit ${code}: ${said.trim().split("\n").pop() ?? ""}`;
       if (child === started) child = undefined;
     });
-    const end = Date.now() + 30_000;
+    const end = Date.now() + (opts.startMs ?? START_MS);
     while (Date.now() < end) {
       if (ended) throw new Error(`The speech server did not start (${ended}).`);
       try {
@@ -122,8 +125,12 @@ export function whisperServer(opts: { program: string; model: string; threads?: 
       await infer(silence(), AbortSignal.timeout(20_000)).catch(() => {});
       return;
     }
-    started.kill();
-    throw new Error("The speech server did not start in time.");
+    if (child === started) child = undefined;
+    started.kill("SIGKILL");
+    // Setting up the GPU can hang, on a Mac above all; the processor alone is slower but does not.
+    if (gpu) return boot(false);
+    const last = said.trim().split("\n").pop();
+    throw new Error(`The speech server did not start in time${last ? ` (its last words: ${last})` : ""}.`);
   };
   const infer = async (wav: Buffer, signal: AbortSignal): Promise<string> => {
     const form = new FormData();
