@@ -164,7 +164,7 @@ describe.skipIf(skip)("Fry Live on macOS", () => {
     await helper.act({ ...target(await find("table", "Items")), action: "scroll" });
     await helper.settle("form");
     const rows = walk((await helper.tree("form")).root).filter((n) => n.role === "list item");
-    expect(Number(rows[0]!.name.replace("Item ", ""))).toBeGreaterThan(3);
+    expect(Number(/^Item (\d+)$/.exec(rows[0]!.name)?.[1]), JSON.stringify(rows.map((r) => [r.path.join("."), r.name, r.children?.map((c) => [c.role, c.name])]))).toBeGreaterThan(3);
   });
 
   it("clicks with the mouse only what is really there", async () => {

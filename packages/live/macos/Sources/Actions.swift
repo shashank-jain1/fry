@@ -42,6 +42,7 @@ final class Hands {
     if ["click", "set", "toggle", "select"].contains(action), (attribute(node.element, kAXEnabledAttribute) as? NSNumber)?.boolValue == false {
       throw Fail("That element is disabled.")
     }
+    activity.begin(app.pid)
     switch action {
     case "click": return ["ok": true, "via": try press(app, node)]
     case "set": return try setValue(app, node, p.string("text") ?? "")
@@ -72,6 +73,11 @@ final class Hands {
   private func press(_ app: RunningApp, _ node: Node) throws -> String {
     let offered = actions(node.element)
     if let action = [kAXPressAction, kAXPickAction].first(where: offered.contains) {
+      let started = now()
+      defer {
+        // A menu blinks and closes before it does what was chosen.
+        if node.axRole == "AXMenuItem" { until(0.7) { activity.menuClosed(app.pid) > started } }
+      }
       // No answer yet: it was delivered, and opened something that is still open.
       guard let error = perform(node.element, action) else { return "click" }
       switch error {

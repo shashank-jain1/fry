@@ -9,3 +9,4 @@ coverage/
 *.db-shm
 dist-release/
 gschemas.compiled
+packages/live/macos/bin/

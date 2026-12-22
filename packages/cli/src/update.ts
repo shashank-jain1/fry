@@ -70,7 +70,11 @@ export function installTarball(appDir: string, tarball: Buffer, expectedSha: str
     execFileSync("tar", ["-xzf", join(work, "fry.tar.gz"), "-C", join(work, "x")]);
     const top = readdirSync(join(work, "x")).find((n) => n.startsWith("fry-"));
     if (!top || !existsSync(join(work, "x", top, "RELEASE.json"))) throw new Error("The download does not look like a Fry release.");
-    const version = (JSON.parse(readFileSync(join(work, "x", top, "RELEASE.json"), "utf8")) as { version: string }).version;
+    const { version, node } = JSON.parse(readFileSync(join(work, "x", top, "RELEASE.json"), "utf8")) as { version: string; node?: string };
+    const needs = /\d+(\.\d+)*/.exec(node ?? "")?.[0];
+    if (needs && newer(needs, process.versions.node)) {
+      throw new Error(`Fry ${version} needs Node ${needs} or newer, and this is ${process.versions.node}. Run the install command again, which brings a newer one: curl -fsSL https://raw.githubusercontent.com/${meta.repo}/main/install.sh | sh`);
+    }
     const current = join(appDir, "current");
     const previous = existsSync(current) ? basename(readlinkSync(current)) : undefined;
     const manifest: InstallManifest = { version, prefix: meta.prefix, repo: meta.repo, ...(previous && previous !== version ? { previous } : {}), installedAt: new Date().toISOString() };

@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -10,11 +10,11 @@ import { installTarball, newer, switchTo, updateCommand, updateNotice } from "..
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
 
 /** A tiny stand-in release tarball: fry-<v>/RELEASE.json and dist/main.js. */
-function fakeRelease(version: string): { file: string; sha: string; dir: string } {
+function fakeRelease(version: string, node?: string): { file: string; sha: string; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), "fry-rel-"));
   const top = join(dir, `fry-${version}`);
   mkdirSync(join(top, "dist"), { recursive: true });
-  writeFileSync(join(top, "RELEASE.json"), JSON.stringify({ name: "fry", version }));
+  writeFileSync(join(top, "RELEASE.json"), JSON.stringify({ name: "fry", version, ...(node ? { node } : {}) }));
   writeFileSync(join(top, "dist", "main.js"), `#!/usr/bin/env node\nconsole.log("${version}");\n`);
   const file = join(dir, `fry-${version}.tar.gz`);
   execFileSync("tar", ["-czf", file, "-C", dir, `fry-${version}`]);
@@ -27,7 +27,7 @@ describe("install.sh", () => {
   it("installs a release under the prefix without sudo, and refuses a bad checksum", () => {
     const rel = fakeRelease("9.9.9");
     const home = mkdtempSync(join(tmpdir(), "fry-home-"));
-    const ok = spawnSync("sh", [join(REPO_ROOT, "install.sh")], { env: { ...process.env, HOME: home, FRY_TARBALL: rel.file }, encoding: "utf8" });
+    const ok = spawnSync("sh", [join(REPO_ROOT, "install.sh")], { env: { ...process.env, HOME: home, SHELL: "/bin/sh", FRY_TARBALL: rel.file }, encoding: "utf8" });
     expect(ok.status, ok.stderr).toBe(0);
     expect(ok.stdout).toContain("Installed Fry 9.9.9");
     const bin = join(home, ".local", "bin", "fry");
@@ -39,6 +39,93 @@ describe("install.sh", () => {
     const bad = spawnSync("sh", [join(REPO_ROOT, "install.sh")], { env: { ...process.env, HOME: mkdtempSync(join(tmpdir(), "fry-home-")), FRY_TARBALL: rel.file }, encoding: "utf8" });
     expect(bad.status).not.toBe(0);
     expect(bad.stderr).toContain("Checksum mismatch");
+  });
+});
+
+describe("install.sh on a computer with no Node.js", () => {
+  const INSTALLER = join(REPO_ROOT, "install.sh");
+  /** Only the tools every Mac and Linux has: no node. */
+  const tools = mkdtempSync(join(tmpdir(), "fry-tools-"));
+  for (const t of ["sh", "uname", "sed", "awk", "grep", "tar", "gzip", "mktemp", "cp", "mv", "rm", "ln", "mkdir", "cat", "chmod", "cut", "head", "find", "basename", "dirname", "readlink", "ldd", "sysctl", "sha256sum", "shasum", "openssl", "curl", "date"]) {
+    const at = spawnSync("sh", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
+    if (at) symlinkSync(at, join(tools, t));
+  }
+  const os = process.platform === "darwin" ? "darwin" : "linux";
+
+  /** A stand-in for nodejs.org: its Node.js runs the one these tests run on. */
+  function mirror(tamper = false): string {
+    const dir = mkdtempSync(join(tmpdir(), "fry-mirror-"));
+    const latest = join(dir, "latest-v24.x");
+    const name = `node-v24.99.0-${os}-${process.arch}`;
+    mkdirSync(join(latest, name, "bin"), { recursive: true });
+    mkdirSync(join(latest, name, "include"));
+    writeFileSync(join(latest, name, "bin", "node"), `#!/bin/sh\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+    execFileSync("tar", ["-czf", join(latest, `${name}.tar.gz`), "-C", latest, name]);
+    const sha = createHash("sha256").update(readFileSync(join(latest, `${name}.tar.gz`))).digest("hex");
+    writeFileSync(join(latest, "SHASUMS256.txt"), `${"1".repeat(64)}  node-v24.99.0-aix-ppc64.tar.gz\n${tamper ? "0".repeat(64) : sha}  ${name}.tar.gz\n`);
+    return `file://${dir}`;
+  }
+  const install = (env: Record<string, string>, args: string[] = []) => spawnSync("sh", ["-s", "--", ...args], { input: readFileSync(INSTALLER), env: { PATH: tools, ...env }, encoding: "utf8" });
+
+  it("brings its own, sets PATH up once, runs whatever Node.js a project uses, and uninstalls", () => {
+    const rel = fakeRelease("9.9.9");
+    const home = join(mkdtempSync(join(tmpdir(), "fry-home-")), "it's home");
+    mkdirSync(home);
+    writeFileSync(join(home, ".zshrc"), "alias ll='ls -l'\n");
+    const env = { HOME: home, SHELL: "/bin/zsh", FRY_TARBALL: rel.file, FRY_NODE_MIRROR: mirror() };
+    const first = install(env);
+    expect(first.status, first.stderr).toBe(0);
+    expect(first.stdout).toContain("Downloading Node.js (node-v24.99.0-");
+    expect(first.stdout).toContain("Installed Fry 9.9.9");
+    const node = join(home, ".local/share/fry/app/node/current");
+    expect(existsSync(join(node, "bin/node"))).toBe(true);
+    expect(existsSync(join(node, "include"))).toBe(false);
+    const again = install(env);
+    expect(again.status, again.stderr).toBe(0);
+    expect(again.stdout).not.toContain("Downloading Node.js");
+    expect(readFileSync(join(home, ".zshrc"), "utf8")).toBe(`alias ll='ls -l'\n\n# Added by the Fry installer\nexport PATH="$HOME/.local/bin:$PATH"\n`);
+
+    // An old Node.js first on the PATH, as a version manager puts it there.
+    const old = mkdtempSync(join(tmpdir(), "fry-old-"));
+    writeFileSync(join(old, "node"), "#!/bin/sh\necho old node\nexit 1\n", { mode: 0o755 });
+    const run = spawnSync(join(home, ".local/bin/fry"), [], { env: { PATH: `${old}:${tools}` }, encoding: "utf8" });
+    expect(run.stdout.trim()).toBe("9.9.9");
+
+    writeFileSync(join(home, ".local/share/fry/fry.db"), "sessions");
+    const gone = install(env, ["--uninstall"]);
+    expect(gone.status, gone.stderr).toBe(0);
+    expect(existsSync(join(home, ".local/bin/fry"))).toBe(false);
+    expect(existsSync(join(home, ".local/share/fry/app"))).toBe(false);
+    expect(readFileSync(join(home, ".local/share/fry/fry.db"), "utf8")).toBe("sessions");
+    expect(readFileSync(join(home, ".zshrc"), "utf8")).toBe("alias ll='ls -l'\n\n");
+  });
+
+  it("refuses a Node.js that does not match its checksum", () => {
+    const home = mkdtempSync(join(tmpdir(), "fry-home-"));
+    const res = install({ HOME: home, SHELL: "/bin/bash", FRY_TARBALL: fakeRelease("9.9.9").file, FRY_NODE_MIRROR: mirror(true) });
+    expect(res.status).not.toBe(0);
+    expect(res.stderr).toContain("Checksum mismatch for node-v24.99.0-");
+    expect(existsSync(join(home, ".local/bin/fry"))).toBe(false);
+  });
+
+  it("does nothing when the download was cut short", () => {
+    const home = mkdtempSync(join(tmpdir(), "fry-home-"));
+    const script = readFileSync(INSTALLER, "utf8");
+    for (const part of [0.3, 0.6, 0.9, 0.995]) {
+      spawnSync("sh", ["-s"], { input: script.slice(0, Math.floor(script.length * part)), env: { PATH: tools, HOME: home, FRY_TARBALL: fakeRelease("9.9.9").file, FRY_NODE_MIRROR: mirror() }, encoding: "utf8" });
+      expect(existsSync(join(home, ".local"))).toBe(false);
+    }
+  });
+
+  it("keeps a command called fry that it did not install, and leaves shell settings alone when asked", () => {
+    const home = mkdtempSync(join(tmpdir(), "fry-home-"));
+    mkdirSync(join(home, ".local/bin"), { recursive: true });
+    writeFileSync(join(home, ".local/bin/fry"), "#!/bin/sh\necho mine\n", { mode: 0o755 });
+    const res = install({ HOME: home, SHELL: "/bin/bash", FRY_TARBALL: fakeRelease("9.9.9").file, FRY_NODE_MIRROR: mirror(), FRY_NO_MODIFY_PATH: "1" });
+    expect(res.status, res.stderr).toBe(0);
+    expect(readFileSync(join(home, ".local/bin/fry.old"), "utf8")).toContain("echo mine");
+    expect(existsSync(join(home, ".bashrc"))).toBe(false);
+    expect(res.stdout).toContain('Add it with: export PATH="$HOME/.local/bin:$PATH"');
   });
 });
 
@@ -60,6 +147,10 @@ describe("fry update", () => {
     expect(readlinkSync(join(app, "current"))).toBe("1.1.0");
     expect(JSON.parse(readFileSync(join(app, "1.1.0", ".fry-install.json"), "utf8")).previous).toBe("1.0.0");
     switchTo(app, "1.0.0");
+    expect(readlinkSync(join(app, "current"))).toBe("1.0.0");
+    // A release that needs a newer Node.js than this one is not switched to.
+    const c = fakeRelease("2.0.0", ">=99.1");
+    expect(() => installTarball(app, readFileSync(c.file), c.sha, { prefix: "/p", repo: "o/r" })).toThrow(/needs Node 99\.1 or newer.*Run the install command again/);
     expect(readlinkSync(join(app, "current"))).toBe("1.0.0");
   });
 

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Fry Live (Phase 8): operate desktop apps through their accessibility tree, with a small Python helper for AT-SPI, input and frames.",
+  "description": "Fry Live (Phase 8): operate desktop apps through their accessibility tree, with a small helper for each system: Python on Linux, Swift on macOS.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -16,6 +16,7 @@
   "files": [
     "dist",
     "helper",
+    "macos",
     "shell-extension"
   ],
   "dependencies": {

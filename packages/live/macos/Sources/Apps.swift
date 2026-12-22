@@ -228,6 +228,9 @@ let waking = Waking()
 final class Activity {
   private let lock = NSLock()
   private var last: [pid_t: (at: Double, count: Int)] = [:]
+  /// What each app had said when the latest action on it began.
+  private var begun: [pid_t: (at: Double, count: Int)] = [:]
+  private var closed: [pid_t: Double] = [:]
   private var observers: [pid_t: AXObserver] = [:]
   private static let notifications = [
     kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification, kAXWindowCreatedNotification,
@@ -237,10 +240,25 @@ final class Activity {
     kAXCreatedNotification, kAXResizedNotification, kAXMovedNotification, "AXLoadComplete", "AXLiveRegionChanged",
   ]
 
-  func heard(_ pid: pid_t) {
+  func heard(_ pid: pid_t, _ what: String) {
     lock.lock()
     last[pid] = (now(), (last[pid]?.count ?? 0) + 1)
+    if what == kAXMenuClosedNotification { closed[pid] = now() }
     lock.unlock()
+  }
+
+  /// An action starts: what the app says from here on is about it.
+  func begin(_ pid: pid_t) {
+    lock.lock()
+    begun[pid] = (now(), last[pid]?.count ?? 0)
+    lock.unlock()
+  }
+
+  /// When the app last closed a menu.
+  func menuClosed(_ pid: pid_t) -> Double {
+    lock.lock()
+    defer { lock.unlock() }
+    return closed[pid] ?? 0
   }
 
   func state(_ pid: pid_t) -> (at: Double, count: Int) {
@@ -255,7 +273,7 @@ final class Activity {
     lock.unlock()
     if known { return }
     var out: AXObserver?
-    let callback: AXObserverCallback = { _, _, _, ref in activity.heard(pid_t(Int(bitPattern: ref))) }
+    let callback: AXObserverCallback = { _, _, what, ref in activity.heard(pid_t(Int(bitPattern: ref)), what as String) }
     guard AXObserverCreate(app.pid, callback, &out) == .success, let observer = out else { return }
     let ref = UnsafeMutableRawPointer(bitPattern: Int(app.pid))
     var any = false
@@ -271,17 +289,20 @@ final class Activity {
   func settle(_ app: RunningApp, quiet: Double, limit: Double, first: Double) -> JSON {
     observe(app)
     let start = now()
-    let before = state(app.pid)
+    lock.lock()
     // The change may have been announced while the action was still being answered.
-    let recent = before.at > start - 0.3
+    let since = begun.removeValue(forKey: app.pid)
+    let before = since.flatMap { start - $0.at < 5 ? $0.count : nil } ?? last[app.pid]?.count ?? 0
+    lock.unlock()
     var asked = false
     while true {
       let t = now()
       let s = state(app.pid)
-      let heard = s.count > before.count || recent
+      let heard = s.count > before
       var done = false
-      if heard { done = t - s.at >= quiet }
-      else if t - start >= first {
+      // Quiet for long enough, and its main thread done with what it was doing: an app that is
+      // busy says nothing either.
+      if heard ? t - s.at >= quiet && t - start >= 0.03 : t - start >= first {
         if asked { done = true }
         else {
           // Its main thread answers only when it is done with what it was doing.
@@ -291,7 +312,7 @@ final class Activity {
         }
       }
       let late = t - start >= limit
-      if done || late { return ["settled": !late, "events": s.count - before.count, "ms": Int((t - start) * 1000)] }
+      if done || late { return ["settled": !late, "events": s.count - before, "ms": Int((t - start) * 1000)] }
       pause(0.008)
     }
   }

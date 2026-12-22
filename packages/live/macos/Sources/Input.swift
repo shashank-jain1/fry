@@ -92,6 +92,7 @@ final class Input {
   private func front(_ name: String?) throws -> RunningApp? {
     guard let name else { return nil }
     let app = try findApp(name)
+    activity.begin(app.pid)
     guard bringForward(app) else { throw Fail("\(app.name) could not be brought to the front, so nothing was typed.") }
     return app
   }
