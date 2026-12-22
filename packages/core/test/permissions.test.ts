@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { hardFloorReason, isReadOnlyCommand, parseCommand } from "../src/commands.js";
-import { checkPermission, type PermissionInput, type PermissionMode, suggestRule } from "../src/permissions.js";
+import { checkPermission, PERMISSION_MODES, type PermissionInput, type PermissionMode, suggestRule } from "../src/permissions.js";
+import { narrowerMode } from "../src/session.js";
 
 const root = "/work/repo";
 const home = "/home/me";
@@ -101,7 +102,7 @@ describe("hard floors", () => {
 });
 
 describe("modes", () => {
-  const table: [string, PermissionInput, Record<PermissionMode, string>][] = [
+  const table: [string, PermissionInput, Partial<Record<PermissionMode, string>>][] = [
     ["read inside", read("src/a.ts"), { plan: "allow", ask: "allow", "auto-edit": "allow", auto: "allow", full: "allow" }],
     ["read outside", read("x", "/etc/hosts"), { plan: "ask", ask: "ask", "auto-edit": "ask", auto: "ask", full: "allow" }],
     ["edit inside", edit("src/a.ts"), { plan: "deny", ask: "ask", "auto-edit": "allow", auto: "allow", full: "allow" }],
@@ -114,6 +115,19 @@ describe("modes", () => {
       it(`${name} in ${mode} mode: ${expected[mode]}`, () => expect(decide(input, mode)).toBe(expected[mode]));
     }
   }
+});
+
+describe("unrestricted mode", () => {
+  it("skips every check: floors, rules, gates and the sandbox question", () => {
+    for (const input of [bash("rm -rf ~"), edit(".git/config"), edit("x", "/etc/hosts"), { ...bash("npm test"), escapesSandbox: true }, { ...bash("x"), gate: "it sends a message" }]) {
+      expect(checkPermission(input, "unrestricted", { deny: ["bash", "edit"], ask: ["bash"] }, home)).toEqual({ decision: "allow", by: "mode" });
+    }
+  });
+
+  it("is not among the modes that files, chats, schedules or other agents can name", () => {
+    expect(PERMISSION_MODES).not.toContain("unrestricted");
+    expect(narrowerMode("unrestricted", "full")).toBe("full");
+  });
 });
 
 describe("rules", () => {

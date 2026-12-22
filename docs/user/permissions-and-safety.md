@@ -14,7 +14,16 @@ Change the mode with **Shift+Tab**, `/mode <name>`, `--mode <name>`, or `"mode"`
 | `auto` | as auto-edit | as auto-edit | as auto-edit, and **a guardian model** decides what auto-edit would ask you |
 | `full` | yes | yes | yes |
 
-`full` gives Fry the same rights as you. Use it in a throwaway container or VM, not on your laptop's home folder.
+`full` gives Fry the same rights as you, except for gated actions (sending, paying, deleting in live control) and the few commands that are never allowed.
+
+### Unrestricted mode
+
+`fry --unrestricted`, or `/mode unrestricted yes` in a session. Fry asks nothing and refuses nothing: no approvals, sandbox, rules, gates, or list of forbidden commands. It can wipe your home folder if the model gets it wrong, and `/undo` brings back only files in the project. Good for a machine or VM you can afford to lose; think twice anywhere else.
+
+- **Only you can turn it on,** at the keyboard, for one session. Config files, projects, chats, schedules, editors and other agents cannot. A session opened again starts in `ask`.
+- **Shift+Tab** leaves it and does not lead into it.
+- **What stays:** Esc stops Fry at once, live control pauses when you touch the mouse, it still sees only the apps you gave it, and it never types into password fields. Your own hooks still run.
+- **What the model refuses is up to the model.** Fry adds no content filter in any mode, and this one does not change the model. Claude, GPT and Gemini keep their makers' rules; for others, pick another model, such as one that runs on your computer (`ollama/<name>`).
 
 ## Auto mode and the guardian
 

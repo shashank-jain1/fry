@@ -769,8 +769,8 @@ describe("claude (Claude Code) backend", () => {
     chmodSync(join(bin, "claude"), 0o755);
     const claude = discoverAgents({ env: { PATH: bin } }).find((a) => a.id === "claude");
     expect(claude).toMatchObject({ status: "ready", command: "claude", protocol: "claude-code" });
-    // The lean tool set by default: about a quarter of claude's prompt with every tool.
-    expect(claude?.args).toEqual(["--tools", "Read,Edit,Write,Bash,Glob,Grep,TodoWrite,WebFetch,WebSearch"]);
+    // Its models only, by default: Fry brings the prompt and the tools.
+    expect(claude).toMatchObject({ name: "Claude", args: [], harness: "fry" });
     expect(claudeCodeArgs("s1", false)).toEqual(expect.arrayContaining(["-p", "--input-format", "stream-json", "--permission-prompt-tool", "stdio", "--session-id", "s1"]));
     expect(claudeCodeArgs("s1", true)).toEqual(expect.arrayContaining(["--resume", "s1"]));
     expect(discoverAgents({ env: { PATH: "" } }).find((a) => a.id === "claude")?.status).toBe("installable");
@@ -1040,6 +1040,86 @@ describe("Fry's tools for an agent", () => {
     session.detachTools("live");
     await session.prompt("bye");
     expect(JSON.parse(readFileSync(argsFile, "utf8"))).not.toContain("--mcp-config");
+  });
+
+  describe("Claude as a model under Fry's own prompt and tools", () => {
+    const harnessHost = (env: Record<string, string>) => {
+      const spec: AgentSpec = { id: "claude", name: "Claude", command: process.execPath, args: [FAKE], protocol: "claude-code", harness: "fry", env, source: "known", status: "ready" };
+      return { host: createAcpHost({ agents: () => [spec], cancelGraceMs: 500 }), spec };
+    };
+
+    it("replaces claude's prompt, tools and settings, in files only the user can read", () => {
+      const out = claudeToolArgs({ url: "http://127.0.0.1:1/mcp", token: "secret", names: ["read"], prompt: "You are Fry.", replace: true }, []);
+      const at = (flag: string) => out.args[out.args.indexOf(flag) + 1]!;
+      expect(readFileSync(at("--system-prompt-file"), "utf8")).toBe("You are Fry.");
+      expect(statSync(at("--system-prompt-file")).mode & 0o777).toBe(0o600);
+      expect(at("--tools")).toBe("");
+      expect(at("--setting-sources")).toBe("");
+      expect(out.args).toEqual(expect.arrayContaining(["--strict-mcp-config", "--disable-slash-commands"]));
+      expect(out.args).not.toContain("--append-system-prompt");
+      out.cleanup();
+      expect(existsSync(at("--system-prompt-file"))).toBe(false);
+    });
+
+    it("runs every call in Fry, under its rules, and sends Fry's notes with the message", async () => {
+      const dir = tmp();
+      const cwd = tmp();
+      writeFileSync(join(cwd, "a.txt"), "hello from a\n");
+      const argsFile = join(dir, "args.json");
+      const logFile = join(dir, "log.txt");
+      const { host, spec } = harnessHost({ FAKE_CLAUDE_ARGS: argsFile, FAKE_CLAUDE_LOG: logFile });
+      const { session } = agentSession(host, { model: agentModel(spec), mode: "plan", cwd });
+      await session.prompt('fry read {"path":"a.txt"}');
+      const log = () => readFileSync(logFile, "utf8");
+      // The environment note goes along, as in Fry's own loop.
+      expect(log()).toContain(`<environment>\ncwd: ${cwd}`);
+      expect(replies(session).at(-1)).toContain("hello from a");
+      const args = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
+      expect(readFileSync(argsFile, "utf8")).not.toContain("Read,Edit");
+      expect(args).toContain("--system-prompt-file");
+    });
+
+    it("judges its calls by Fry's mode, keeps a todo list, and does not continue a conversation that ran on claude's own prompt", async () => {
+      const dir = tmp();
+      const cwd = tmp();
+      const argsFile = join(dir, "args.json");
+      const logFile = join(dir, "log.txt");
+      const { host, spec } = harnessHost({ FAKE_CLAUDE_ARGS: argsFile, FAKE_CLAUDE_LOG: logFile });
+      const { session } = agentSession(host, { model: agentModel(spec), mode: "plan", cwd });
+      await session.prompt('fry write {"path":"b.txt","content":"x"}');
+      expect(replies(session).at(-1)).toContain("Plan mode: no file changes");
+      expect(existsSync(join(cwd, "b.txt"))).toBe(false);
+      // claude's own plan mode is not used: it would add its own instructions.
+      expect(readFileSync(logFile, "utf8")).not.toContain("control:set_permission_mode");
+      expect(readFileSync(logFile, "utf8")).toMatch(/fry-tools:.*\bbash\b.*\btask\b.*\bwrite\b/);
+
+      session.setMode("full");
+      await session.prompt('fry write {"path":"b.txt","content":"x"}');
+      expect(readFileSync(join(cwd, "b.txt"), "utf8")).toBe("x");
+      await session.prompt('fry todo {"todos":[{"content":"one","status":"in_progress"}]}');
+      expect(session.todos).toEqual([{ content: "one", status: "in_progress" }]);
+      expect(session.events().find((e) => e.type === "agent.session")).toMatchObject({ harness: "fry" });
+
+      // The same session with Claude Code as itself: a fresh conversation, briefed.
+      delete spec.harness;
+      session.attachTools("live", [liveAct]);
+      await session.prompt("hello");
+      const args = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
+      expect(args).toContain("--session-id");
+      expect(args).not.toContain("--resume");
+      expect(args).not.toContain("--system-prompt-file");
+    });
+
+    it("tells a resumed conversation about tools attached since, as claude keeps the prompt it began with", async () => {
+      const dir = tmp();
+      const logFile = join(dir, "log.txt");
+      const { host, spec } = harnessHost({ FAKE_CLAUDE_LOG: logFile });
+      const { session } = agentSession(host, { model: agentModel(spec), mode: "full" });
+      await session.prompt("hello");
+      session.attachTools("live", [liveAct], "Live control is on.");
+      await session.prompt("again");
+      expect(readFileSync(logFile, "utf8")).toContain("<tools-update>\nLive control is on.\n</tools-update>");
+    });
   });
 
   it("says when the model cannot take Fry's tools", async () => {

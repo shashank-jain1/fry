@@ -81,6 +81,20 @@ export function claudeToolArgs(offer: AgentToolsOffer, extra: readonly string[])
   const file = join(dir, "mcp.json");
   const config = { mcpServers: { [TOOL_SERVER_NAME]: { type: "http", url: offer.url, headers: { Authorization: `Bearer ${offer.token}` } } } };
   writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  if (offer.replace) {
+    // Claude as a model only: Fry's prompt in place of claude's, Fry's tools in place of claude's,
+    // and none of the user's Claude Code settings, hooks, skills, MCP servers or CLAUDE.md (Fry
+    // sends the instruction files itself). The prompt goes through a file: Windows limits a
+    // command line, and batch files would read some of its characters.
+    const prompt = join(dir, "system.md");
+    writeFileSync(prompt, offer.prompt ?? "", { mode: 0o600 });
+    return {
+      args: ["--mcp-config", file, "--strict-mcp-config", "--system-prompt-file", prompt, "--tools", "", "--setting-sources", "", "--disable-slash-commands"],
+      extra: [...extra],
+      cleanup,
+    };
+  }
   const names = offer.names.map((n) => `${FRY_TOOL_PREFIX}${n}`);
   const widened = [...extra];
   const at = widened.indexOf("--tools");
@@ -88,8 +102,19 @@ export function claudeToolArgs(offer: AgentToolsOffer, extra: readonly string[])
   return {
     args: ["--mcp-config", file, ...(offer.prompt ? ["--append-system-prompt", offer.prompt] : [])],
     extra: widened,
-    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    cleanup,
   };
+}
+
+/** With Fry's tools in place of its own, claude must show them all to the model and keep long results whole. */
+const HARNESS_ENV = { ENABLE_TOOL_SEARCH: "false", MAX_MCP_OUTPUT_TOKENS: "60000", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" };
+
+/** Fry's tools that do what one of claude's does: their cards then look and count the same. */
+const SAME_AS: Record<string, string> = { read: "Read", edit: "Edit", write: "Write", bash: "Bash", grep: "Grep", glob: "Glob", web_fetch: "WebFetch", todo: "TodoWrite", task: "Task" };
+
+/** The name a call's card goes by. */
+function cardName(name: string): string {
+  return name.startsWith(FRY_TOOL_PREFIX) ? (SAME_AS[name.slice(FRY_TOOL_PREFIX.length)] ?? name) : name;
 }
 
 /** claude's tools, in ACP's kinds, so Fry's rules and cards treat them like any agent's. */
@@ -123,7 +148,8 @@ function shortPath(cwd: string, path: string): string {
 function toolTitle(name: string, input: Json, cwd: string, withName = false, description?: string): string {
   if (name.startsWith(FRY_TOOL_PREFIX)) {
     const short = name.slice(FRY_TOOL_PREFIX.length);
-    return str(input.app) ? `${short} ${str(input.app)}` : short;
+    const what = str(input.app) ?? str(input.query) ?? str(input.name) ?? str(input.action);
+    return what ? `${short} ${what}` : short;
   }
   const path = toolPath(input);
   if (name === "Bash") return str(input.description) ?? str(input.command) ?? "Bash";
@@ -199,12 +225,13 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
   const group = process.platform !== "win32";
   const offered = options.tools?.names ?? [];
   const withTools = options.tools ? claudeToolArgs(options.tools, spec.args) : undefined;
+  const env = { ...process.env, ...(options.tools?.replace ? HARNESS_ENV : {}), ...spec.env };
   // The spec's own arguments come first: they may start with a script for the command.
-  const { file, args, ...how } = launchable(spec.command, claudeCodeArgs(sessionId, resume !== undefined, [...(withTools?.extra ?? spec.args), ...(withTools?.args ?? [])], options.model), { ...process.env, ...spec.env });
+  const { file, args, ...how } = launchable(spec.command, claudeCodeArgs(sessionId, resume !== undefined, [...(withTools?.extra ?? spec.args), ...(withTools?.args ?? [])], options.model), env);
   const child: ChildProcess = spawn(file, args, {
     ...how,
     cwd: options.cwd,
-    env: { ...process.env, ...spec.env },
+    env,
     stdio: ["pipe", "pipe", "pipe"],
     detached: group,
     windowsHide: true,
@@ -355,7 +382,7 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
         for (const block of (message.content as Json[] | undefined) ?? []) {
           if (block.type === "text" && typeof block.text === "string" && !streamedText) emit({ type: "text", delta: block.text });
           if (block.type !== "tool_use") continue;
-          const name = str(block.name) ?? "tool";
+          const name = cardName(str(block.name) ?? "tool");
           const input = (block.input as Json | undefined) ?? {};
           if (name === "TodoWrite" && Array.isArray(input.todos)) {
             const entries = (input.todos as Json[]).flatMap((t) => {

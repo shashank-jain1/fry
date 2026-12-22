@@ -100,4 +100,24 @@ jobs:
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist-release/fry*.tar.gz dist-release/SHA256SUMS --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist-release/fry*.tar.gz dist-release/SHA256SUMS install.sh install.ps1 --verify-tag --generate-notes
+
+  # The command people really type, with its real downloads, from both addresses.
+  published:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+        url:
+          - https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh
+          - https://github.com/${{ github.repository }}/releases/latest/download/install.sh
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Install as a new user would
+        run: |
+          home=$(mktemp -d)
+          clean() { env -i HOME="$home" SHELL=/bin/bash PATH=/usr/bin:/bin:/usr/sbin:/sbin TERM=dumb "$@"; }
+          clean FRY_NODE=own sh -c 'curl -fsSL "$1" | sh' sh "${{ matrix.url }}"
+          test "$(clean "$home/.local/bin/fry" --version)" = "${GITHUB_REF_NAME#v}"

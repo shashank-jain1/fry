@@ -10,8 +10,9 @@ One command, and nothing is needed beforehand. On macOS or Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh
-fry
 ```
+
+Then open a new terminal and run `fry`. Nothing appears? See [the install command seems to freeze](docs/user/troubleshooting.md#common-problems).
 
 On Windows 10 or 11, in PowerShell:
 
@@ -82,8 +83,9 @@ Fry's tools are `read` (text, PDFs and notebooks), `write`, `edit`, `grep`, `glo
 | `auto-edit` | yes | yes, inside the project | runs sandboxed commands; asks about the rest |
 | `auto` | yes | yes, inside the project | as auto-edit, but a guardian model reviews what would be asked: allows, blocks, or passes it to you |
 | `full` | yes | yes | yes |
+| `unrestricted` | yes | yes | yes, with no exceptions; only through `fry --unrestricted` or `/mode unrestricted yes` |
 
-Some commands are refused in every mode, such as recursively deleting the home folder or formatting a disk. Add your own rules to the config:
+Some commands are refused in every mode but `unrestricted`, such as recursively deleting the home folder or formatting a disk. Add your own rules to the config:
 
 ```json
 {
@@ -156,7 +158,7 @@ Any provider pi-ai supports works with its usual API key: Anthropic, Google, Ope
 - **Switching** with `/model` mid-session compacts a long conversation first, so the new model starts from a summary.
 - **`/model`** lists every provider and agent Fry knows, set up or not. Pick a provider to choose one of its models, or to type its key in first (hidden, saved to Fry's key file). Pick an agent to choose its own model (`agent/claude/opus`, `agent/opencode/<model>`), or to see its install command when it is missing. The model you pick is used again next time, unless `--model` or the config names one.
 
-**Agent backends.** `fry agents` lists the coding agents installed on your machine that speak the Agent Client Protocol, plus your installed `claude` (Claude Code), which Fry drives through its own headless mode. `--model agent/claude` (or picking it in `/model`) makes that agent the model for the session: each turn runs on it, under Fry's screen, log, todo panel and permission prompts. `/agents` sets them up without leaving Fry: pick an agent to install it (npm, no sudo), sign in with its own login, or make it the model. Fry shows each command before it runs and hands the terminal to it, so the agent's sign-in talks to you directly; Fry never reads its credentials. GitHub Copilot is used this way, through the Copilot CLI (`agent/copilot`), since it signs in through GitHub rather than with a key. For `claude`, Fry passes only its core tools (read, edit, write, bash, search, todos, web), which cuts its prompt to about a quarter: "hi" costs about 10k input tokens instead of about 40k. `"claude": { "tools": "full" }` in the config gives it every tool. Agents run with your rights: Fry checks what they ask it, but an agent whose own settings allow edits can change files without asking. Fry tells you when that happens, `/rewind` undoes it, and plan mode switches the agent into its own read-only mode where it has one.
+**Agent backends.** `fry agents` lists the coding agents installed on your machine that speak the Agent Client Protocol, plus your installed `claude` (Claude Code), which Fry drives through its own headless mode. `--model agent/claude` (or picking it in `/model`) makes that agent the model for the session: each turn runs on it, under Fry's screen, log, todo panel and permission prompts. `/agents` sets them up without leaving Fry: pick an agent to install it (npm, no sudo), sign in with its own login, or make it the model. Fry shows each command before it runs and hands the terminal to it, so the agent's sign-in talks to you directly; Fry never reads its credentials. GitHub Copilot is used this way, through the Copilot CLI (`agent/copilot`), since it signs in through GitHub rather than with a key. For `claude`, only its models and your sign-in are used: the prompt, tools and permissions are Fry's own, and "hi" costs about 6k input tokens. `"claude": { "tools": "lean" }` (or `"full"`) in the config runs Claude Code itself instead. Agents run with your rights: Fry checks what they ask it, but an agent whose own settings allow edits can change files without asking. Fry tells you when that happens, `/rewind` undoes it, and plan mode switches the agent into its own read-only mode where it has one.
 
 **Manager mode.** `fry delegate "add retries; add a --verbose flag" --agents opencode,claude --check "pnpm test" --review` asks the planner to split the goal, gives each task to an agent in its own git worktree, then verifies each one itself: the diff, your checks, and optionally a second model's review. Tasks that pass are merged one at a time with the checks re-run after each; failed ones stay on their `fry/…` branch. In ask mode every merge waits for your approval. `/delegate` does the same in the TUI with a live task board.
 

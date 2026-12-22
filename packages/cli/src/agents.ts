@@ -3,23 +3,27 @@
  * (Phase 4 §5.2). Listing only looks at PATH: no agent is started, downloaded or installed.
  */
 import { spawn } from "node:child_process";
-import { AGENT_RECIPES, type AgentBackendHost, type AgentConfigEntry, type AgentSpec, agentRecipe, createAcpHost, discoverAgents, FRY_VERSION, type InstallPlan, installPlan, launchable, loadRegistry, refreshRegistry, registryAge, shellText } from "@fry/core";
+import { AGENT_RECIPES, type AgentBackendHost, type AgentConfigEntry, type AgentSpec, agentRecipe, CLAUDE_LEAN_TOOLS, createAcpHost, discoverAgents, FRY_VERSION, type InstallPlan, installPlan, launchable, loadRegistry, refreshRegistry, registryAge, shellText } from "@fry/core";
 import type { FryConfig } from "./config.js";
 
 /**
  * Config with the `agents` section: `{ "agents": { "mine": { "command": "my-agent", "args": ["--acp"] } } }`,
- * and `claude`: `{ "claude": { "tools": "full" } }` gives the installed claude all of its tools
- * instead of Fry's lean set (about a quarter of the prompt), or a list of tool names.
+ * and `claude`, for the installed claude command. By default ("fry") only its models and sign-in are
+ * used, with Fry's prompt and tools. `{ "claude": { "tools": "lean" } }` runs Claude Code itself with its
+ * core tools, "full" with all of them, and a list with those named.
  */
-export type AgentsConfig = FryConfig & { agents?: Record<string, AgentConfigEntry>; claude?: { tools?: "lean" | "full" | string[] } };
+export type AgentsConfig = FryConfig & { agents?: Record<string, AgentConfigEntry>; claude?: { tools?: ClaudeTools } };
+export type ClaudeTools = "fry" | "lean" | "full" | string[];
 
 /** Apply `claude.tools` to the claude agent when Fry drives the claude command itself. */
-export function withClaudeTools(agents: AgentSpec[], tools: "lean" | "full" | string[] | undefined): AgentSpec[] {
-  if (tools === undefined || tools === "lean") return agents;
+export function withClaudeTools(agents: AgentSpec[], tools: ClaudeTools | undefined): AgentSpec[] {
+  if (tools === undefined || tools === "fry") return agents;
   return agents.map((a) => {
     if (a.protocol !== "claude-code") return a;
     const rest = a.args.filter((x, i, all) => x !== "--tools" && all[i - 1] !== "--tools");
-    return { ...a, args: tools === "full" ? rest : ["--tools", tools.join(","), ...rest] };
+    const { harness: _fry, ...own } = a;
+    const names = tools === "lean" ? CLAUDE_LEAN_TOOLS : tools;
+    return { ...own, name: "Claude Code", args: names === "full" ? rest : ["--tools", names.join(","), ...rest] };
   });
 }
 

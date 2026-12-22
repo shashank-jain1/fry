@@ -18,6 +18,8 @@ export interface ServedTool {
   description: string;
   /** JSON Schema of the arguments. */
   parameters: Record<string, unknown>;
+  /** Only reads, so the agent may call several at once. */
+  readOnly?: boolean;
 }
 
 export interface ServedResult {
@@ -92,12 +94,12 @@ export async function startToolServer(handlers: ToolServerHandlers): Promise<Too
           protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18",
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: TOOL_SERVER_NAME, version: "1" },
-          instructions: "Fry's live control tools: they see and use apps on the user's screen. Fry asks the user before actions that need it.",
+          instructions: "Fry's own tools. Fry runs them and asks the user before actions that need it.",
         });
       case "ping":
         return reply(id, {});
       case "tools/list":
-        return reply(id, { tools: handlers.list().map((t) => ({ name: t.name, description: t.description, inputSchema: inputSchema(t.parameters) })) });
+        return reply(id, { tools: handlers.list().map((t) => ({ name: t.name, description: t.description, inputSchema: inputSchema(t.parameters), ...(t.readOnly ? { annotations: { readOnlyHint: true } } : {}) })) });
       case "tools/call": {
         const name = typeof params.name === "string" ? params.name : "";
         const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};

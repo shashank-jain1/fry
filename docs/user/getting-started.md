@@ -74,7 +74,7 @@ Your choice is saved as `"model"` in `~/.config/fry/config.json`. Change it any 
 ```bash
 fry --model sonnet              # an alias
 fry --model openai/gpt-5.5      # provider/model
-fry --model agent/claude/haiku  # Claude Code, on its haiku model
+fry --model agent/claude/haiku  # Claude Haiku, through your Claude sign-in
 fry --model ollama/qwen3        # a local model
 ```
 

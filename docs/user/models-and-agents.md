@@ -83,7 +83,9 @@ With `--model agent/claude` (or picking it in `/model`), the agent becomes the m
 
 - **Set up from inside Fry:** `/agents` installs an agent (with npm, no sudo) or runs its sign-in, after showing you the command. From the shell: `fry agents install <id>`, `fry agents login <id>`.
 - **Its own models:** `agent/claude/opus`, `agent/opencode/anthropic/claude-sonnet-5-5`.
-- **Leaner prompts:** for Claude Code, Fry passes only its core tools, which cuts a "hi" from about 40k to about 10k input tokens. `"claude": { "tools": "full" }` gives it every tool.
+- **Claude as a model, not as an agent:** with the `claude` command installed, `agent/claude` uses only Claude's models and your own sign-in. The system prompt, the tools, the permissions, subagents, memory and `AGENTS.md`/`CLAUDE.md` are Fry's; your Claude Code settings, hooks, skills and MCP servers are not loaded. "hi" costs about 6k input tokens, against 10k to 12k with Claude Code's own prompt. The `claude` command adds one line saying it is a Claude agent and a short note about the machine; it also shortens long conversations itself.
+- **Claude Code as itself:** `"claude": { "tools": "lean" }` in the config runs Claude Code with its own prompt and core tools, `"full"` with all of them, and a list with those named.
+- **Whose sign-in:** Fry starts your unchanged `claude` command and never sees its credentials. Anthropic does not let products route other people's plan logins through themselves, so if you offer Fry to others, have them read [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance) or use an API key.
 - **Limits:** an agent runs with your rights. Fry checks what it asks for, but an agent whose own settings allow edits can change files without asking. Fry tells you when that happens, and `/rewind` undoes it. Plan mode switches the agent to its own read-only mode where it has one. The guardian cannot be an agent.
 
 ## Manager mode

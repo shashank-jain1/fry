@@ -8,12 +8,12 @@ import type { LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent, Tur
 import { type InstructionFile, loadInstructions } from "./instructions.js";
 import type { MemoryStore } from "./memory/store.js";
 import { type EventLog, SessionBusyError } from "./log.js";
-import { AGENT_TOOL, checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "./permissions.js";
+import { AGENT_TOOL, checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule, UNRESTRICTED } from "./permissions.js";
 import { flaggedBecause, Guardian, GUARDIAN_MAX_BLOCKS, type GuardianContext } from "./guardian.js";
 import { isInside, realPath } from "./tools/files.js";
 import { createExecBackend } from "./exec/index.js";
 import type { ExecConfig } from "./exec/types.js";
-import { lastSnapshot, projectConversation, type SessionStats, sessionStats } from "./projection.js";
+import { lastSnapshot, isUsage, projectConversation, type SessionStats, sessionStats } from "./projection.js";
 import { SYSTEM_PROMPT } from "./prompt.js";
 import { type AgentDefinition, type HookOutcome, type HookPayload, type HookRunner, NO_HOOKS } from "./extensions/types.js";
 import {
@@ -28,6 +28,7 @@ import {
   type ToolCallPart,
   type ToolImage,
   type ToolSchema,
+  type Usage,
   ZERO_USAGE,
 } from "./provider.js";
 import { type BudgetLimits, checkBudget } from "./budget.js";
@@ -301,7 +302,7 @@ export class Session {
 
   /** Shell commands run sandboxed: a sandbox is configured and the mode is not full. */
   sandboxActive(): boolean {
-    return this.sandbox !== undefined && this.permissionMode !== "full";
+    return this.sandbox !== undefined && this.permissionMode !== "full" && this.permissionMode !== UNRESTRICTED;
   }
 
   /** The current session id. It changes when the session hands off to a fresh one. */
@@ -341,9 +342,12 @@ export class Session {
       if (e.type === "mode.changed") mode = e.mode;
       if (e.type === "tool.result" && e.name === "todo" && Array.isArray(e.details?.todos)) todos = e.details.todos as TodoItem[];
     }
+    // It was allowed for that sitting only: whoever opens the session again starts by being asked.
+    const lapsed = mode === UNRESTRICTED && opts.mode !== UNRESTRICTED;
     const session = new Session(id, opts, mode);
     session.lease(id);
     session.state.todos = todos;
+    if (lapsed) session.setMode(opts.mode ?? "ask");
     if (sessionStats(events).model !== modelRef(opts.model)) {
       session.record({ type: "model.changed", model: modelRef(opts.model) });
     }
@@ -1847,13 +1851,28 @@ export class Session {
       ...(this.opts.secretFiles ? { secretFiles: this.opts.secretFiles } : {}),
       redact: (text) => this.redactor.redact(text),
       tools: (spec) => this.agentTools(spec),
+      callUsage: (callId) => {
+        const usage = this.agentCallUsage.get(callId);
+        this.agentCallUsage.delete(callId);
+        return usage;
+      },
     };
   }
 
-  /** The attached tools, offered to an agent backend over MCP; undefined when there are none or it cannot take them. */
+  /** What subagents started by an agent's calls used, until the call is logged. */
+  private readonly agentCallUsage = new Map<string, Usage>();
+
+  /** The tools an agent backend is given: all of Fry's when Fry is its harness, else only the attached ones. */
+  private servedTools(): AnyTool[] {
+    const spec = this.modelInfo.provider === "agent" ? this.opts.agentBackends?.get(agentParts(this.modelInfo).agentId) : undefined;
+    if (spec?.harness === "fry") return this.tools;
+    return [...this.attached.values()].flatMap((g) => g.tools);
+  }
+
+  /** The tools offered to an agent backend over MCP; undefined when there are none or it cannot take them. */
   private async agentTools(spec: AgentSpec): Promise<AgentToolsOffer | undefined> {
     const groups = [...this.attached.values()];
-    const names = groups.flatMap((g) => g.tools.map((t) => t.name));
+    const names = this.servedTools().map((t) => t.name);
     if (names.length === 0) return undefined;
     if (!agentTakesTools(spec)) {
       if (!this.warnedAgentTools) {
@@ -1863,7 +1882,7 @@ export class Session {
       return undefined;
     }
     this.toolServer ??= startToolServer({
-      list: () => [...this.attached.values()].flatMap((g) => g.tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))),
+      list: () => this.servedTools().map((t) => ({ name: t.name, description: t.description, parameters: t.parameters, ...(t.kind === "read" ? { readOnly: true } : {}) })),
       call: (name, args, callId) => this.callForAgent(name, args, callId),
     });
     let server: ToolServer;
@@ -1875,17 +1894,21 @@ export class Session {
       return undefined;
     }
     const prompt = groups.flatMap((g) => (g.prompt ? [g.prompt.trim()] : [])).join("\n\n");
-    return { url: server.url, token: server.token, names, ...(prompt ? { prompt } : {}) };
+    const attached = prompt ? { attached: prompt } : {};
+    if (spec.harness === "fry") return { url: server.url, token: server.token, names, prompt: this.systemText, replace: true, ...attached };
+    return { url: server.url, token: server.token, names, ...(prompt ? { prompt } : {}), ...attached };
   }
 
-  /** An agent called one of the attached tools: judged and run exactly as Fry's own model's call would be. */
+  /** An agent called one of Fry's tools: judged and run exactly as Fry's own model's call would be. */
   private async callForAgent(name: string, args: Record<string, unknown>, callId?: string): Promise<ServedResult> {
     const signal = this.controller?.signal;
     if (!signal || signal.aborted) return { content: "No turn is running in Fry, so this did not run.", isError: true };
-    if (![...this.attached.values()].some((g) => g.tools.some((t) => t.name === name))) return { content: `There is no tool called ${name} any more.`, isError: true };
+    if (!this.servedTools().some((t) => t.name === name)) return { content: `There is no tool called ${name} any more.`, isError: true };
     this.agentScheduler ??= new Scheduler();
     const call: ToolCallPart = { type: "toolCall", id: callId ?? `fry_${randomUUID()}`, name, args };
     const outcome = await this.startCall(call, this.agentScheduler, signal, true);
+    const used = outcome.details?.usage;
+    if (name === "task" && isUsage(used)) this.agentCallUsage.set(call.id, used);
     const d = outcome.decision;
     if (d?.review && !d.interrupted) this.record({ type: "permission.reviewed", callId: call.id, name, ...d.review });
     if (d && !d.interrupted && !(d.allow && d.by === "mode")) {
@@ -1966,7 +1989,7 @@ function hookFeedbackBlock(event: string, text: string): string {
   return `<hook-feedback event="${event}">\n${text.trim()}\n</hook-feedback>`;
 }
 
-const MODE_ORDER: PermissionMode[] = ["plan", "ask", "auto-edit", "auto", "full"];
+const MODE_ORDER: PermissionMode[] = ["plan", "ask", "auto-edit", "auto", "full", UNRESTRICTED];
 
 /** The narrower of two permission modes. */
 export function narrowerMode(a: PermissionMode, b: PermissionMode): PermissionMode {

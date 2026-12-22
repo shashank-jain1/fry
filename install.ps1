@@ -107,7 +107,7 @@
     } else {
       if ($env:FRY_VERSION) { $v = $env:FRY_VERSION.TrimStart('v'); $base = "https://github.com/$repo/releases/download/v$v"; $file = "fry-windows-$v.tar.gz" }
       else { $base = "https://github.com/$repo/releases/latest/download"; $file = 'fry-windows.tar.gz' }
-      Write-Host "Downloading Fry from $base/$file"
+      Write-Host "Downloading Fry from $base/$file (about 25 MB; this shows no progress and can take some minutes)"
       Fetch "$base/$file" "$tmp\fry.tar.gz"
       Fetch "$base/SHA256SUMS" "$tmp\SHA256SUMS"
       Check "$tmp\fry.tar.gz" "$tmp\SHA256SUMS" $file
@@ -128,7 +128,7 @@
       if (-not $zip) { throw "Node.js has no build for Windows on $arch." }
       $name = $zip.Substring(0, $zip.Length - 4)
       if (-not (Test-Path "$app\node\$name\node.exe")) {
-        Write-Host "Downloading Node.js ($name), for Fry's own use"
+        Write-Host "Downloading Node.js ($name), for Fry's own use (about 35 MB)"
         Fetch "$mirror/$zip" "$tmp\$zip"
         Check "$tmp\$zip" "$tmp\node.sums" $zip
         Unpack "$tmp\$zip" "$tmp\node"

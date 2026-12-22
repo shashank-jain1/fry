@@ -49,6 +49,8 @@ const toolResult = (id, content, is_error = false) => out({ type: "user", parent
 
 async function turn(prompt) {
   log(`mode:${mode} prompt:${prompt}`);
+  // Fry's notes come first; the script is in the user's own words, after them.
+  if (/^<(environment|tools-update|project-instructions|earlier-conversation|memory)/.test(prompt)) prompt = prompt.split("\n\n").at(-1);
   if (prompt.startsWith("edit ")) {
     const path = prompt.slice(5).trim();
     const input = { file_path: path, old_string: "", new_string: "edited\n" };

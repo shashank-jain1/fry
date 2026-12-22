@@ -36,7 +36,7 @@ export type LoggedEventData =
   /** A provider key was rested and the next key in the pool used. Labels only, never keys. */
   | { type: "auth.rotated"; provider: string; from: string; to: string; reason: string }
   /** The ACP session behind this Fry session, for resuming it. */
-  | { type: "agent.session"; agent: string; agentSessionId: string }
+  | { type: "agent.session"; agent: string; agentSessionId: string; harness?: "fry" }
   /** An agent backend's tool call, as last updated. Shown as a card; the agent ran it, not Fry. */
   | {
       type: "agent.tool";
@@ -48,6 +48,8 @@ export type LoggedEventData =
       locations?: { path: string; line?: number }[];
       /** Text output, or a diff as { path, oldText, newText }. */
       content?: ({ type: "text"; text: string } | { type: "diff"; path: string; oldText?: string; newText: string })[];
+      /** What a subagent started by this call used. */
+      usage?: Usage;
     }
   | { type: "worktree.created"; path: string; branch: string; task: string }
   | { type: "worktree.removed"; path: string; merged: boolean }

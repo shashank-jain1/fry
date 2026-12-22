@@ -35,7 +35,7 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `fallback` | object | none | Model → models to try when it fails before answering; `"*"` for any model |
 | `roles` | object | none | `planner`, `editor`, `reviewer`, `summariser`, `guardian`, `oracle`, `driver` → model |
 | `aliases` | object | none | Your own short names for models |
-| `claude` | `{ "tools": "core" \| "full" }` | `core` | Which tools Claude Code gets as an agent backend |
+| `claude` | `{ "tools": "fry" \| "lean" \| "full" \| [names] }` | `fry` | `fry`: Claude's models with Fry's prompt and tools. The others run Claude Code itself, with its core tools, all, or those named |
 | `agents` | object | none | Extra or overridden ACP agents |
 | `checks` | list of commands | none | Commands manager mode runs to verify a task |
 | `gateway` | object | none | Telegram, jobs and webhooks; see below |

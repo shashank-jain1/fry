@@ -11,6 +11,12 @@ It checks Node, the install, your config file (syntax and unknown keys), project
 
 ## Common problems
 
+**The install command seems to freeze.** The installer downloads about 30 MB for Fry and, without a recent Node.js, about 25 to 50 MB more. It shows the progress of both. If *nothing at all* appears, your network does not reach `raw.githubusercontent.com` (some providers block it). Press Ctrl+C and get the same script from the release page (releases after 0.2.0 have it):
+
+```bash
+curl -fL --connect-timeout 15 https://github.com/shashank-jain1/fry/releases/latest/download/install.sh | sh
+```
+
 **"Fry needs Node.js 24.11 or newer."** Fry uses Node's built-in SQLite. Upgrade Node (nodejs.org, nvm, fnm or your package manager), then run the installer again.
 
 **`fry: command not found` after installing.** The installer links `~/.local/bin/fry`. Add that folder to your `PATH`, for example `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`, then open a new terminal.

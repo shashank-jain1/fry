@@ -47,11 +47,15 @@ describe("fry agents", () => {
 });
 
 describe("claude.tools", () => {
-  const claude = { id: "claude", name: "Claude Agent", command: "claude", args: ["--tools", "Read,Edit"], protocol: "claude-code" as const, source: "known" as const, status: "ready" as const };
+  const claude = { id: "claude", name: "Claude", command: "claude", args: [] as string[], harness: "fry" as const, protocol: "claude-code" as const, source: "known" as const, status: "ready" as const };
   const other = { id: "opencode", name: "opencode", command: "opencode", args: ["acp"], source: "known" as const, status: "ready" as const };
-  it("keeps the lean set by default, gives every tool with full, or a list", () => {
+  it("uses Fry's prompt and tools by default, and Claude Code's own when asked", () => {
     expect(withClaudeTools([claude, other], undefined)).toEqual([claude, other]);
-    expect(withClaudeTools([claude], "full")[0]?.args).toEqual([]);
+    expect(withClaudeTools([claude], "fry")).toEqual([claude]);
+    const lean = withClaudeTools([claude], "lean")[0]!;
+    expect(lean.harness).toBeUndefined();
+    expect(lean.args).toEqual(["--tools", "Read,Edit,Write,Bash,Glob,Grep,TodoWrite,WebFetch,WebSearch"]);
+    expect(withClaudeTools([claude], "full")[0]).toMatchObject({ name: "Claude Code", args: [] });
     expect(withClaudeTools([claude], ["Read", "Bash"])[0]?.args).toEqual(["--tools", "Read,Bash"]);
     expect(withClaudeTools([other], "full")[0]).toEqual(other);
   });

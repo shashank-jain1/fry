@@ -9,6 +9,8 @@ import {
   type ModelProvider,
   modelRef,
   PERMISSION_MODES,
+  UNRESTRICTED,
+  UNRESTRICTED_WARNING,
   type PermissionMode,
   type PermissionRequest,
   type Session,
@@ -1197,12 +1199,19 @@ export class ChatApp {
   private setMode(arg: string): void {
     const mode = this.session.mode;
     if (!arg) {
-      const rows = PERMISSION_MODES.map(
-        (m) => `${modeBadge(this.theme, m)}${" ".repeat(Math.max(1, 11 - m.length))}${this.theme.fg("muted", MODE_DESCRIPTIONS[m])}${m === mode ? this.theme.fg("faint", "  (current)") : ""}`,
+      const all: PermissionMode[] = [...PERMISSION_MODES, UNRESTRICTED];
+      const rows = all.map(
+        (m) => `${modeBadge(this.theme, m)}${" ".repeat(Math.max(1, 14 - m.length))}${this.theme.fg("muted", MODE_DESCRIPTIONS[m])}${m === mode ? this.theme.fg("faint", "  (current)") : ""}`,
       );
       return this.notice("info", [`Mode is ${mode}. ${this.keymap.keys("app.cycleMode").length > 0 ? `${this.keymap.label("app.cycleMode")} cycles modes, or` : "Use"} /mode <name>.`, ...rows].join("\n"));
     }
-    if (!PERMISSION_MODES.includes(arg as PermissionMode)) return this.notice("warning", `Mode must be one of: ${PERMISSION_MODES.join(", ")}.`);
+    const [name, sure] = arg.split(/\s+/);
+    if (name === UNRESTRICTED && mode !== UNRESTRICTED) {
+      // Typed twice on purpose: this one switches off what protects the computer.
+      if (sure !== "yes") return this.notice("warning", `${UNRESTRICTED_WARNING}\nTo turn it on for this session: /mode unrestricted yes`);
+      return this.session.setMode(UNRESTRICTED);
+    }
+    if (![...PERMISSION_MODES, UNRESTRICTED].includes(arg as PermissionMode)) return this.notice("warning", `Mode must be one of: ${[...PERMISSION_MODES, UNRESTRICTED].join(", ")}.`);
     if (arg === mode) return this.notice("info", `Already in ${mode} mode.`);
     // The mode.changed event draws its own line in the transcript.
     this.session.setMode(arg as PermissionMode);

@@ -19,7 +19,7 @@ export const COMMANDS = [
   { name: "new", description: "Start a new session" },
   { name: "sessions", description: "Open a recent session" },
   { name: "usage", description: "Tokens, cache and cost for this session" },
-  { name: "mode", description: "Permission mode: ask, auto-edit, auto, full, plan", argumentHint: "<mode>" },
+  { name: "mode", description: "Permission mode: ask, auto-edit, auto, full, plan, unrestricted", argumentHint: "<mode>" },
   { name: "todos", description: "Show the task list" },
   { name: "init", description: "Write an AGENTS.md describing this project" },
   { name: "thinking", description: "Show or hide the model's thinking" },

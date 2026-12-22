@@ -432,7 +432,7 @@ async function verify(wf: WorkflowApi, task: Task, attempt: number, workError: s
 /** Merge one passing task: approval in every mode but full, `git merge --no-ff`, checks again, undo on failure. */
 async function mergeTask(wf: WorkflowApi, t: Task, repo: string, checks: string[]): Promise<void> {
   const board = (status: TaskInfo["status"], reasons: string[] = []) => wf.task({ id: t.id, title: t.spec.title, agent: t.agent, status, branch: t.wt.branch, reasons });
-  if (wf.mode !== "full") {
+  if (wf.mode !== "full" && wf.mode !== "unrestricted") {
     const v = t.verdict!;
     const approved = await wf.gate(`approve-${t.id}`, {
       approval: [

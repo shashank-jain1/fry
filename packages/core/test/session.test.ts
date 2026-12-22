@@ -119,6 +119,15 @@ describe("Session", () => {
     expect(final?.type === "assistant.message" && [final.stopReason, final.error]).toEqual(["error", "connection reset"]);
   });
 
+  it("does not stay unrestricted when a session is opened again", () => {
+    const opts = { log: new EventLog(":memory:"), provider: new ScriptedProvider(), model: TEST_MODEL, cwd: "/tmp", version: "test", snapshot: () => ({}) };
+    const session = Session.create({ ...opts, mode: "unrestricted" });
+    expect(session.mode).toBe("unrestricted");
+    session.close();
+    expect(Session.resume(session.id, opts).mode).toBe("ask");
+    expect(Session.resume(session.id, { ...opts, mode: "unrestricted" }).mode).toBe("unrestricted");
+  });
+
   it("resumes from the log and continues the same conversation", async () => {
     const { session, provider, opts } = setup();
     provider.queue({ text: "remembered" }, { text: "still here" });

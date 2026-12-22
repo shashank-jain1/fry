@@ -101,6 +101,7 @@ export function sessionStats(events: readonly LoggedEvent[]): SessionStats {
     if (event.type === "context.compacted" || event.type === "context.handoff") total = addUsage(total, event.usage);
     if (event.type === "permission.reviewed" && event.usage) total = addUsage(total, event.usage);
     if (event.type === "tool.result" && event.name === "task" && isUsage(event.details?.usage)) total = addUsage(total, event.details.usage);
+    if (event.type === "agent.tool" && isUsage(event.usage)) total = addUsage(total, event.usage);
     if (event.type === "assistant.message") {
       total = addUsage(total, event.usage);
       const prompt = promptTokens(event.usage);
@@ -111,7 +112,7 @@ export function sessionStats(events: readonly LoggedEvent[]): SessionStats {
   return { turns, total, contextTokens, cacheHitRate: prompt > 0 ? total.cacheRead / prompt : 0, model };
 }
 
-function isUsage(value: unknown): value is Usage {
+export function isUsage(value: unknown): value is Usage {
   return typeof value === "object" && value !== null && typeof (value as Usage).cost === "number" && typeof (value as Usage).input === "number";
 }
 

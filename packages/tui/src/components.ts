@@ -372,6 +372,7 @@ export const MODE_COLORS: Record<PermissionMode, keyof Palette> = {
   "auto-edit": "warning",
   auto: "thinking",
   full: "error",
+  unrestricted: "error",
 };
 
 export const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
@@ -380,10 +381,11 @@ export const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
   "auto-edit": "edits files without asking; asks before commands",
   auto: "like auto-edit, but a guardian model reviews what would ask, and asks you only when unsure",
   full: "runs everything without asking",
+  unrestricted: "no questions and no limits at all, for this session",
 };
 
 export function modeBadge(t: Theme, mode: PermissionMode): string {
-  return t.fg(MODE_COLORS[mode] ?? "muted", `» ${mode}`, { bold: mode === "full" });
+  return t.fg(MODE_COLORS[mode] ?? "muted", `» ${mode}`, { bold: mode === "full" || mode === "unrestricted" });
 }
 
 /** A permission mode change. Consecutive changes update one line instead of adding more. */

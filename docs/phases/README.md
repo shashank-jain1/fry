@@ -15,6 +15,14 @@
 | 8. Live computer control | Stages A–E built and tested in a private GNOME session (overlay, voice, stats, workflows, gateway, GUI); realtime spike and Windows not done; macOS is Phase 9 | [phase-8-live-control.md](phase-8-live-control.md) |
 | 9. macOS and install | Built and released as v0.1.0; tests pass on GitHub's Macs; a person's own Mac and a real microphone are still to try | [phase-9-macos-and-install.md](phase-9-macos-and-install.md) |
 | 10. Hey Fry | Built, released in 0.2.0 | [phase-10-hey-fry.md](phase-10-hey-fry.md) |
+| 11. Working together | Planned | [phase-11-working-together.md](phase-11-working-together.md) |
+| 12. Better code | Planned | [phase-12-better-code.md](phase-12-better-code.md) |
+| 13. Tools | Planned | [phase-13-tools.md](phase-13-tools.md) |
+| 14. Subagents | Planned | [phase-14-subagents.md](phase-14-subagents.md) |
+| 15. Fry Live 2 | Planned | [phase-15-live-2.md](phase-15-live-2.md) |
+| 16. What sets Fry apart | Planned | [phase-16-what-sets-fry-apart.md](phase-16-what-sets-fry-apart.md) |
+
+[next.md](next.md) explains phases 11 to 16: why these, in which order, and what is yours to decide.
 
 Phase 8 is written in full detail. The others are checklists for now: each gains the same level of design detail when its turn comes, and a result section like Phase 0's when it ends.
 

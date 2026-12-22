@@ -5,7 +5,6 @@
  */
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, isAbsolute, join, posix } from "node:path";
-import { CLAUDE_LEAN_TOOLS } from "./claude-code.js";
 import type { AgentSpec } from "./types.js";
 
 export const REGISTRY_URL = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
@@ -188,10 +187,12 @@ export function discoverAgents(opts: DiscoverOptions = {}): AgentSpec[] {
     if (k.id === "claude" && !onPath(k.command) && onPath("claude")) {
       byId.set(k.id, {
         id: k.id,
-        name: k.name,
+        name: "Claude",
         command: "claude",
-        args: ["--tools", CLAUDE_LEAN_TOOLS.join(",")],
+        // Claude's models with Fry's prompt and tools; withClaudeTools gives claude its own back.
+        args: [],
         protocol: "claude-code",
+        harness: "fry",
         source: "known",
         status: "ready",
         ...(k.description ? { description: k.description } : {}),

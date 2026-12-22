@@ -12,8 +12,17 @@ export const AGENT_TOOL = "agent";
 /** The web_fetch tool (Phase 4 §9): permission kind "fetch", subject `domain:<host>`, so `web_fetch(domain:docs.python.org)`. */
 export const FETCH_TOOL = "web_fetch";
 
-export type PermissionMode = "plan" | "ask" | "auto-edit" | "auto" | "full";
-/** Shift+Tab order. */
+export type PermissionMode = "plan" | "ask" | "auto-edit" | "auto" | "full" | "unrestricted";
+/**
+ * Nothing is asked and nothing is refused: no sandbox, rules, gates or hard floors. Only the person
+ * at the keyboard can turn it on, for one session (`--unrestricted`, `/mode unrestricted`). It is
+ * not in PERMISSION_MODES, so config files, chats, schedules, editors and other agents cannot name it.
+ */
+export const UNRESTRICTED = "unrestricted" satisfies PermissionMode;
+/** What to tell the person before it is turned on. */
+export const UNRESTRICTED_WARNING =
+  "Unrestricted mode: Fry asks nothing and refuses nothing until you leave it. It can delete anything you can delete, install software, push code, and send or buy things in your apps. No sandbox, no rules, no gates. /undo brings back files in this project only.";
+/** The modes anyone may name, in Shift+Tab order. */
 export const PERMISSION_MODES: PermissionMode[] = ["ask", "auto-edit", "auto", "full", "plan"];
 
 export interface PermissionRules {
@@ -53,9 +62,10 @@ export interface Verdict {
 /**
  * Decide whether a tool call may run. Order: hard floors, deny rules, plan-mode limits,
  * ask rules, allow rules, then the mode's default. Hard floors cannot be loosened by any
- * rule or mode.
+ * rule or mode except "unrestricted", which skips every check.
  */
 export function checkPermission(input: PermissionInput, mode: PermissionMode, rules: PermissionRules, home = homedir()): Verdict {
+  if (mode === UNRESTRICTED) return { decision: "allow", by: "mode" };
   const floor = floorReason(input, home);
   if (floor) return { decision: "deny", by: "floor", reason: `Blocked: ${floor}. This is never allowed.` };
 

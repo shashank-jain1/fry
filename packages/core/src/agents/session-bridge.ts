@@ -11,6 +11,7 @@ import { checkPermission, AGENT_TOOL, type PermissionInput, type PermissionMode,
 import { type ModelInfo, modelRef, type Part, type StopReason, type Usage, ZERO_USAGE } from "../provider.js";
 import { visibleEvents } from "../context/view.js";
 import { renderMemory } from "../instructions.js";
+import { projectConversation } from "../projection.js";
 import { agentParts } from "../models/resolve.js";
 import { displayPath, isInside, resolvePath } from "../tools/files.js";
 import type { AgentBackendHost, AgentBackendSession, AgentPermissionOption, AgentPermissionRequest, AgentPromptBlock, AgentSpec, AgentStopReason, AgentToolsOffer, AgentUpdate } from "./types.js";
@@ -47,6 +48,8 @@ export interface AgentBridgeHost {
    */
   tools?(spec: AgentSpec): Promise<AgentToolsOffer | undefined>;
   redact(text: string): string;
+  /** What a subagent that Fry ran for this call used, once it is done. */
+  callUsage?(callId: string): Usage | undefined;
 }
 
 /** ACP tool kind → the Fry kind its permission is judged as. */
@@ -116,6 +119,10 @@ export class AgentBridge {
   private memoryBriefed = false;
   /** The tools offered when the agent session opened: a change starts it again, resumed. */
   private backendTools = "";
+  /** The agent is a model for Fry: it gets Fry's prompt, tools and context notes. */
+  private harness = false;
+  /** What a resumed conversation must be told about tools attached since it began. */
+  private attachedNote: string | undefined;
 
   constructor(
     private readonly host: AgentBridgeHost,
@@ -163,7 +170,8 @@ export class AgentBridge {
     this.fsWrites = new Set();
     // Fry's plan mode puts the agent in its own read-only mode where it has one: some agents
     // edit without asking, so Fry's permission check alone cannot keep them read-only.
-    const readOnly = this.host.mode() === "plan";
+    // With Fry's own tools that check is all there is, so nothing needs switching.
+    const readOnly = !this.harness && this.host.mode() === "plan";
     if (readOnly !== (this.agentReadOnly ?? false) && backend.setReadOnly) {
       const ok = await backend.setReadOnly(readOnly);
       this.agentReadOnly = readOnly;
@@ -171,7 +179,12 @@ export class AgentBridge {
         this.host.record({ type: "notice", level: "warning", text: `${model.name} has no read-only mode Fry can switch on. It is asked to stay read-only, but may change files without asking; /rewind undoes changes.` });
       }
     }
-    let prompt = this.promptBlocks(text);
+    let prompt = this.harness ? this.harnessPrompt(text, this.needsBriefing) : this.promptBlocks(text);
+    if (this.harness) this.memoryBriefed = true;
+    if (this.attachedNote) {
+      prompt = [{ type: "text", text: `<tools-update>\n${this.attachedNote}\n</tools-update>` }, ...prompt];
+      this.attachedNote = undefined;
+    }
     // A fresh agent session gets the memory snapshot once (Phase 5 §2.3).
     if (!this.memoryBriefed) {
       this.memoryBriefed = true;
@@ -219,7 +232,7 @@ export class AgentBridge {
   private async ensureBackend(agentId: string, signal: AbortSignal, model?: string): Promise<AgentBackendSession> {
     const spec = this.backends.get(agentId);
     const tools = spec ? await this.host.tools?.(spec) : undefined;
-    const toolsKey = tools ? `${tools.names.join(",")}\u0000${tools.prompt ?? ""}` : "";
+    const toolsKey = tools ? `${tools.replace ? "fry" : ""}\u0000${tools.names.join(",")}\u0000${tools.prompt ?? ""}` : "";
     if (this.backend?.agentId === agentId && toolsKey !== this.backendTools) {
       // claude reads its MCP servers when it starts: start it again on the same conversation.
       await this.close();
@@ -243,7 +256,9 @@ export class AgentBridge {
     if (!spec) throw new Error(`There is no agent called "${agentId}". See \`fry agents\`.`);
     const events = this.host.events();
     const logged = events.findLast((e) => e.type === "agent.session" && e.agent === agentId);
-    const resume = logged?.type === "agent.session" ? logged.agentSessionId : undefined;
+    this.harness = tools?.replace === true;
+    // A conversation the agent ran with its own prompt cannot go on under Fry's, nor the other way round.
+    const resume = logged?.type === "agent.session" && (logged.harness === "fry") === this.harness ? logged.agentSessionId : undefined;
     this.opening = this.backends.open({
       agentId,
       cwd: this.host.cwd,
@@ -266,10 +281,11 @@ export class AgentBridge {
     }
     this.backend = backend;
     this.backendTools = toolsKey;
+    this.attachedNote = resume && backend.agentSessionId === resume ? tools?.attached : undefined;
     // A resumed agent session already had the memory snapshot; a fresh one gets it.
     this.memoryBriefed = backend.agentSessionId === resume;
     if (backend.agentSessionId !== resume) {
-      this.host.record({ type: "agent.session", agent: agentId, agentSessionId: backend.agentSessionId });
+      this.host.record({ type: "agent.session", agent: agentId, agentSessionId: backend.agentSessionId, ...(this.harness ? { harness: "fry" as const } : {}) });
       // A fresh agent session knows nothing of the conversation so far.
       this.needsBriefing = visibleEvents(events).some((e) => e.type === "assistant.message" || e.type === "context.compacted" || e.type === "context.handoff");
     }
@@ -348,7 +364,8 @@ export class AgentBridge {
     const state = turn.tools.get(callId);
     if (!state || !turn.unlogged.delete(callId)) return;
     const content = state.content?.map((c) => (c.type === "text" ? { type: "text" as const, text: this.host.redact(c.text) } : c));
-    this.host.record({ type: "agent.tool", ...state, ...(content ? { content } : {}) });
+    const usage = this.host.callUsage?.(callId);
+    this.host.record({ type: "agent.tool", ...state, ...(content ? { content } : {}), ...(usage ? { usage } : {}) });
   }
 
   private flushTools(turn: TurnState): void {
@@ -501,13 +518,30 @@ export class AgentBridge {
     return blocks;
   }
 
-  /** A short account of the conversation so far, for an agent session that starts fresh. */
+  /**
+   * The message as Fry's own loop would send it: with the environment, instruction files, finished
+   * jobs and "!" commands noted since the last message. A fresh agent session gets the current
+   * environment and instructions again, whenever they were noted.
+   */
+  private harnessPrompt(text: string, fresh: boolean): AgentPromptBlock[] {
+    const events = this.host.events();
+    const now = events.findLastIndex((e) => e.type === "user.message");
+    const before = events.slice(0, now).findLastIndex((e) => e.type === "user.message");
+    const recent = events.slice(before + 1, now);
+    const notes = fresh ? events.slice(0, before + 1).filter((e) => e.type === "context.snapshot" || e.type === "context.instructions") : [];
+    const message = events[now];
+    if (!message) return [{ type: "text", text }];
+    const sent = projectConversation([...notes, ...recent, message], this.host.cwd).at(-1);
+    return [{ type: "text", text: sent?.role === "user" ? sent.text : text }];
+  }
+
   private memorySnapshot(): string | undefined {
     const event = this.host.events().find((e) => e.type === "context.instructions" && !e.update);
     const files = event?.type === "context.instructions" ? event.files.filter((f) => f.kind === "memory") : [];
     return files.length > 0 ? renderMemory(files) : undefined;
   }
 
+  /** A short account of the conversation so far, for an agent session that starts fresh. */
   private briefing(): string | undefined {
     const events = visibleEvents(this.host.events());
     const lines: string[] = [];

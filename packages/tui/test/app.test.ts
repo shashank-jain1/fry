@@ -234,6 +234,18 @@ describe("ChatApp", () => {
     app.stop();
   });
 
+  it("turns unrestricted mode on only when it is confirmed, and leaves it with the usual key order", async () => {
+    const { app, session } = setup();
+    void app.run();
+    app.submit("/mode unrestricted");
+    expect(session.mode).toBe("ask");
+    app.submit("/mode unrestricted yes");
+    expect(session.mode).toBe("unrestricted");
+    app.submit("/mode ask");
+    expect(session.mode).toBe("ask");
+    app.stop();
+  });
+
   it("starts a new session with /new and quits on ctrl+c twice", async () => {
     const { app, session, terminal } = setup();
     const running = app.run();
@@ -976,7 +988,7 @@ describe("ChatApp with tools", () => {
     app.submit("/mode nonsense");
     await settle(terminal);
     expect(session.mode).toBe("plan");
-    expect(screenText(terminal)).toContain("Mode must be one of: ask, auto-edit, auto, full, plan.");
+    expect(screenText(terminal)).toContain("Mode must be one of: ask, auto-edit, auto, full, plan, unrestricted.");
     app.stop();
   });
 

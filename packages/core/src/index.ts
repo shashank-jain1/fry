@@ -69,14 +69,14 @@ export * from "./tools/validate.js";
 export * from "./trust.js";
 export * from "./untrusted.js";
 
-export const FRY_VERSION = "0.2.0";
+export const FRY_VERSION = "0.2.1";
 export * from "./agents/types.js";
 export * from "./models/resolve.js";
 export * from "./models/fallback.js";
 export * from "./agents/discovery.js";
 export { type AcpHostOptions, type AgentTransport, createAcpHost, loginMessage, mapSessionUpdate, mergeToolCall, spawnTransport, type TransportFactory } from "./agents/acp-client.js";
 export { chooseOption, fryKindOf, splitFileBlocks } from "./agents/session-bridge.js";
-export { claudeCodeArgs, claudeToolArgs, claudeToolKind, fryToolName, openClaudeCode } from "./agents/claude-code.js";
+export { CLAUDE_LEAN_TOOLS, claudeCodeArgs, claudeToolArgs, claudeToolKind, fryToolName, openClaudeCode } from "./agents/claude-code.js";
 export { type ServedResult, type ServedTool, startToolServer, TOOL_SERVER_NAME, type ToolServer, type ToolServerHandlers } from "./agents/tool-server.js";
 export * from "./agents/setup.js";
 export * from "./memory/store.js";

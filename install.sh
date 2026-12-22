@@ -30,9 +30,32 @@ say() { printf '%s\n' "$*"; }
 die() { printf 'fry install: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-fetch() { # url file
-  if have curl; then curl -fsSL --retry 3 "$1" -o "$2"
-  elif have wget; then wget -q "$1" -O "$2"
+# A slow line must not look like a freeze, and a dead one must not wait for ever: big files show
+# their progress, no answer in 15 s or no data for 30 s ends the attempt, and the next one goes on
+# from where the last one stopped.
+fetch() { # url, file, "big" to show progress
+  if have curl; then
+    look=-sS
+    [ "${3:-}" = big ] && [ -t 2 ] && look=--progress-bar
+    attempt=1
+    while :; do
+      code=0
+      curl -fL "$look" --connect-timeout 15 --speed-limit 1000 --speed-time 30 --retry 2 -C - "$1" -o "$2" </dev/null || code=$?
+      case "$code" in
+        0) return 0 ;;
+        # Not there, or the disk is full: trying again does not help.
+        22 | 23 | 37) return 1 ;;
+        # The server cannot go on in the middle of a file.
+        33 | 36) rm -f "${2:?}" ;;
+      esac
+      attempt=$((attempt + 1))
+      [ "$attempt" -le 4 ] || return 1
+      say "The connection stopped. Trying again ($attempt of 4)"
+      sleep 2
+    done
+  elif have wget; then
+    if [ "${3:-}" = big ] && [ -t 2 ]; then wget -T 30 -t 4 -c "$1" -O "$2" </dev/null
+    else wget -q -T 30 -t 4 "$1" -O "$2" </dev/null; fi
   else die "curl or wget is needed to download Fry."; fi
 }
 
@@ -51,7 +74,7 @@ check() { # file, checksum list, name in the list
 }
 
 recent() { # is this Node.js new enough? Fry needs node:sqlite
-  "$1" -e "const [a,b]=process.versions.node.split('.').map(Number); process.exit(a>$NODE_MAJOR||(a===$NODE_MAJOR&&b>=$NODE_MINOR)?0:1)" >/dev/null 2>&1
+  "$1" -e "const [a,b]=process.versions.node.split('.').map(Number); process.exit(a>$NODE_MAJOR||(a===$NODE_MAJOR&&b>=$NODE_MINOR)?0:1)" </dev/null >/dev/null 2>&1
 }
 
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
@@ -82,15 +105,19 @@ own_node() { # put Node.js in Fry's folder; sets NODE
   fi
   mirror="${FRY_NODE_MIRROR:-https://nodejs.org/dist}/latest-v$NODE_MAJOR.x"
   fetch "$mirror/SHASUMS256.txt" "$tmp/node.sums" || die "Could not reach $mirror."
-  file=$(awk -v s="-$os-$arch.tar.gz" 'index($2, s) { print $2; exit }' "$tmp/node.sums")
+  file=
+  # The .xz is half the size. Every Mac unpacks it; on Linux tar needs xz for it.
+  if [ "$os" = darwin ] || have xz; then file=$(awk -v s="-$os-$arch.tar.xz" 'index($2, s) { print $2; exit }' "$tmp/node.sums"); fi
+  [ -n "$file" ] || file=$(awk -v s="-$os-$arch.tar.gz" 'index($2, s) { print $2; exit }' "$tmp/node.sums")
   [ -n "$file" ] || die "Node.js has no build for $os $arch."
-  name=${file%.tar.gz}
+  name=${file%.tar.?z}
   if [ ! -x "$APP/node/$name/bin/node" ]; then
     say "Downloading Node.js ($name), for Fry's own use"
-    fetch "$mirror/$file" "$tmp/$file" || die "Could not download $mirror/$file."
+    fetch "$mirror/$file" "$tmp/$file" big || die "Could not download $mirror/$file."
     check "$tmp/$file" "$tmp/node.sums" "$file"
     mkdir -p "$tmp/node"
-    tar -xzf "$tmp/$file" -C "$tmp/node"
+    say "Unpacking it"
+    tar -xf "$tmp/$file" -C "$tmp/node"
     # Headers and manuals are not needed to run anything.
     rm -rf "${tmp:?}/node/${name:?}/include" "${tmp:?}/node/${name:?}/share"
     recent "$tmp/node/$name/bin/node" || die "The downloaded Node.js does not run here. It needs macOS 13.5 or later, or Linux with glibc 2.28 or later."
@@ -210,11 +237,12 @@ main() {
   else
     if [ -n "${FRY_VERSION:-}" ]; then base="https://github.com/$REPO/releases/download/v${FRY_VERSION#v}"; file="fry-${FRY_VERSION#v}.tar.gz"
     else base="https://github.com/$REPO/releases/latest/download"; file="fry.tar.gz"; fi
-    say "Downloading Fry from $base/$file"
-    fetch "$base/$file" "$tmp/fry.tar.gz" || die "Could not download $base/$file."
+    say "Downloading Fry from $base/$file (about 30 MB)"
+    fetch "$base/$file" "$tmp/fry.tar.gz" big || die "Could not download $base/$file."
     fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "Could not download the checksums."
     check "$tmp/fry.tar.gz" "$tmp/SHA256SUMS" "$file"
   fi
+  say "Unpacking it"
   mkdir -p "$tmp/x"
   tar -xzf "$tmp/fry.tar.gz" -C "$tmp/x"
   dir=$(find "$tmp/x" -mindepth 1 -maxdepth 1 -type d -name 'fry-*' | head -n 1)
@@ -240,7 +268,8 @@ main() {
   mv "$APP/$version.new" "$APP/$version"
   ln -sfn "$version" "$APP/current"
   launcher
-  "$BIN/fry" --version >/dev/null 2>&1 || die "Fry was installed in $APP/$version but did not start. Run $BIN/fry --version to see why."
+  say "Starting it once (the first start can take a few seconds)"
+  "$BIN/fry" --version </dev/null >/dev/null 2>&1 || die "Fry was installed in $APP/$version but did not start. Run $BIN/fry --version to see why."
 
   say "Installed Fry $version in $APP/$version."
   add_path

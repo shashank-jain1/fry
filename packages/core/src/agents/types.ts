@@ -20,6 +20,11 @@ export interface AgentSpec {
    * `claude`, driven through its own headless stream-json mode.
    */
   protocol?: "acp" | "claude-code";
+  /**
+   * "fry": the agent is used for its model and sign-in only. It gets Fry's system prompt and
+   * Fry's tools and none of its own, so every call runs in Fry, under Fry's rules.
+   */
+  harness?: "fry";
   args: string[];
   env?: Record<string, string>;
   source: AgentSource;
@@ -128,8 +133,15 @@ export interface AgentToolsOffer {
   token: string;
   /** The tools' names as Fry knows them. */
   names: string[];
-  /** What the session's system prompt says about them. */
+  /** What the session's system prompt says about them; the whole system prompt when `replace` is set. */
   prompt?: string;
+  /** These are all the tools, and `prompt` is the whole system prompt: the agent's own are switched off. */
+  replace?: boolean;
+  /**
+   * The part of the prompt that belongs to tools attached later (live control). An agent may keep
+   * the system prompt a conversation began with, so a resumed one is told this in a message too.
+   */
+  attached?: string;
 }
 
 /**

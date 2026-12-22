@@ -190,6 +190,7 @@ const CLAUDE_MODES: Record<PermissionMode, string> = {
   "auto-edit": "acceptEdits",
   auto: "acceptEdits",
   full: "bypassPermissions",
+  unrestricted: "bypassPermissions",
 };
 
 /** The JSON a hook reads on stdin. */

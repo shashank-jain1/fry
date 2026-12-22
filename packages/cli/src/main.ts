@@ -24,6 +24,8 @@ import {
   isAgentModel,
   modelRef,
   PERMISSION_MODES,
+  UNRESTRICTED,
+  UNRESTRICTED_WARNING,
   type PermissionMode,
   Redactor,
   Session,
@@ -120,6 +122,7 @@ Options
   -m, --model <name>        Model, e.g. sonnet, gemini, groq/…, ollama/…, role:planner, agent/claude, demo
   -e, --effort <level>      Reasoning effort: off, low, medium, high, max
       --mode <mode>         Permissions: ask (default), auto-edit, auto, full, plan
+      --unrestricted        No questions and no limits, for this session only: no sandbox, rules or gates
       --exec <where>        Run shell commands locally (default), in docker, or on ssh:<host>
       --json                With -p, print events as JSON lines
       --inline              Draw below the prompt in the normal screen instead of using the whole terminal
@@ -131,6 +134,8 @@ Keys come from the environment (ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KE
 OPENROUTER_API_KEY) or from \`fry auth set\`. With no key, Fry uses an offline demo model.
 With -p, calls that would need approval are refused unless --mode or a rule allows them.`;
 
+/** Commands that work for someone or something else than the person typing, or choose the mode themselves. */
+const OWN_MODE_COMMANDS = new Set(["acp", "mcp", "serve", "gui", "hey", "shortcuts", "gateway", "cron", "workflow", "workflows", "eval", "replay", "delegate"]);
 const EFFORTS = new Set(["off", "low", "medium", "high", "max"]);
 
 async function main(): Promise<number> {
@@ -144,6 +149,7 @@ async function main(): Promise<number> {
       continue: { type: "boolean", short: "c" },
       resume: { type: "string", short: "r" },
       mode: { type: "string" },
+      unrestricted: { type: "boolean" },
       json: { type: "boolean" },
       inline: { type: "boolean" },
       label: { type: "string" },
@@ -303,7 +309,11 @@ async function main(): Promise<number> {
 
     const modeArg = values.mode ?? config.mode;
     if (modeArg && !PERMISSION_MODES.includes(modeArg as PermissionMode)) return fail(`--mode must be one of: ${PERMISSION_MODES.join(", ")}`);
-    const mode = modeArg as PermissionMode | undefined;
+    if (values.unrestricted && (values.mode || OWN_MODE_COMMANDS.has(command ?? ""))) {
+      return fail(values.mode ? "Use either --mode or --unrestricted." : `--unrestricted works in a session you start yourself (fry, fry -p, fry live), not with "fry ${command}".`);
+    }
+    if (values.unrestricted) process.stderr.write(`${UNRESTRICTED_WARNING}\n`);
+    const mode = values.unrestricted ? UNRESTRICTED : (modeArg as PermissionMode | undefined);
 
     const statePath = join(paths.data, "state.json");
     const remembered = readState(statePath).lastModel;
