@@ -259,7 +259,7 @@ Eight for each in `packages/live/evals/tasks-computer.mjs`, with TextEdit or Not
 
 ### What was not tried
 
-- **No person has used any of this on a Mac or on Windows.** The Swift and C# compile, and the drivers' own tests pass on GitHub's machines. On Windows they include watching a click and a typed field; on a Mac nothing tests "Watch me" yet.
+- **No person has used any of this on a Mac or on Windows.** The Swift and C# compile, and the drivers' own tests pass on GitHub's machines. "Watch me" itself has no test there.
 - The eight tasks each for Mac and Windows: their checks are tested, the tasks never ran.
 - The natural voice, the other languages and the loudspeaker test with a real microphone and a person.
 - **A week of real use by a person.** Nobody can build that.
