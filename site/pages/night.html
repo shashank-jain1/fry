@@ -1,0 +1,33 @@
+<!--{"path": "/night/", "page": "night", "ground": "dusk", "title": "Fry night: an AI agent that works on your list overnight", "short": "Night", "desc": "Leave Fry a list of coding tasks and a budget. Each runs in its own copy of your project. In the morning you say yes or no to each one."}-->
+<div data-night>
+<section class="hero" data-say="Zzz.">
+  <div class="stage" data-form="NIGHT"></div>
+  <div class="under">
+    <h1 data-rise>Give it a list. Go to bed.</h1>
+    <p>Fry works through your tasks one by one, each in its own copy of your project. Your own folder stays as it is until you say yes in the morning.</p>
+  </div>
+</section>
+<section class="story">
+  <div class="stage" data-form="clock"></div>
+  <div>
+    <div class="step" data-form="clock" data-hour="23" data-say="Night night."><p class="hand">11 at night</p><h2 data-rise>You leave a list and a limit</h2><p><code>fry night tasks.md --budget 5</code></p><p>One task on each line. This night may cost five dollars at most.</p></div>
+    <div class="step" data-form="branch" data-hour="24.7" data-say="Mmm… functions…"><p class="hand">Twenty to one</p><h2 data-rise>The first one is ready</h2><p>It's done in a copy, with a receipt of what changed and which checks ran. Your folder hasn't moved.</p></div>
+    <div class="step" data-form="hand" data-hour="26.3" data-say="No. Nobody's awake."><p class="hand">Quarter past two</p><h2 data-rise>It wants to ask, and you're asleep</h2><p>So the answer is no. Anything Fry would have asked about is refused, and the report says what it was.</p></div>
+    <div class="step" data-form="moon" data-hour="28.4" data-say="…five more minutes."><p class="hand">Half past four</p><h2 data-rise>Nothing you need to know</h2><p>If it's stopped, <code>fry night go</code> picks up where it was.</p></div>
+    <div class="step" data-form="sun" data-hour="31" data-say="Morning! Look what I did."><p class="hand">7 in the morning</p><h2 data-rise>You read the report</h2><p>Type <code>fry night</code>, and there's your list, with what happened to each one.</p></div>
+  </div>
+</section>
+<section data-hour="31.2" data-say="Your turn.">
+  <h2 data-rise>Yes or no?</h2>
+  <p>An example morning. In the terminal it's <code>fry night yes 1</code> or <code>fry night no 1</code>.</p>
+  <ul class="report">
+    <li><b>Move the date helpers into one file</b><small>Done. 14 tests passed.</small><span class="do"><button class="fry-btn" type="button" data-say="yes" aria-label="Yes to the date helpers">Yes</button><button class="fry-btn" type="button" data-say="no" aria-label="No to the date helpers">No</button></span></li>
+    <li><b>Write tests for the importer</b><small>Done. It wanted to push to GitHub, and that was refused.</small><span class="do"><button class="fry-btn" type="button" data-say="yes" aria-label="Yes to the importer tests">Yes</button><button class="fry-btn" type="button" data-say="no" aria-label="No to the importer tests">No</button></span></li>
+    <li><b>Rewrite the settings page</b><small>Done, and nothing was checked: it found no tests here.</small><span class="do"><button class="fry-btn" type="button" data-say="yes" aria-label="Yes to the settings page">Yes</button><button class="fry-btn" type="button" data-say="no" aria-label="No to the settings page">No</button></span></li>
+  </ul>
+</section>
+<section class="next" data-hour="31.2" data-say="Take me home?">
+  <a href="/start/"><div class="stage" data-form="GO"></div><span class="pen">Next: get Fry</span></a>
+  <footer><p><a href="/questions/">Questions and answers</a></p><p><a href="https://github.com/shashank-jain1/fry/tree/main/docs/user">User guide</a></p><p><a href="https://github.com/shashank-jain1/fry">Source code</a></p><p>Free under the MIT licence</p></footer>
+</section>
+</div>

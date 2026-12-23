@@ -1,0 +1,5 @@
+# Everyone may read this site, AI assistants and their crawlers too.
+User-agent: *
+Allow: /
+
+Sitemap: https://fry.theshashankjain.com/sitemap.xml

@@ -1,0 +1,68 @@
+<!--{"path": "/code/", "page": "code", "ground": "paper", "title": "Fry for code: a coding agent that shows what it checked", "short": "Code", "desc": "An open-source coding agent for the terminal. After each change it shows which tests ran and which didn't, and it tries the app it built."}-->
+<section class="hero" data-say="Glasses on.">
+  <div class="stage" data-form="CODE"></div>
+  <div class="under">
+    <h1 data-rise>It writes the code, then shows you how it was checked.</h1>
+    <p>“Done” is easy to say. Fry adds one line that says which checks ran after the last change, and which didn't.</p>
+  </div>
+</section>
+
+<section class="side" data-proof data-say="Try to fool the line.">
+  <div>
+    <h2 data-rise>Done, or just saying so?</h2>
+    <p>Fry's own record writes this line, not the model. A check counts only if nothing changed after it. Play with it:</p>
+    <div class="row"><button class="fry-btn" type="button" data-act="test">Run the tests</button><button class="fry-btn" type="button" data-act="change">Change a line</button><button class="fry-btn" type="button" data-act="break">Break something</button></div>
+    <p class="proof red" role="status">! not checked</p>
+  </div>
+  <div class="stage" data-form="bang"></div>
+</section>
+
+<section class="side flip" data-say="Ooh, a button.">
+  <svg class="doodle" data-depth=".35" style="right:7%;top:-16%" viewBox="0 0 100 96" aria-hidden="true"><use href="#d-bug"/></svg>
+  <div class="stage" data-form="pointer"></div>
+  <div>
+    <h2 data-rise>It uses what it built</h2>
+    <p><code>/try the login with a wrong password</code> starts your app, uses it like a person would, and tells you what works and what doesn't, with pictures.</p>
+    <p>Add “and fix it”, and it does the same steps again after the fix.</p>
+  </div>
+</section>
+
+<section data-say="Don't wait for me to finish.">
+  <svg class="doodle" data-depth="-.22" style="right:12%;top:8%" viewBox="0 0 100 96" aria-hidden="true"><use href="#d-term"/></svg>
+  <h2 data-rise>Talk over it</h2>
+  <p>You don't have to stop Fry to change its mind.</p>
+  <dl>
+    <div><dt>Enter</dt><dd>Fry reads your message at its next step and carries on.</dd></div>
+    <div><dt>/next</dt><dd>It reads this after the current work.</dd></div>
+    <div><dt>/now</dt><dd>It reads this at once.</dd></div>
+    <div><dt>/btw</dt><dd>A question on the side. You get an answer, and the work goes on.</dd></div>
+    <div><dt>/undo</dt><dd>Puts your files back as they were before the turn.</dd></div>
+  </dl>
+</section>
+
+<section class="wide" data-say="I'll take the left one.">
+  <div class="stage" data-form="branch"></div>
+  <div class="pair">
+    <h2 data-rise>Split the work, if it splits</h2>
+    <div><p>Helpers work at the same time, each in its own copy of your project. Their work comes in when the checks pass or you say so.</p>
+    <p>On one small project that splits in two, that took 46 seconds instead of 73. On eight tasks that don't split, it brought nothing. So helpers are off until you turn them on.</p></div>
+  </div>
+</section>
+
+<section class="wide" data-tally data-say="Well. That's embarrassing.">
+  <h2 data-rise>Our own numbers, bad ones too</h2>
+  <p>Nine hard or typical coding tasks, three tries each, with the smallest Claude model. Every fry is one try. A fallen one is where Fry said it was done and it wasn't.</p>
+  <div class="stage" data-form="tally" style="margin-top:1rem;height:38vh"></div>
+  <fieldset class="pick"><legend class="sr">Which round</legend>
+    <label><input type="radio" name="round" value="19" checked data-text="19 of 27 solved, for $0.22 in all. 36 seconds a try."><span>First round</span><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" d="M14 9C38-1 88 2 95 17 101 34 58 40 28 36 2 33-3 17 18 8 28 4 40 3 48 4"/></svg></label>
+    <label><input type="radio" name="round" value="13" data-text="The same Fry, the same tasks: 13 of 27. That's how much luck there is in small tests like these."><span>Second round</span><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" d="M12 11C34 0 86 0 95 15 102 32 62 39 30 37 4 35-4 20 14 10 26 4 42 2 52 5"/></svg></label>
+    <label><input type="radio" name="round" value="23" data-text="23 of 27 when Fry checks its work a second time. It costs more: $0.35 rather than $0.20, and 61 seconds a try rather than 33. You can turn it on."><span>With a second look</span><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" d="M10 10C34 1 88-1 96 16 101 33 60 38 26 37 2 34-2 18 13 9 24 4 40 2 50 4"/></svg></label>
+  </fieldset>
+  <p data-tallied style="min-height:4.6em;margin-top:1.2rem" role="status">19 of 27 solved, for $0.22 in all. 36 seconds a try.</p>
+  <p class="small">Measured by us in December 2026, on one Linux computer. We haven't compared Fry with other tools. <a href="https://github.com/shashank-jain1/fry/blob/main/docs/user/numbers.md">All the numbers</a>.</p>
+</section>
+
+<section class="next" data-say="Yaaawn.">
+  <a href="/night/"><div class="stage" data-form="NIGHT"></div><span class="pen">Next: what it does while you sleep</span></a>
+  <footer><p><a href="/questions/">Questions and answers</a></p><p><a href="https://github.com/shashank-jain1/fry/tree/main/docs/user">User guide</a></p><p><a href="https://github.com/shashank-jain1/fry">Source code</a></p><p>Free under the MIT licence</p></footer>
+</section>

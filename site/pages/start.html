@@ -1,0 +1,40 @@
+<!--{"path": "/start/", "page": "start", "ground": "butter", "title": "Install Fry on Mac, Windows or Linux with one command", "short": "Get it", "desc": "One command installs Fry on macOS, Linux or Windows 10 and 11. No sudo, no administrator, nothing needed beforehand. Free, MIT licence."}-->
+<section class="hero" data-install data-say="Pick me! Pick me!">
+  <div class="stage" data-form="GO"></div>
+  <div>
+    <h1 data-rise>One command installs Fry.</h1>
+    <fieldset class="pick"><legend class="sr">Your system</legend>
+      <label><input type="radio" name="os" value="mac" checked><span>Mac</span><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" d="M14 9C38-1 88 2 95 17 101 34 58 40 28 36 2 33-3 17 18 8 28 4 40 3 48 4"/></svg></label>
+      <label><input type="radio" name="os" value="linux"><span>Linux</span><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" d="M12 11C34 0 86 0 95 15 102 32 62 39 30 37 4 35-4 20 14 10 26 4 42 2 52 5"/></svg></label>
+      <label><input type="radio" name="os" value="windows"><span>Windows</span><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" d="M10 10C34 1 88-1 96 16 101 33 60 38 26 37 2 34-2 18 13 9 24 4 40 2 50 4"/></svg></label>
+    </fieldset>
+    <div class="cmd"><code>curl -fsSL https://raw.githubusercontent.com/shashank-jain1/fry/main/install.sh | sh</code><button class="fry-btn" type="button">Copy</button></div>
+    <p class="small" style="margin-top:1.4rem" data-os="mac">Paste it in Terminal. macOS 13.5 or later; using your apps and Hey Fry need macOS 14.</p>
+    <p class="small" style="margin-top:1.4rem" data-os="linux">Paste it in a terminal. Works on x64 and arm64. Using your apps and Hey Fry need GNOME on Wayland.</p>
+    <p class="small" style="margin-top:1.4rem" data-os="windows">Paste it in PowerShell on Windows 10 or 11: <code>irm https://raw.githubusercontent.com/shashank-jain1/fry/main/install.ps1 | iex</code></p>
+  </div>
+</section>
+
+<section data-say="Easy, right?">
+  <h2 data-rise>Then three small things</h2>
+  <ol class="steps">
+    <li><div><h3>Open a new terminal and type <code>fry</code></h3><p>It looks at what you already have: coding agents, keys, a local Ollama. Pick one. With none of them, there's a demo that needs no key and no internet.</p></div></li>
+    <li><div><h3>Ask for something small</h3><p>Go to a project and say what you want. Fry asks before it changes a file or runs a command, until you tell it not to.</p></div></li>
+    <li><div><h3>If you want to talk to it, type <code>fry hey setup</code></h3><p>You choose its voice, its name and how freely it may work. It asks before downloading what it needs to hear you, about 148 MB.</p></div></li>
+  </ol>
+</section>
+
+<section class="side" data-say="No hard feelings.">
+  <div>
+    <h2 data-rise>What the command does</h2>
+    <p>It downloads the latest release from GitHub and checks it against its published checksum. It uses no sudo and no administrator. If your Node.js is too old, Fry brings its own copy and leaves yours alone.</p>
+    <p>To remove it on Mac or Linux, add <code>-s -- --uninstall</code> after <code>sh</code>. Your settings and conversations stay. <a href="https://github.com/shashank-jain1/fry/blob/main/docs/user/getting-started.md">Windows and the rest are in the guide</a>.</p>
+    <p class="small">Version 0.5.0 is new. Its newest parts were tried by hand on Linux only; on Mac and Windows they've passed automatic tests, so expect a rough edge or two and <a href="https://github.com/shashank-jain1/fry/issues">tell us</a>.</p>
+  </div>
+  <div class="stage" data-form="check"></div>
+</section>
+
+<section class="next" data-say="See you in your terminal.">
+  <div class="box"><div class="stage" data-form="carton"></div><svg viewBox="0 0 300 220" aria-hidden="true"><path d="M30 22C80 58 220 58 270 18L236 212 64 214Z"/><path d="M78 94C120 112 182 112 222 92" class="l"/><text x="150" y="160" text-anchor="middle">Fry</text></svg></div>
+  <footer><p><a href="/questions/">Questions and answers</a></p><p><a href="https://github.com/shashank-jain1/fry/tree/main/docs/user">User guide</a></p><p><a href="https://github.com/shashank-jain1/fry">Source code</a></p><p>Free under the MIT licence</p></footer>
+</section>

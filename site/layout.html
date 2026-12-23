@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{{title}}</title>
+<meta name="description" content="{{desc}}">
+<link rel="canonical" href="{{url}}">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{desc}}">
+<meta property="og:url" content="{{url}}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Fry">
+<meta property="og:image" content="https://fry.theshashankjain.com/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The word FRY spelled in hand-drawn fries">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="robots" content="{{robots}}">
+<meta name="theme-color" content="#f1f4fc">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400..700&family=Shantell+Sans:wght@400..700&display=swap">
+<link rel="stylesheet" href="/assets/site.css">
+<script type="application/ld+json">{{data}}</script>
+<script>document.documentElement.classList.add("js")</script>
+<script type="module" src="/assets/js/main.js"></script>
+</head>
+<body data-ground="{{ground}}" data-page="{{page}}">
+<a class="skip" href="#main">Skip to the text</a>
+
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <defs>
+    <filter id="pen0"><feTurbulence type="fractalNoise" baseFrequency=".018" numOctaves="2" seed="1"/><feDisplacementMap in="SourceGraphic" scale="4"/></filter>
+    <filter id="pen1"><feTurbulence type="fractalNoise" baseFrequency=".018" numOctaves="2" seed="7"/><feDisplacementMap in="SourceGraphic" scale="4"/></filter>
+    <filter id="pen2"><feTurbulence type="fractalNoise" baseFrequency=".018" numOctaves="2" seed="12"/><feDisplacementMap in="SourceGraphic" scale="4"/></filter>
+    <!-- the little pictures that follow the pointer -->
+    <g id="d-mail"><path d="M12 24 88 22 89 74 13 76Z"/><path d="M12 24 50 54 88 22" fill="none"/><circle cx="82" cy="26" r="9" class="r"/></g>
+    <g id="d-timer"><circle cx="50" cy="54" r="31"/><path d="M50 54V34M50 54 63 62M42 14H58M50 15V23M76 26 82 20" fill="none"/></g>
+    <g id="d-moon"><path d="M62 14C30 18 22 58 46 78 58 88 76 84 84 74 52 76 42 40 62 14Z" class="y"/><path d="M76 24v12M70 30h12M28 20v8M24 24h8" fill="none"/></g>
+    <g id="d-note"><path d="M38 72V22L78 16V64" fill="none"/><ellipse cx="29" cy="73" rx="10" ry="8" class="y"/><ellipse cx="69" cy="65" rx="10" ry="8" class="y"/></g>
+    <g id="d-check"><path d="M20 16H80V84H20Z"/><path d="M30 50 44 66 72 32" fill="none" stroke-width="7" class="yl"/><path d="M30 50 44 66 72 32" fill="none"/></g>
+    <g id="d-term"><path d="M8 20H92V78H8Z"/><path d="M8 32H92M18 44 28 52 18 60M34 62H52" fill="none"/><circle cx="16" cy="26" r="2" class="r"/></g>
+    <g id="d-plane"><path d="M8 52 92 18 66 82 46 60Z" class="y"/><path d="M92 18 46 60 44 80 55 69" fill="none"/></g>
+    <g id="d-folder"><path d="M10 28H38L46 36H90V78H10Z" class="y"/><path d="M10 44H90" fill="none"/></g>
+    <g id="d-phone"><path d="M32 10H68V90H32Z"/><path d="M32 22H68M32 76H68M45 83H55M40 34H60M40 44H54" fill="none"/></g>
+    <g id="d-bug"><ellipse cx="50" cy="54" rx="20" ry="26" class="r"/><path d="M50 28V80M30 44 14 36M30 56H12M32 68 18 80M70 44 86 36M70 56H88M68 68 82 80M42 30 34 16M58 30 66 16" fill="none"/></g>
+  </defs>
+</svg>
+
+<canvas id="fries" aria-hidden="true"></canvas>
+<div id="salt" aria-hidden="true"></div>
+<div id="glow" aria-hidden="true"></div>
+<div id="trail" aria-hidden="true"></div>
+
+<a class="corner" href="https://github.com/shashank-jain1/fry"><span class="pen">Code on GitHub</span></a>
+
+<main id="main" tabindex="-1">
+{{body}}
+</main>
+
+<div class="guy" data-mood="idle">
+  <p class="says" aria-hidden="true"></p>
+  <button type="button" aria-label="Poke Fry">
+  <svg viewBox="0 0 124 186" aria-hidden="true">
+    <g class="limbs"><path class="arm-l" d="M41 88C28 90 20 98 15 110"/><path class="arm-r" d="M88 86C100 84 108 74 111 62"/><path d="M55 140 53 172 42 174"/><path d="M78 138 80 171 92 172"/></g>
+    <g class="body"><path class="side" d="M77 14 88 22 92 142 81 135Z"/><path class="cut" d="M41 138 81 135 92 142 53 146Z"/><path class="front" d="M36 17C50 15 64 16 77 14L81 135 41 138C39 98 38 58 36 17Z"/><path class="mark" d="M44 108 45 124M71 98 72 116M47 26 47 33"/></g>
+    <g class="face"><g class="eyes"><circle cx="50" cy="52" r="8.5"/><circle cx="68" cy="51" r="8.5"/></g><g class="pupils"><circle cx="50" cy="52" r="3.8"/><circle cx="68" cy="51" r="3.8"/></g><path class="lids" d="M42 53C46 58 54 58 58 53M60 52C64 57 72 57 76 52"/><path class="mouth" d="M51 71C56 78 64 78 69 70"/><ellipse class="oh" cx="60" cy="74" rx="5" ry="6"/></g>
+    <g class="zz"><path d="M94 30H106L94 42H106M108 8H117L108 18H117"/></g>
+  </svg></button>
+</div>
+
+<nav aria-label="Pages">
+  <a href="/" data-nav><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path class="side" d="M1 31 97 32 100 39 4 38Z"/><path class="front" d="M1 3C30 1 70 4 97 2L97 32C60 33 30 30 1 31Z"/><path class="dip" d="M1 3C10 2 18 3 24 2.5 21 10 27 16 23 22 26 26 23 29 24 31.4L4 31 1 31Z"/></svg><span>Fry</span></a>
+  <a href="/hey/" data-nav><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path class="side" d="M2 30 98 31 100 38 5 38Z"/><path class="front" d="M2 2C34 4 66 1 98 3L98 31C66 29 34 33 2 30Z"/><path class="dip" d="M2 2C10 2.6 16 2.6 21 2.6 24 9 19 15 23 21 20 25 23 28 22 31L2 30Z"/></svg><span>Hey Fry</span></a>
+  <a href="/code/" data-nav><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path class="side" d="M1 32 97 30 100 37 4 39Z"/><path class="front" d="M1 4C32 2 66 5 97 2L97 30C64 33 34 30 1 32Z"/><path class="dip" d="M1 4C10 3 17 3 23 3.2 20 10 26 15 22 21 25 26 22 29 23 31.4L1 32Z"/></svg><span>Code</span></a>
+  <a href="/night/" data-nav><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path class="side" d="M2 31 98 31 100 39 5 38Z"/><path class="front" d="M2 2C30 3 68 1 98 4L98 31C70 33 36 29 2 31Z"/><path class="dip" d="M2 2C9 2.4 16 2.4 22 2.4 26 9 20 14 24 20 21 25 25 28 22 30.2L2 31Z"/></svg><span>Night</span></a>
+  <a href="/start/" data-nav><svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path class="side" d="M1 30 97 32 100 38 4 38Z"/><path class="front" d="M1 3C36 1 62 4 97 2L97 32C60 30 36 33 1 30Z"/><path class="dip" d="M1 3C9 2.4 17 2.2 23 2.2 20 9 26 14 23 20 26 25 22 28 24 31L1 30Z"/></svg><span>Get it</span></a>
+</nav>
+<div class="sr" role="status" aria-live="polite" id="live"></div>
+</body>
+</html>

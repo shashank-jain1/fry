@@ -1,0 +1,76 @@
+<!--{"path": "/hey/", "page": "hey", "ground": "sky", "title": "Hey Fry: open-source voice assistant for your computer", "short": "Hey Fry", "desc": "Say “Hey Fry” and your computer listens. It uses your apps, sets timers, plays music, and asks before anything risky. Mac, Windows and Linux."}-->
+<section class="hero">
+  <div class="stage" data-form="HEY"></div>
+  <div class="under" data-say="Wake me up!">
+    <div>
+      <h1 data-rise>Say “Hey&nbsp;Fry”, and your computer listens.</h1>
+      <p style="margin-top:1.3rem">Light runs round the edge of your screen. Say what you want in your own words, and Fry does it with the apps you already have.</p>
+    </div>
+    <div class="talk asleep">
+      <div class="asleep-only"><p>This page can do it too. Try it.</p><div class="row" style="margin-top:1rem"><button class="fry-btn" type="button" data-wake>Hey Fry</button></div></div>
+      <div class="awake-only">
+        <form><input type="text" aria-label="Tell the page what to do" placeholder="Tell the page something" autocomplete="off" enterkeyhint="go"><button type="submit">Say it</button></form>
+        <ul class="try">
+          <li><button class="word" type="button"><span class="pen">make it dark</span></button></li>
+          <li><button class="word" type="button"><span class="pen">what time is it</span></button></li>
+          <li><button class="word" type="button"><span class="pen">timer for five seconds</span></button></li>
+          <li><button class="word" type="button"><span class="pen">play some music</span></button></li>
+          <li><button class="word" type="button"><span class="pen">bye</span></button></li>
+        </ul>
+        <p class="answer" aria-hidden="true"></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="wide middle" data-hush data-say="Blah blah blah.">
+  <div class="stage" data-form="wave"></div>
+  <h2 data-rise>Speak, and it stops talking</h2>
+  <p><span data-hushed="You're talking, so Fry is quiet.">Touch the wave to interrupt it.</span></p>
+  <p>After an order, Fry says nothing: it just does it. It speaks to answer you, when something went wrong, or when it has to ask. Press Esc or say “bye”, and it's gone.</p>
+</section>
+
+<section class="side" data-say="I saw that. I can do that.">
+  <svg class="doodle" data-depth=".34" style="left:36%;top:-10%" viewBox="0 0 100 96" aria-hidden="true"><use href="#d-note"/></svg>
+  <div>
+    <h2 data-rise>Show it once</h2>
+    <p>Say “watch me do the weekly report”, do it yourself, then say “done”. Fry keeps which buttons you pressed, never your passwords. You read the steps in plain words before it saves them.</p>
+    <p>From then on it does them without a model: at once, for free, and offline. Risky steps still wait for your yes, every time.</p>
+  </div>
+  <div class="stage" data-form="eye"></div>
+</section>
+
+<section id="freedom" data-say="Which one am I today?">
+  <h2 data-rise>How much should it ask?</h2>
+  <div class="cast">
+    <button type="button" aria-pressed="true" data-quip="Leave it to me."><span>Automatic</span>
+      <svg viewBox="0 0 120 200" aria-hidden="true"><path class="leg" d="M50 158 48 198 38 198M72 157 74 198 84 198"/><path class="limb" d="M38 100 20 122M86 98 104 84"/><path class="s" d="M76 28 87 36 90 162 79 155Z"/><path class="f" d="M34 31C50 29 62 30 76 28L79 155 38 158C37 118 36 70 34 31Z"/><circle class="e" cx="48" cy="66" r="8"/><circle class="e" cx="66" cy="65" r="8"/><circle class="p" cx="50" cy="66" r="3.6"/><circle class="p" cx="68" cy="65" r="3.6"/><path d="M49 85C54 92 62 92 67 84"/></svg>
+      <template><p><strong>It asks before</strong> sending, posting, paying, deleting, installing, changing security settings or shutting down. Also before replacing a whole file, and before commands it doesn't know to be harmless. You get this one unless you choose another.</p></template></button>
+    <button type="button" aria-pressed="false" data-quip="Let me check that."><span>Careful</span>
+      <svg viewBox="0 0 120 200" aria-hidden="true"><path class="leg" d="M50 158 49 198 39 198M72 158 74 198 84 198"/><path class="limb" d="M34 104C22 108 24 120 34 120M88 104C100 106 100 120 88 121"/><path class="f" d="M36 40 44 46 37 54 45 61 38 69 46 76 38 84 46 91 38 99 46 107 38 115 46 122 39 130 46 138 40 146 46 154 44 160 80 158 86 151 79 144 86 136 79 129 86 121 78 114 86 106 78 98 86 90 78 83 86 75 78 67 85 60 77 52 84 45 76 38Z"/><path d="M52 112 70 111M53 128 70 127"/><circle class="e" cx="51" cy="68" r="11"/><circle class="e" cx="75" cy="67" r="11"/><path d="M62 67H64M40 65 34 62M86 64 92 60"/><circle class="p" cx="53" cy="70" r="3.4"/><circle class="p" cx="77" cy="69" r="3.4"/><path d="M57 90 68 89"/></svg>
+      <template><p><strong>It asks about the same things,</strong> and before any command that does more than read, and any change to a file that's already there.</p></template></button>
+    <button type="button" aria-pressed="false" data-quip="May I? May I now? And now?"><span>Manual</span>
+      <svg viewBox="0 0 120 200" aria-hidden="true"><path class="leg" d="M50 160 48 198 38 198M70 160 72 198 82 198"/><path class="limb" d="M32 118 18 136M88 106C98 88 98 62 96 38"/><path class="limb" d="M90 38 96 30 103 39"/><path class="s" d="M30 154C34 168 82 170 90 150L88 142 32 146Z"/><path class="f" d="M62 40C82 62 94 112 90 150 72 160 46 162 30 154 28 112 40 62 62 40Z"/><circle class="e" cx="52" cy="92" r="8"/><circle class="e" cx="71" cy="91" r="8"/><circle class="p" cx="53" cy="88" r="3.6"/><circle class="p" cx="72" cy="87" r="3.6"/><ellipse class="p" cx="62" cy="112" rx="4" ry="5"/><path d="M42 80 50 77M72 76 80 79"/></svg>
+      <template><p><strong>It asks before every step</strong> that's more than looking. Slow, and nothing happens that you didn't see coming.</p></template></button>
+    <button type="button" aria-pressed="false" data-quip="WHEEEE!"><span>Hands off</span>
+      <svg viewBox="0 0 120 200" aria-hidden="true"><path class="leg" d="M56 164 40 184 46 198M66 164 86 180 82 198"/><path d="M60 164C24 158 26 134 60 132 96 130 96 106 60 104 24 102 26 76 60 74 98 72 92 34 58 36 34 38 34 60 50 62" stroke-width="25"/><path d="M60 164C24 158 26 134 60 132 96 130 96 106 60 104 24 102 26 76 60 74 98 72 92 34 58 36 34 38 34 60 50 62" style="stroke:var(--fry)" stroke-width="19.5"/><circle class="e" cx="54" cy="38" r="10"/><circle class="e" cx="77" cy="42" r="8"/><circle class="p" cx="57" cy="35" r="3"/><circle class="p" cx="75" cy="45" r="3"/><path class="limb" d="M34 92 12 70M88 118 112 98"/><path class="k" d="M58 57C64 66 76 66 80 57Z"/></svg>
+      <template><p><strong>It asks nothing.</strong> It would also send, delete, buy and install by itself, and a misheard word or a trick hidden in a web page could make it do so. Setup asks you twice before it turns this on.</p></template></button>
+  </div>
+  <div class="told" aria-live="polite"><p><strong>It asks before</strong> sending, posting, paying, deleting, installing, changing security settings or shutting down. Also before replacing a whole file, and before commands it doesn't know to be harmless. You get this one unless you choose another.</p></div>
+  <p class="small">Deleting your whole home folder is refused in all four.</p>
+</section>
+
+<section class="side flip" data-say="What happens at home stays at home.">
+  <svg class="doodle" data-depth="-.2" style="left:40%;top:2%" viewBox="0 0 100 96" aria-hidden="true"><use href="#d-phone"/></svg>
+  <div class="stage" data-form="house"></div>
+  <div>
+    <h2 data-rise>What it hears while asleep stays home</h2>
+    <p>Fry listens for its name on your own computer and throws the rest away. Nothing you say while it sleeps is sent, saved or shown.</p>
+    <p>After its name, your words go to the model you chose, as if you had typed them. If you turn on Google's Gemini Live, your voice goes to Google from the name until the light goes out. That's off unless you choose it.</p>
+  </div>
+</section>
+
+<section class="next" data-say="Now the serious part.">
+  <a href="/code/"><div class="stage" data-form="CODE"></div><span class="pen">Next: how it writes code</span></a>
+  <footer><p><a href="/questions/">Questions and answers</a></p><p><a href="https://github.com/shashank-jain1/fry/tree/main/docs/user">User guide</a></p><p><a href="https://github.com/shashank-jain1/fry">Source code</a></p><p>Free under the MIT licence</p></footer>
+</section>
