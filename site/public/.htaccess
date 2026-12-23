@@ -8,6 +8,8 @@ AddCharset utf-8 .txt .xml .js .css
 <IfModule mod_headers.c>
   Header set X-Content-Type-Options "nosniff"
   Header set Referrer-Policy "strict-origin-when-cross-origin"
+  # Always the secure address: some networks answer the plain one with an advert.
+  Header always set Strict-Transport-Security "max-age=2592000"
 </IfModule>
 
 # Hostinger keeps scripts for 7 days unless told otherwise; ten minutes lets updates arrive.
