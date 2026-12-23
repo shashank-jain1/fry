@@ -310,14 +310,17 @@ export function runShown(file: string, args: string[]): Promise<boolean> {
 }
 
 export const MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
+/** It knows other languages. */
+export const MODEL_URL_ALL = MODEL_URL.replace("base.en", "base");
+const MODEL_ALL_SHA256 = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe";
 const MODEL_SHA256 = "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002";
 
 /** The speech model, kept only when it is the one Fry was tested with. */
-export async function downloadModel(file: string, download: (args: string[]) => Promise<boolean> = (args) => runShown("curl", args), expected = MODEL_SHA256): Promise<string | undefined> {
+export async function downloadModel(file: string, download: (args: string[]) => Promise<boolean> = (args) => runShown("curl", args), expected = file.endsWith(".en.bin") ? MODEL_SHA256 : MODEL_ALL_SHA256): Promise<string | undefined> {
   const part = `${file}.part`;
   mkdirSync(dirname(file), { recursive: true });
   try {
-    if (!(await download(["-L", "--fail", "--progress-bar", "-o", part, MODEL_URL]))) return "The download did not finish.";
+    if (!(await download(["-L", "--fail", "--progress-bar", "-o", part, file.endsWith(".en.bin") ? MODEL_URL : MODEL_URL_ALL]))) return "The download did not finish.";
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(part)) hash.update(chunk as Buffer);
     if (hash.digest("hex") !== expected) return "What arrived is not the file Fry knows, so it was not kept.";

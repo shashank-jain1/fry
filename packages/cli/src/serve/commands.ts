@@ -1,3 +1,5 @@
+import { sendToPhone } from "../gateway/command.js";
+import { lastNight, nightAnswer } from "../night.js";
 import {
   type Effort,
   expandCommand,
@@ -7,6 +9,7 @@ import {
   shortId,
   skillCommandText,
   splitWords,
+  changeCommand,
   workText,
   helpersCommand,
 } from "@fry/core";
@@ -87,12 +90,14 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Com
     case "usage":
       return { level: "info", text: usageText(live) };
     case "receipt":
-      return { level: "info", text: session.receipt() };
+      return { level: "info", text: session.receipt(arg) };
     case "helpers": {
       const out = await helpersCommand(session, arg);
       live.scheduleState();
       return out;
     }
+    case "taste":
+      return { level: "info", text: await session.tasteCommand(arg).catch((e: unknown) => message(e)) };
     case "project":
       return session.projectCommands(arg);
     case "mode": {
@@ -130,11 +135,8 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Com
       else void session.prompt(promptText(live, arg), { when: "next" }).catch((e: unknown) => live.notify("error", message(e)));
       return {};
     case "change": {
-      const last = session.assumptions.at(-1);
-      if (!last) return { level: "info", text: "Fry has assumed nothing in this turn that you could change. Just say what you want." };
-      if (!arg) return { level: "info", text: `Fry assumes: ${last.assumed}. To change it: /change <what you want instead>` };
-      session.object(last.id, arg);
-      return {};
+      const said = changeCommand(session, arg);
+      return said ? { level: "info", text: said } : {};
     }
     case "init":
       void session.prompt(INIT_PROMPT);
@@ -165,13 +167,16 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Com
     case "gateway":
       return { open: "gateway" };
     case "live":
+    case "routine":
+    case "watch":
+    case "try":
     case "voice": {
       const control = host.live;
       if (!control) return { level: "info", text: host.kind === "remote" ? `/${name} works in the terminal this window follows.` : "Live control is not available here." };
       const holder = control.session();
-      if (holder && holder !== session && (name === "voice" || !/^(stop|pause|resume|status|apps)\b/.test(arg))) return { level: "info", text: "Live control is on in another session. /live stop there, or here, first." };
+      if (holder && holder !== session && (name === "voice" || name === "try" || name === "watch" || (name === "routine" && !/^(list|show|ok|remove)?(\s|$)/.test(arg)) || (name === "live" && !/^(stop|pause|resume|status|apps|log)\b/.test(arg)))) return { level: "info", text: "Live control is on in another session. /live stop there, or here, first." };
       try {
-        const out = name === "live" ? await control.command(arg, session) : await control.voice(arg, session);
+        const out = name === "live" ? await control.command(arg, session) : name === "routine" ? await control.routine(arg, session) : name === "watch" ? await control.watch(arg, session) : name === "try" ? await control.try(arg, session) : await control.voice(arg, session);
         live.scheduleState();
         return { level: out.level, text: out.text };
       } catch (error) {
@@ -187,6 +192,16 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Com
     case "rewind":
       if (!arg) return { open: "rewind" };
       break;
+    case "phone": {
+      const problem = ctx.host.dataDir ? sendToPhone(ctx.host.dataDir, session.id) : "There is no phone to send it to here.";
+      return { level: problem ? "warning" : "info", text: problem ?? "Sending it to your phone …" };
+    }
+    case "here":
+      return { level: "info", text: "Open the session from the list on the left, and take it over there." };
+    case "night":
+      return { level: "info", text: ctx.host.dataDir ? await nightAnswer(ctx.host.dataDir, arg, lastNight(ctx.host.dataDir, session.cwd) ? session.cwd : undefined) : "Night shifts are not available here." };
+    case "offline":
+      return { level: "info", text: ctx.host.offlineReport?.(session) ?? "Start Fry with --offline to keep everything on this computer." };
     case "remote":
       return { level: "info", text: ctx.host.kind === "remote" ? "This window is the terminal's remote control. /remote off in the terminal stops it." : "This is already Fry's GUI. /remote is for driving a terminal session from a browser." };
     default:

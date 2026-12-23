@@ -1,6 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isOneOf, language, line, normalizeSpeech } from "@fry/live";
 import { commandSegments, editedPaths, isReadOnlyCommand, isReadOnlySegment, parseCommand, type PermissionRequest } from "@fry/core";
 
 /**
@@ -40,6 +41,9 @@ export function mayGoAhead(request: PermissionRequest, args: Record<string, unkn
       return true;
     case "live_act":
       return !runsCommands(args);
+    case "live_routine":
+      // Its risky steps, terminals included, are its gate. Keeping one is a rule for later: the user's to make.
+      return args?.action === "run";
     case "write":
       return typeof args?.path === "string" && newOrdinaryFile(args.path, opts.cwd, home);
     case "edit":
@@ -187,7 +191,9 @@ const RUN_KEYS = /^((win|super|meta|cmd|command)\+r|alt\+f2|ctrl\+(shift\+)?[`~]
 
 /** Typing into a terminal is running a command, and those are asked about. */
 export function runsCommands(args: Record<string, unknown> | undefined): boolean {
-  const actions = Array.isArray(args?.actions) ? (args.actions as unknown[]) : [];
+  // Steps within steps (each, if) count like any other.
+  const flat = (all: unknown): unknown[] => (Array.isArray(all) ? all.flatMap((a) => [a, ...flat((a as { steps?: unknown } | null)?.steps)]) : []);
+  const actions = flat(args?.actions);
   const typed = actions.some((a) => {
     const step = a as { do?: unknown; keys?: unknown } | null;
     if (step?.do === "key" && typeof step.keys === "string" && RUN_KEYS.test(step.keys.replace(/\s+/g, ""))) return true;
@@ -228,8 +234,27 @@ export function ordinaryAddress(address: string): boolean {
   }
 }
 
+/** Why a step is asked about, as a spoken question. */
+export function aloud(why: string): string {
+  if (language()) return inWords(why, why);
+  // "Mail: button "Send" — it sends or publishes something"
+  const [, what, reason] = /^(.*) — (.*)$/s.exec(why) ?? [];
+  return `${what ? `${what}: ${reason}` : why}. Shall I?`;
+}
+
+/** What the user said is a yes, and nothing else. */
+export const saysYes = (said: string | undefined): boolean => isOneOf("yes", normalizeSpeech(said ?? "")) || /^\W*(yes|yeah|yep|sure|ok(ay)?|go( ahead)?|do it|please do|please)\b/i.test(said ?? "") && !/\b(no|not|don'?t|but|wait|stop)\b/i.test(said ?? "");
+
+/** In another language: what kind of thing it is. The screen shows it exactly, with its names. */
+function inWords(why: string, what: string): string {
+  const kind = /\b(send|publish|post|submit|repl)/i.test(why) ? "send" : /\b(delet|remov|eras|trash|empt)/i.test(why) ? "delete" : /\b(pay|buy|purchas|order|money|checkout)/i.test(why) ? "pay" : /\binstall/i.test(why) ? "install" : /\b(secur|password|permission|lock|sign)/i.test(why) ? "security" : /\b(command|terminal|run)/i.test(why) ? "command" : "step";
+  const name = /"([^"]{1,40})"/.exec(what)?.[1];
+  return `${name ? `${name}. ` : ""}${line(kind)} ${line("shall")}`;
+}
+
 /** The question as it is spoken: short, with what matters in it. The screen shows all of it. */
 export function question(request: PermissionRequest, args?: Record<string, unknown>): string {
+  if (language()) return request.tool === "bash" ? `${line("command")} ${line("shall")}` : inWords(request.gate ?? request.title, request.gate ?? request.title);
   if (request.tool === "bash" && typeof args?.command === "string") {
     // The programs come from the command itself; what it is for is the model's word.
     const programs = [...new Set(commandSegments(args.command).filter((s) => !isReadOnlySegment(s.words)).map((s) => basename(s.words[0] ?? "")))].filter((p) => /^[\w.-]+$/.test(p)).slice(0, 3);

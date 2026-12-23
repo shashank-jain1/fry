@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventLog, Session } from "@fry/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -7,7 +7,10 @@ import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
 import { LiveController } from "../src/controller.js";
 import { type HelperApi, overlayExtensionPath, startHelper } from "../src/helper.js";
 import { type PrivateSession, privateSessionMissing, startPrivateSession } from "../src/private-session.js";
+import { makeRoutine, runRoutine } from "../src/routines.js";
+import { ShowMe } from "../src/shown.js";
 import { liveTools } from "../src/tools.js";
+import type { RawNode } from "../src/tree.js";
 
 // Phase 8 §13: Fry Live against real apps, in a private headless GNOME session that cannot
 // reach the desktop in use. Skipped where GNOME or the Python bindings are missing (CI), or
@@ -354,6 +357,53 @@ describe.skipIf(skip)("Fry Live in a private GNOME session", () => {
     off();
   }, 20_000);
 
+  it("watches the user do something once, and does it again without a model (Phase 15 §12)", async () => {
+    const open = () => launch("invoices", "python3", [join(import.meta.dirname, "../evals/office.py"), "invoices"]);
+    let child = open();
+    const app = await appFor("Invoices");
+    // The user is a second helper: its pointer and keys are as foreign to Fry as a real mouse.
+    const user = await startHelper({ env: session.env });
+    try {
+      await user.startInput();
+      const controller = new LiveController(helper, { apps: [app], previewMs: 0 });
+      await controller.init();
+      await user.pointer({ x: 5, y: 700 });
+      const press = async (role: string, name: string) => {
+        const { root } = await user.tree(app);
+        const all = (n: RawNode): RawNode[] => [n, ...(n.children ?? []).flatMap(all)];
+        const n = all(root).findLast((x) => x.role === role && x.name === name)!;
+        const b = (await user.bounds({ app, path: n.path, role, name })) as { bounds: number[]; window?: number[] };
+        const { windows } = (await user.shell("Windows")) as unknown as { windows: { title: string; frame: number[]; buffer: number[] }[] };
+        const w = windows.find((x) => x.title === "Invoices")!;
+        // The toolkit counts from the window with its shadow, or without it.
+        const off = (r: number[]) => (b.window ? Math.abs(r[2]! - b.window[0]!) + Math.abs(r[3]! - b.window[1]!) : 0);
+        const r = off(w.frame) <= off(w.buffer) && b.window ? w.frame : w.buffer;
+        await user.pointer({ x: Math.round(r[0]! + b.bounds[0]! + b.bounds[2]! / 2), y: Math.round(r[1]! + b.bounds[1]! + b.bounds[3]! / 2), button: "left" });
+        await new Promise((res) => setTimeout(res, 600));
+      };
+      const show = new ShowMe(controller, helper);
+      await show.start(() => {});
+      await press("check box", "Remind Invoice 103");
+      await press("check box", "Remind Invoice 104");
+      await press("button", "Apply");
+      const shown = await show.stop();
+      expect(shown.unsure).toEqual([]);
+      const done = '"ticked": ["Invoice 103", "Invoice 104"]';
+      await waitFor(() => output.get("invoices")!.includes(done));
+
+      process.kill(-child.pid!);
+      await waitFor(async () => !(await helper.apps()).some((a) => a.windows.some((w) => w.title === "Invoices")));
+      child = open();
+      await appFor("Invoices");
+      const ran = await runRoutine(controller, makeRoutine({ name: "remind two" }, shown.steps), {}, { ask: async () => true });
+      expect(ran.ok, ran.text).toBe(true);
+      await waitFor(() => output.get("invoices")!.includes(done));
+    } finally {
+      await user.stop();
+      process.kill(-child.pid!);
+    }
+  }, 40_000);
+
   it("takes a frame of the private screen", async () => {
     const app = await appFor("Fry GTK4 form");
     const controller = new LiveController(helper, { apps: [app] });
@@ -379,3 +429,24 @@ for i in range(5):
 time.sleep(0.4)
 b.call_sync("org.gnome.Mutter.RemoteDesktop", rd, "org.gnome.Mutter.RemoteDesktop.Session", "Stop", None, None, 0, 5000, None)
 `;
+
+describe.skipIf(skip || !existsSync("/usr/bin/nautilus"))("closing a private desktop", () => {
+  it("leaves nothing running, also what an app started in a group of its own", async () => {
+    const own = await startPrivateSession({});
+    const run = own.env.XDG_RUNTIME_DIR!;
+    const inside = () => readdirSync("/proc").filter((n) => {
+      try {
+        return /^\d+$/.test(n) && readFileSync(`/proc/${n}/environ`, "utf8").includes(run);
+      } catch {
+        return false;
+      }
+    }).length;
+    own.launch("nautilus", ["--new-window"]);
+    await new Promise((r) => setTimeout(r, 4000));
+    expect(inside()).toBeGreaterThan(10);
+    await own.stop();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(inside()).toBe(0);
+    expect(existsSync(own.root)).toBe(false);
+  }, 40_000);
+});

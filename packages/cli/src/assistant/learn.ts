@@ -37,6 +37,8 @@ interface Saved {
   notes: string[];
   /** How often each app was asked for. */
   apps: Record<string, number>;
+  /** Tasks the model did, by their words: asked for again, Fry offers to keep how it is done. */
+  tasks?: { said: string; times: number; at: number }[];
 }
 
 /** Nothing that looks like a secret is kept. */
@@ -67,7 +69,7 @@ export class Learned {
       if (mtimeMs === this.readAt) return;
       const saved = JSON.parse(readFileSync(this.file, "utf8")) as Partial<Saved>;
       this.readAt = mtimeMs;
-      this.data = { version: 1, ways: saved.ways ?? [], misheard: saved.misheard ?? [], notes: saved.notes ?? [], apps: saved.apps ?? {} };
+      this.data = { version: 1, ways: saved.ways ?? [], misheard: saved.misheard ?? [], notes: saved.notes ?? [], apps: saved.apps ?? {}, ...(saved.tasks ? { tasks: saved.tasks } : {}) };
     } catch {
       // Not there: nothing was learned yet, or it was deleted.
       if (this.readAt > 0) this.data = { version: 1, ways: [], misheard: [], notes: [], apps: {} };
@@ -168,6 +170,19 @@ export class Learned {
     else this.data.ways.push({ said, does, times: 1, at: Date.now() });
     if (this.last) this.last.way = said;
     this.save();
+  }
+
+  /** A task was done for these words. True the second time, when keeping how it is done begins to pay. */
+  again(text: string): boolean {
+    if (!this.on || PRIVATE.test(text)) return false;
+    const said = normalizeSpeech(text);
+    if (!said || said.split(" ").length > 15) return false;
+    const task = (this.data.tasks ??= []).find((t) => t.said === said);
+    if (task) Object.assign(task, { times: task.times + 1, at: Date.now() });
+    else this.data.tasks.push({ said, times: 1, at: Date.now() });
+    this.data.tasks = this.data.tasks.slice(-60);
+    this.save();
+    return task?.times === 2;
   }
 
   used(app: string): void {

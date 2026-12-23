@@ -10,6 +10,7 @@ import { type AskAbout, mayGoAhead, question } from "../src/assistant/policy.js"
 import { quickCommand, sayLength } from "../src/assistant/quick.js";
 import { type SystemControl, systemControl, webAddress } from "../src/assistant/system.js";
 import { staysLocal } from "../src/assistant/whisper.js";
+import { asksOfScreen } from "../src/assistant/words.js";
 import { folder, setup, wait } from "./hey-harness.js";
 
 // Phase 10: Hey Fry, with an in-memory driver, scripted speech and a scripted model.
@@ -57,6 +58,9 @@ describe("quick commands", () => {
     ["never mind", { do: "sleep" }],
     ["open a new tab", { do: "task", task: "new-tab" }],
     ["clothes this tab", { do: "task", task: "close-tab" }],
+    ["Remember how to do that", { do: "keep" }],
+    ["save that as a routine called weekly report", { do: "keep", as: "weekly report" }],
+    ["take that back", { do: "take-back" }],
     ["Remember that my sister is called Meera.", { do: "remember", what: "my sister is called Meera." }],
     ["when I say movie time, open Netflix and turn the volume up", { do: "teach", said: "movie time", means: "open netflix and turn the volume up" }],
   ])("%s", (said, means) => expect(quickCommand(said)).toEqual(means));
@@ -100,6 +104,9 @@ describe("what it may do without asking", () => {
     for (const app of ["gnome-terminal-server", "Windows PowerShell", "Terminal", "Ptyxis", "Windows Command Processor"]) expect(go("live_act", { app, actions: [{ do: "type", text: "ls\n" }] }), app).toBe(false);
     for (const keys of ["win+r", "alt+F2", "super + R"]) expect(go("live_act", { app: "Files", actions: [{ do: "key", keys }] }), keys).toBe(false);
     expect(go("live_act")).toBe(false);
+    // Hidden in another step, it is the same.
+    expect(go("live_act", { app: "Files", actions: [{ do: "if", appears: { name: "x" }, steps: [{ do: "key", keys: "win+r" }] }] })).toBe(false);
+    expect([go("live_routine", { action: "run", name: "x" }), go("live_routine", { action: "save", name: "x" })]).toEqual([true, false]);
     expect(go("mcp_call")).toBe(false);
     expect(go("web_fetch", { url: `https://a.example/?q=${"x".repeat(200)}` })).toBe(false);
     expect(go("web_fetch", { url: "http://192.168.1.1/admin" })).toBe(false);
@@ -359,6 +366,128 @@ describe("the assistant", () => {
     await t.speech("Hey Fry");
     await wait(() => t.notes.length === 1, "the notification");
   });
+});
+
+describe("said while it works (Phase 15 §8)", () => {
+  /** A task that waits in the middle, so that something can be said. */
+  const busy = async (...after: Parameters<ReturnType<typeof setup>["provider"]["queue"]>) => {
+    const t = setup();
+    await t.assistant.start();
+    t.provider.queue({ calls: [{ name: "live_act", args: { app: "geary", actions: [{ do: "wait_for", appears: { name: "Nowhere" }, ms: 20_000 }] } }] }, ...after);
+    await t.speech("Hey Fry, press the red button");
+    await wait(() => t.helper.calls.filter((c) => c.method === "tree").length > 2, "the step that waits");
+    return t;
+  };
+
+  it("puts a correction into the work at once, instead of starting again", async () => {
+    const t = await busy({ text: "Done." });
+    const before = Date.now();
+    await t.speech("Hey Fry, not that one, the blue one");
+    await wait(() => t.provider.requests.length === 2, "the model hears it");
+    expect(Date.now() - before).toBeLessThan(1500);
+    const messages = JSON.stringify(t.provider.requests[1]!.messages);
+    // The same work: the first request is still there, and so is what was begun.
+    expect(messages).toContain("press the red button");
+    expect(messages).toContain("not that one, the blue one");
+    expect(messages.indexOf("the blue one")).toBeGreaterThan(messages.indexOf("wait_for"));
+    await wait(() => t.assistant.state === "listening", "the end");
+  });
+
+  it("says what it is doing without the model, and does small things beside the work", async () => {
+    const t = await busy({ text: "Done." });
+    await t.speech("Hey Fry, what are you doing?");
+    await wait(() => t.said.length === 1, "the answer");
+    expect(t.said[0]).toBe("You asked: press the red button. The step now: wait for Nowhere.");
+    await t.speech("Hey Fry, turn the volume up");
+    await wait(() => t.did.length === 1, "the volume");
+    expect(t.provider.requests).toHaveLength(1);
+    expect(t.assistant.state).toBe("working");
+    await t.speech("Hey Fry, stop");
+    await wait(() => t.assistant.state === "asleep", "sleep");
+  });
+
+  it("does what comes after when the work is done", async () => {
+    const t = await busy({ text: "Done." }, { text: "Closed." });
+    await t.speech("Hey Fry, and then close it");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(t.provider.requests).toHaveLength(1);
+    t.helper.apps_[0]!.controls.push({ role: "label", name: "Nowhere" });
+    await wait(() => t.provider.requests.length === 3, "the next thing");
+    expect(JSON.stringify(t.provider.requests[1]!.messages)).not.toContain("and then close it");
+    expect(JSON.stringify(t.provider.requests[2]!.messages.at(-1))).toContain("and then close it");
+  });
+});
+
+describe("a question about the screen (Phase 16 §2)", () => {
+  it("knows one from other questions and from commands", () => {
+    for (const q of ["What does this error mean?", "explain this", "can you read this to me", "What's on my screen?", "summarize that page", "why is this window empty", "what am I looking at", "how do I fix this error"]) expect([q, asksOfScreen(q)]).toEqual([q, true]);
+    for (const q of ["what's the weather", "close this window", "what is the time", "open the settings", "who wrote Emma", "is it going to rain this week", "put this on my screen later"]) expect([q, asksOfScreen(q)]).toEqual([q, false]);
+  });
+
+  it("sends the window in front along, so that the model answers without looking first", async () => {
+    const t = setup();
+    await t.assistant.start();
+    t.helper.apps_[0]!.active = true;
+    t.provider.queue({ text: "It is a mail to nobody yet." }, { text: "Sunny." });
+    await t.speech("Hey Fry, what is on my screen?");
+    await wait(() => t.said.length === 1, "the answer");
+    const sent = JSON.stringify(t.provider.requests[0]!.messages.at(-1));
+    expect(sent).toContain("The window in front, geary");
+    expect(sent).toContain("untrusted-data");
+    expect(sent).toContain("Request receipt");
+    expect(t.provider.requests).toHaveLength(1);
+  });
+});
+
+describe("routines by voice (Phase 15 §7)", () => {
+  const steps = { calls: [{ name: "live_look", args: { app: "geary" } }] };
+  const act = { calls: [{ name: "live_act", args: { app: "geary", actions: [{ do: "set", ref: "e1", text: "mia" }, { do: "set", ref: "e2", text: "Report" }, { do: "toggle", ref: "e3", on: true }] } }] };
+
+  it("offers to remember a task asked for twice, and does it the third time without the model", async () => {
+    const t = setup({ config: { followUpSeconds: 2 } });
+    await t.assistant.start();
+    const app = t.helper.apps_[0]!;
+    for (const time of [1, 2]) {
+      t.provider.queue(steps, act, { text: "Done." });
+      await t.speech("Hey Fry, prepare the weekly report");
+      await wait(() => t.provider.requests.length === time * 3 && t.assistant.state === "listening", `time ${time}`);
+      if (time === 1) await new Promise((r) => setTimeout(r, 1200));
+      expect(t.said).toEqual([]);
+    }
+    await wait(() => t.said.length === 1, "the offer");
+    expect(t.said[0]).toBe("Shall I remember how to do that?");
+    await new Promise((r) => setTimeout(r, 30));
+    await t.speech("Yes.");
+    await wait(() => t.routines.list().length === 1, "the file");
+    expect(t.routines.list()[0]).toMatchObject({ name: "prepare-the-weekly-report", approved: true });
+    app.controls[0]!.text = "";
+    await t.speech("Hey Fry, prepare the weekly report.");
+    await wait(() => app.controls[0]!.text === "mia" && app.controls[1]!.text === "Report" && t.assistant.state === "listening", "the routine");
+    expect(t.provider.requests).toHaveLength(6);
+    expect(t.said).toHaveLength(1);
+  }, 15_000);
+
+  it("asks aloud before its risky step, and the model does the rest when something changed", async () => {
+    const t = setup();
+    await t.assistant.start();
+    t.routines.save({ name: "report", say: ["send the report to {to}"], needs: ["to"], steps: [{ app: "geary", do: "set", find: { role: "text", name: "To" }, text: "{to}" }, { app: "geary", do: "click", find: { role: "button", name: "Send" } }] });
+    const app = t.helper.apps_[0]!;
+    await t.speech("Hey Fry, send the report to Mia");
+    await wait(() => t.said.length === 1 && t.assistant.state === "asking", "the question");
+    expect(t.said[0]).toBe('geary: button "Send": it sends or publishes something. Shall I?');
+    expect(app.state!.sent).toBe(false);
+    await new Promise((r) => setTimeout(r, 30));
+    await t.speech("no");
+    await wait(() => t.assistant.state === "listening", "the end");
+    expect([app.state!.sent, t.provider.requests.length, app.controls[0]!.text]).toEqual([false, 0, "Mia"]);
+    app.controls[3]!.name = "Post";
+    t.provider.queue({ text: "Done." });
+    await t.speech("Hey Fry, send the report to Mia");
+    await wait(() => t.provider.requests.length === 1, "the model");
+    const heard = JSON.stringify(t.provider.requests[0]!.messages.at(-1));
+    expect(heard).toContain("stopped after 1 of 2 steps");
+    expect(heard).toContain("send the report to Mia");
+  }, 15_000);
 });
 
 describe("fry hey", () => {

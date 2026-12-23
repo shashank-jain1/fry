@@ -25,6 +25,8 @@ export interface Job {
   /** What the run is asked; absent when a workflow runs instead. */
   prompt?: string;
   workflow?: { name: string; inputs: Record<string, unknown> };
+  /** One of the user's routines, done on the screen without a model (Phase 15 §7). */
+  routine?: { name: string; values: Record<string, string> };
   /** A built-in kind of job, such as the daily brief. */
   kind?: "brief";
   deliver: Delivery;
@@ -56,6 +58,7 @@ export interface NewJob {
   when: string;
   prompt?: string;
   workflow?: { name: string; inputs?: Record<string, unknown> };
+  routine?: { name: string; values?: Record<string, string> };
   kind?: "brief";
   name?: string;
   deliver: Delivery;
@@ -105,7 +108,7 @@ export class JobStore {
   /** Parse the schedule, check it, and save the job. */
   add(input: NewJob, now = Date.now()): Job {
     const timezone = input.timezone ?? systemTimeZone();
-    if (!input.prompt?.trim() && !input.workflow && input.kind !== "brief") throw new JobError("A job needs a prompt or a workflow.");
+    if (!input.prompt?.trim() && !input.workflow && !input.routine && input.kind !== "brief") throw new JobError("A job needs a prompt, a workflow or a routine.");
     const parsed = parseSchedule(input.when, now, timezone);
     let next: number;
     if (parsed.kind === "cron") {
@@ -125,6 +128,7 @@ export class JobStore {
       timezone,
       ...(input.prompt?.trim() ? { prompt: input.prompt.trim() } : {}),
       ...(input.workflow ? { workflow: { name: input.workflow.name, inputs: input.workflow.inputs ?? {} } } : {}),
+      ...(input.routine ? { routine: { name: input.routine.name, values: input.routine.values ?? {} } } : {}),
       ...(input.kind ? { kind: input.kind } : {}),
       deliver: input.deliver,
       cwd: input.cwd,
@@ -226,6 +230,7 @@ export class JobStore {
 function defaultName(input: NewJob): string {
   if (input.kind === "brief") return "daily brief";
   if (input.workflow) return `workflow ${input.workflow.name}`;
+  if (input.routine) return `routine ${input.routine.name}`;
   const words = (input.prompt ?? "").replace(/\s+/g, " ").trim().split(" ").slice(0, 6).join(" ");
   return words.length > 0 ? words : "job";
 }
@@ -235,7 +240,7 @@ export function describeJob(job: Job, now = Date.now()): string {
   const to = job.deliver === "local" ? "this computer" : `${job.deliver.platform} ${job.deliver.chatId}`;
   const when = job.schedule ? describeCron(job.schedule) : job.when;
   const next = job.enabled ? `next ${formatWhen(job.nextRun, job.timezone, now)}` : "paused";
-  return `${job.name} · ${when} (${job.timezone}) · ${next} · to ${to} · ${job.mode}, $${job.budget.usd.toFixed(2)} max`;
+  return `${job.name} · ${when} (${job.timezone}) · ${next} · to ${to} · ${job.routine ? `the routine ${job.routine.name}, no model` : `${job.mode}, $${job.budget.usd.toFixed(2)} max`}`;
 }
 
 export function formatWhen(at: number, timeZone: string, now = Date.now()): string {

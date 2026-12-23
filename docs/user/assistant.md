@@ -40,6 +40,8 @@ In the chat:
 - a card from a scheduled job or webhook says which run is asking and is answered with its buttons; `/approve` and `/deny` answer only the chat's own requests;
 - revoking the owner makes nobody the owner: the next person you approve becomes it.
 
+`/phone` in the terminal moves that session into your chat, and `/here` in the chat brings what is open on the computer to you. `/night` shows the [night shift](getting-started.md#work-through-a-list-at-night) and takes your yes or no. `/taste` proposes a rule from your corrections. All four are for the owner only.
+
 ## Scheduled jobs
 
 ```bash
@@ -55,6 +57,8 @@ You can also just ask in chat: "remind me every evening to…".
 - Each run is a fresh session in **plan mode with a $0.50 budget**, unless the job says otherwise (`--mode auto`, `--budget 2`).
 - Its reply goes to your Telegram chat, or to a desktop notification. A run with nothing to report answers `[SILENT]` and sends nothing. A run that wants to save to memory has to ask, since nobody watches what it reads.
 - Jobs run while `fry gateway` is running. A run missed by less than two hours runs once when it starts.
+
+A routine of yours can run on a schedule too, without a model: `fry cron add "every friday at 16:00" --routine weekly-report`. See [routines](live.md#routines-the-second-time-needs-no-model).
 
 ## Webhooks
 

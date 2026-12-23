@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -50,6 +50,8 @@ export interface PrivateSessionOptions {
   root?: string;
   /** Shell extensions (their folders) installed and enabled in the private home, e.g. Fry's overlay. */
   extensions?: string[];
+  /** Animations from the start; off when unset. */
+  animations?: boolean;
   /** With Fry's overlay: wait until the shell shows the desktop (default true). */
   waitForDesktop?: boolean;
 }
@@ -61,6 +63,7 @@ export async function startPrivateSession(opts: PrivateSessionOptions = {}): Pro
   mkdirSync(home, { recursive: true });
   mkdirSync(run, { recursive: true });
   chmodSync(run, 0o700);
+  // No search for other computers: a file dialog would start one, and it cannot be stopped from outside.
   // Settings live in a key file in the private home: no dconf service, nothing of the user's.
   const uuids: string[] = [];
   for (const dir of opts.extensions ?? []) {
@@ -73,7 +76,7 @@ export async function startPrivateSession(opts: PrivateSessionOptions = {}): Pro
   mkdirSync(join(home, ".config/glib-2.0/settings"), { recursive: true });
   writeFileSync(
     join(home, ".config/glib-2.0/settings/keyfile"),
-    `[org/gnome/shell]\nenabled-extensions=[${uuids.map((u) => `'${u}'`).join(", ")}]\ndisable-user-extensions=false\nstart-in-overview=false\n\n[org/gnome/desktop/interface]\nenable-animations=false\nenable-hot-corners=false\n`,
+    `[org/gnome/shell]\nenabled-extensions=[${uuids.map((u) => `'${u}'`).join(", ")}]\ndisable-user-extensions=false\nstart-in-overview=false\n\n[org/gnome/desktop/interface]\nenable-animations=${opts.animations === true}\nenable-hot-corners=false\n\n[org/gnome/system/wsdd]\ndisplay-mode='disabled'\n\n[org/gnome/system/dns-sd]\ndisplay-local='disabled'\n`,
   );
   const base: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -89,6 +92,8 @@ export async function startPrivateSession(opts: PrivateSessionOptions = {}): Pro
     XDG_SESSION_DESKTOP: "gnome",
     XDG_SESSION_TYPE: "wayland",
     GSETTINGS_BACKEND: "keyfile",
+    // Tests on a computer whose file watchers are used up give the session a library that needs none.
+    ...(process.env.FRY_LIVE_SESSION_PRELOAD ? { LD_PRELOAD: process.env.FRY_LIVE_SESSION_PRELOAD } : {}),
   };
   const children: ChildProcess[] = [];
   const start = (command: string, args: string[], env: NodeJS.ProcessEnv, output = false, log?: string): ChildProcess => {
@@ -136,6 +141,11 @@ export async function startPrivateSession(opts: PrivateSessionOptions = {}): Pro
         // already gone
       }
     }
+    // Some start helpers in groups of their own. First a request, so that what is mounted is given back.
+    if (stopAllIn(run, "SIGTERM") > 0) {
+      await new Promise((r) => setTimeout(r, 200));
+      stopAllIn(run, "SIGKILL");
+    }
     if (!opts.root) rmSync(root, { recursive: true, force: true });
   };
   try {
@@ -173,6 +183,22 @@ export async function startPrivateSession(opts: PrivateSessionOptions = {}): Pro
     launch: (command, args = [], o = {}) => start(command, args, appEnv, o.output === true),
     stop,
   };
+}
+
+/** Stop whatever still runs in a private session: only what has exactly this session's own runtime folder. */
+export function stopAllIn(run: string, signal: "SIGTERM" | "SIGKILL"): number {
+  let stopped = 0;
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
+    try {
+      if (!readFileSync(`/proc/${name}/environ`, "utf8").split("\0").includes(`XDG_RUNTIME_DIR=${run}`)) continue;
+      process.kill(Number(name), signal);
+      stopped++;
+    } catch {
+      // another user's, or already gone
+    }
+  }
+  return stopped;
 }
 
 /** Compile an extension's settings schemas in place, as `gnome-extensions install` does. */

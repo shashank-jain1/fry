@@ -27,7 +27,7 @@ The first time, Fry shows what it found on your machine: coding agents that are 
 
 | Page | Read it to |
 |---|---|
-| [Getting started](getting-started.md) | Install, pick a model, and learn the screen in five minutes |
+| [Getting started](getting-started.md) | Install, pick a model, learn the screen, work through a list at night, go on with your phone |
 | [Permissions and safety](permissions-and-safety.md) | Understand what Fry may do without asking, and how to change that |
 | [Models and agents](models-and-agents.md) | Use other providers, roles, fallbacks, agent backends and manager mode |
 | [The GUI](gui.md) | Use Fry in a window, a browser, from your phone, or in VS Code |
@@ -37,4 +37,5 @@ The first time, Fry shows what it found on your machine: coding agents that are 
 | [Extending Fry](extending.md) | Skills, commands, agents, hooks, MCP, workflows, themes, keys, status line |
 | [Configuration](configuration.md) | Every setting, with its default |
 | [Evals](evals.md) | Measure Fry against other agents, replay sessions, Terminal-Bench |
+| [Our numbers](numbers.md) | What we measured, with what failed |
 | [Troubleshooting](troubleshooting.md) | `fry doctor`, common problems, where files live |

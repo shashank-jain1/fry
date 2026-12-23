@@ -352,14 +352,17 @@ class Overlay {
       icon = new NotifyIcon { ContextMenuStrip = new ContextMenuStrip() };
       foreach (var c in new[] { new[] { "Pause", "toggle" }, new[] { "Stop", "stop" }, new[] { "Talk", "talk" } }) { string command = c[1]; icon.ContextMenuStrip.Items.Add(c[0], null, delegate { Command(command); }); }
     }
+    bool showing = status.Str("state") == "watching";
     icon.ContextMenuStrip.Items[0].Text = paused ? "Resume" : "Pause";
+    icon.ContextMenuStrip.Items[0].Visible = icon.ContextMenuStrip.Items[2].Visible = !showing;
+    icon.ContextMenuStrip.Items[1].Text = showing ? "Done" : "Stop";
     string text = "Fry · " + status.Str("state", "live") + (status.Str("app") == null ? "" : " · " + status.Str("app")) + " · " + status.Int("actions", 0);
     icon.Text = text.Length > 63 ? text.Substring(0, 63) : text;
     var old = icon.Icon;
     using (var b = new Bitmap(32, 32))
     using (var g = Graphics.FromImage(b)) {
       g.SmoothingMode = SmoothingMode.AntiAlias;
-      using (var brush = new SolidBrush(paused ? Color.FromArgb(245, 194, 18) : Color.FromArgb(255, 107, 43))) g.FillEllipse(brush, 3, 3, 26, 26);
+      using (var brush = new SolidBrush(showing ? Color.FromArgb(224, 27, 36) : paused ? Color.FromArgb(245, 194, 18) : Color.FromArgb(255, 107, 43))) g.FillEllipse(brush, 3, 3, 26, 26);
       IntPtr h = b.GetHicon();
       icon.Icon = (Icon)Icon.FromHandle(h).Clone();
       DestroyIcon(h);

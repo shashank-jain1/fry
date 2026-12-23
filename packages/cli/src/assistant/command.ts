@@ -6,11 +6,12 @@ import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Session } from "@fry/core";
-import { addressed, commandTranscriber, hearName, type HelperApi, type LiveConfig, liveMissing, type Speaker, startHelper, systemSpeaker, systemVoices, type Transcriber } from "@fry/live";
-import { Assistant, type AssistantConfig, type AssistantState } from "./assistant.js";
+import { addressed, commandTranscriber, hearName, type HelperApi, language, LANGUAGES, type LiveConfig, liveMissing, Mouth, type Routines, speakLanguage, type Speaker, startHelper, systemSpeaker, systemVoices, type Transcriber } from "@fry/live";
+import { Assistant, type AssistantOptions, type AssistantConfig, type AssistantState } from "./assistant.js";
 import { installedApps } from "./apps.js";
 import { Learned } from "./learn.js";
-import { type Asker, askSetup, downloadModel, MODEL_URL, runShown, title } from "./setup.js";
+import { type Asker, askSetup, downloadModel, MODEL_URL, MODEL_URL_ALL, runShown, title } from "./setup.js";
+import { findNeural, NEURAL, neuralSpeaker, type NeuralSpeaker, neuralSteps } from "./neural.js";
 import { type SystemControl, systemControl } from "./system.js";
 import { findWhisper, onPath, staysLocal, type WhisperServer, whisperServer } from "./whisper.js";
 
@@ -23,6 +24,9 @@ fry hey talk            Listen now, without the name
 fry hey status          Whether it is running, and what it hears with
 fry hey stop            Stop it
 fry hey test            Show what Fry hears for 20 seconds, to find out why it does not wake
+fry hey speakers        Whether Fry takes its own voice from the loudspeakers for yours
+fry hey voice           How to get a natural voice, made on this computer
+fry hey language [xx]   Speak with it in another language: es, fr, de, it, pt, hi, or en
 fry hey learned         What it has learned from what you say to it
 fry hey forget <n|all>  Forget one line of that, or everything
 fry hey setup           Choose its voice, how much it asks, its name and its look, and get what it needs to hear`;
@@ -91,6 +95,100 @@ export async function heyServer(token: string, on: { talk(): void; stop(): void;
   return server;
 }
 
+const modelName = () => (language() ? "ggml-base.bin" : "ggml-base.en.bin");
+const spoken = () => Object.keys(LANGUAGES).find((k) => LANGUAGES[k] === language());
+
+/** What it speaks with. */
+function speakerFor(ctx: HeyContext, voice: string | undefined, helper?: HelperApi, log?: (line: string) => void): Speaker {
+  if (ctx.speaker) return ctx.speaker;
+  const pace = ctx.config.pace ? { pace: ctx.config.pace } : {};
+  const found = voice === NEURAL ? findNeural(ctx.dataDir) : undefined;
+  const lang = spoken();
+  const own = systemSpeaker(helper, { ...(voice && voice !== NEURAL ? { voice } : {}), ...(lang ? { language: lang } : {}), ...pace });
+  if (voice === NEURAL && !found) log?.("The natural voice is not installed for this language: `fry hey voice` shows how.");
+  return found ? neuralSpeaker(found, own, { ...pace, ...(log ? { log } : {}) }) : own;
+}
+
+/** `fry hey language es`: from the next start on it hears, asks and answers in Spanish. */
+async function languageCommand(ctx: HeyContext, code: string | undefined): Promise<number> {
+  const { print } = ctx;
+  const all = Object.entries(LANGUAGES);
+  if (!code) {
+    print(`Fry understands ${language()?.name ?? "English"}. Others: ${all.map(([c, l]) => `${c} (${l.own})`).join(", ")}, en.`);
+    return 0;
+  }
+  const key = code.toLowerCase();
+  const found = all.find(([c, l]) => c === key || l.name.toLowerCase() === key || l.own.toLowerCase() === key)?.[0] ?? (key === "en" || key === "english" ? "en" : undefined);
+  if (!found || !ctx.save) {
+    print(`Fry does not know "${code}". It knows ${all.map(([c, l]) => `${c} (${l.name})`).join(", ")} and en.`);
+    return 1;
+  }
+  speakLanguage(found);
+  const { language: _was, voice, ...config } = ctx.config;
+  // A voice speaks one language. The natural one is chosen by it.
+  const chosen = voice === NEURAL && findNeural(ctx.dataDir) ? NEURAL : (await systemVoices(found))[0]?.name;
+  ctx.save({ ...config, ...(found !== "en" ? { language: found } : {}), ...(found === "en" || !chosen ? (voice === NEURAL ? { voice } : {}) : { voice: chosen }) });
+  print(`Fry speaks ${language()?.name ?? "English"} from its next start on: \`fry hey stop\`, then \`fry hey start\`.${found !== "en" && !chosen ? ` This computer has no ${language()!.name} voice yet: add one in the system's settings, or see \`fry hey voice\`.` : ""}${found !== "en" ? " Its name stays \"Hey Fry\". Timers, volume and the like are instant in English only; in other languages the model does them." : ""}`);
+  if (!canHear({ ...ctx, config })) {
+    print("");
+    return parts(ctx);
+  }
+  return 0;
+}
+
+/** `fry hey voice`: how to get the natural voice. Nothing is downloaded by Fry. */
+function voiceParts(ctx: HeyContext): number {
+  const found = findNeural(ctx.dataDir);
+  ctx.print(
+    found
+      ? `The natural voice is here: ${found.voice}. ${ctx.config.voice === NEURAL ? "Fry speaks with it." : "`fry hey setup` chooses it."}`
+      : `Fry can speak with a natural voice made on this computer: Piper, free software (GPL), which needs Python 3 and about 300 MB. Nothing you hear leaves the computer. To get it, run these in order:\n\n${neuralSteps(ctx.dataDir).map((s) => `  ${s}`).join("\n")}\n\nThen \`fry hey setup\` offers it. Other voices to choose from: rhasspy.github.io/piper-samples`,
+  );
+  return found ? 0 : 1;
+}
+
+/** `fry hey speakers`: whether Fry takes its own voice from the loudspeakers for yours, and hears you over it. */
+async function speakerTest(ctx: HeyContext): Promise<number> {
+  const { print } = ctx;
+  const helper = ctx.helper ?? (await startHelper());
+  const speaker = speakerFor(ctx, ctx.config.voice, helper);
+  try {
+    if (!Mouth.fits(helper) || !(await speaker.render?.("Hello."))) {
+      print("With this voice Fry does not listen while it speaks, so it cannot hear itself, and you cannot speak over it. Esc makes it silent. `fry hey voice` shows a voice with which you can.");
+      return 0;
+    }
+    let cut = false;
+    const mouth = new Mouth(helper, () => (cut = true));
+    const say = async (text: string) => {
+      cut = false;
+      const sound = await speaker.render!(text);
+      await mouth.begin(true);
+      mouth.push(sound!);
+      await mouth.end();
+      return cut;
+    };
+    try {
+      await helper.listen({ source: ctx.live?.voice?.source ?? "default" });
+      print("First, say nothing. Fry says three sentences at the loudness you use.");
+      let self = 0;
+      for (const text of ["This is how I sound when I tell you something.", "The meeting is on Thursday at half past three, in the small room upstairs.", "If I hear myself now, I would stop in the middle, and that would be a mistake."]) if (await say(text)) self++;
+      print(self === 0 ? "✓ It did not take its own voice for yours." : `✗ It stopped ${self} of 3 times because it heard itself.`);
+      print("Now speak while it does: say \"stop\" in the middle.");
+      const heard = await say("I am going to talk for a while now, about nothing in particular, so that you have the time to say something. One, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve.");
+      print(heard ? "✓ It heard you, and was silent at once." : "✗ It did not notice you.");
+      if (self > 0) print("Turn the loudspeakers down a little or move the microphone away from them; a headset always works.");
+      else if (!heard) print("Speak louder or closer, or turn the loudspeakers down. The name and Esc work either way.");
+      return self === 0 && heard ? 0 : 1;
+    } finally {
+      mouth.close();
+      await helper.unlisten().catch(() => {});
+    }
+  } finally {
+    if ("stop" in speaker) (speaker as NeuralSpeaker).stop();
+    await helper.stop();
+  }
+}
+
 /** What it hears with: the loaded server when there is one, else what live.voice.stt says. */
 export function ears(live: LiveConfig | undefined, dataDir: string, fallback: () => Transcriber): { transcriber: Transcriber; server?: WhisperServer; standby: boolean } {
   const stt = live?.voice?.stt;
@@ -98,7 +196,7 @@ export function ears(live: LiveConfig | undefined, dataDir: string, fallback: ()
   if (!stt?.baseUrl && (!stt || stt.command)) {
     const { program, model } = findWhisper(stt, dataDir);
     if (program && model) {
-      const server = whisperServer({ program, model, ...(stt?.language ? { language: stt.language } : {}) });
+      const server = whisperServer({ program, model, ...((stt?.language ?? spoken()) ? { language: stt?.language ?? spoken()! } : {}) });
       return { transcriber: server, server, standby: true };
     }
     if (stt?.command?.length) return { transcriber: commandTranscriber(stt.command), standby: true };
@@ -114,8 +212,12 @@ export interface HeyContext {
   notify(title: string, body: string): void;
   /** Speech to text when there is none on this computer; throws to say what is missing. */
   transcriber(): Transcriber;
-  openSession(cwd: string, model?: string, about?: string): Promise<{ session: Session; dispose(): Promise<void> }>;
+  places?: AssistantOptions["places"];
+  openSession(cwd: string, model?: string, about?: string, resume?: { id: string }): Promise<{ session: Session; dispose(): Promise<void> }>;
   jobsToday?(): string[];
+  /** The user's routines and app cards. */
+  routines?: Routines;
+  cardsDir?: string;
   /** The Gemini key, when there is one. */
   geminiKey?(): string | undefined;
   /** Options for the background process, such as --profile. */
@@ -138,6 +240,7 @@ export interface HeyContext {
 export async function heyCommand(args: readonly string[], ctx: HeyContext): Promise<number> {
   const { print } = ctx;
   const [sub, ...rest] = args;
+  speakLanguage(ctx.config.language);
   const running = runningHey(ctx.dataDir);
   if (rest.length === 0 && sub === "help") {
     print(HEY_USAGE);
@@ -145,6 +248,9 @@ export async function heyCommand(args: readonly string[], ctx: HeyContext): Prom
   }
   if (rest.length === 0 && sub === "setup") return ctx.ask ? guided(ctx, ctx.ask) : parts(ctx);
   if (rest.length === 0 && sub === "test") return hearingTest(ctx);
+  if (sub === "language" && rest.length <= 1) return languageCommand(ctx, rest[0]);
+  if (rest.length === 0 && sub === "voice") return voiceParts(ctx);
+  if (rest.length === 0 && sub === "speakers") return speakerTest(ctx);
   if (rest.length === 0 && sub === "learned") {
     const lines = new Learned(learnedFile(ctx.dataDir)).list();
     print(lines.length > 0 ? `${lines.map((l, i) => `${String(i + 1).padStart(3)}  ${l}`).join("\n")}\n\n\`fry hey forget <number>\` forgets one, \`fry hey forget all\` everything. It is all in ${learnedFile(ctx.dataDir)}.` : "It has learned nothing yet.");
@@ -213,8 +319,8 @@ async function choose(ctx: HeyContext, ask: Asker): Promise<AssistantConfig | un
     ask,
     print: ctx.print,
     config: ctx.config,
-    voices: systemVoices,
-    speaker: (voice) => ctx.speaker ?? systemSpeaker(undefined, { ...(voice ? { voice } : {}), ...(ctx.config.pace ? { pace: ctx.config.pace } : {}) }),
+    voices: async () => [...(findNeural(ctx.dataDir) ? [{ name: NEURAL, about: "the most natural, made on this computer" }] : []), ...(await systemVoices(language() ? ctx.config.language : "en"))],
+    speaker: (voice) => speakerFor(ctx, voice),
     ...(ctx.model ? { model: ctx.model } : {}),
     local: canHear(ctx),
     login: ctx.startAtLogin !== undefined,
@@ -245,7 +351,7 @@ async function guided(ctx: HeyContext, ask: Asker): Promise<number> {
     if (!found.model) {
       const yes = await ask.choose("Download the speech model now?", [{ label: "Yes", hint: "148 MB from huggingface.co, once", value: true }, { label: "No", value: false }]);
       if (yes === undefined) return left(print);
-      const problem = yes ? await downloadModel(join(ctx.dataDir, "whisper", "ggml-base.en.bin")) : undefined;
+      const problem = yes ? await downloadModel(join(ctx.dataDir, "whisper", modelName())) : undefined;
       if (problem) print(problem);
     }
     if (!canHear(ctx)) {
@@ -322,6 +428,8 @@ async function run(ctx: HeyContext): Promise<number> {
   const helper = ctx.helper ?? (await startHelper({ onBuild: () => print("Building Fry's driver for this computer (once)…") }));
   const key = ctx.config.engine === "gemini" ? ctx.geminiKey?.() : undefined;
   if (ctx.config.engine === "gemini") print(key ? "After its name, Gemini Live hears you: what you say then goes to Google." : "Gemini Live is chosen, but there is no key for it. `fry auth set gemini` takes one, free at aistudio.google.com/apikey. Until then it understands you on this computer.");
+  const mouth = speakerFor(ctx, ctx.config.voice, helper, log);
+  if ("start" in mouth) void (mouth as NeuralSpeaker).start().catch(() => {});
   let assistant: Assistant | undefined;
   let door: Server | undefined;
   try {
@@ -334,12 +442,15 @@ async function run(ctx: HeyContext): Promise<number> {
       cwd: work,
       helper,
       transcriber: heard.transcriber,
-      speaker: ctx.speaker ?? systemSpeaker(helper, { ...(ctx.config.voice ? { voice: ctx.config.voice } : {}), ...(ctx.config.pace ? { pace: ctx.config.pace } : {}) }),
+      speaker: mouth,
       system: ctx.system ?? systemControl(),
       standby,
-      openSession: (about) => ctx.openSession(work, ctx.config.model, about),
+      openSession: (about, resume) => ctx.openSession(resume?.cwd ?? work, ctx.config.model, about, resume),
+      ...(ctx.places ? { places: ctx.places } : {}),
       learnedFile: learnedFile(ctx.dataDir),
       apps: () => installedApps(),
+      ...(ctx.routines ? { routines: ctx.routines } : {}),
+      ...(ctx.cardsDir ? { cardsDir: ctx.cardsDir } : {}),
       ...(key ? { gemini: { key } } : {}),
       notify: ctx.notify,
       log,
@@ -375,6 +486,7 @@ async function run(ctx: HeyContext): Promise<number> {
     door?.close();
     if (assistant) await assistant.close();
     else await helper.stop();
+    if ("stop" in mouth) (mouth as NeuralSpeaker).stop();
     heard.server?.stop();
   }
 }
@@ -459,9 +571,10 @@ function parts(ctx: HeyContext): number {
     } else lines.push("  your distribution's whisper.cpp package (Ubuntu and Debian: sudo apt install whisper.cpp)");
   }
   if (!model) {
-    const file = join(folder, "ggml-base.en.bin");
-    lines.push("", "Download its English model (148 MB; ggml-base.bin knows other languages):");
-    lines.push(process.platform === "win32" ? `  curl.exe -L --create-dirs -o "${file}" ${MODEL_URL}` : `  curl -L --create-dirs -o "${file}" ${MODEL_URL}`);
+    const file = join(folder, modelName());
+    const url = language() ? MODEL_URL_ALL : MODEL_URL;
+    lines.push("", `Download its ${language() ? `model that knows ${language()!.name}` : "English model"} (148 MB):`);
+    lines.push(process.platform === "win32" ? `  curl.exe -L --create-dirs -o "${file}" ${url}` : `  curl -L --create-dirs -o "${file}" ${url}`);
   }
   if (program && model) lines.push("", existsSync(infoFile(ctx.dataDir)) ? "Ready." : "Ready: `fry hey` starts it.");
   ctx.print(lines.join("\n"));

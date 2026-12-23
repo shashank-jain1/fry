@@ -27,7 +27,7 @@ import {
   helperTime,
   helpersCommand,
 } from "@fry/core";
-import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, launchable, type MemoryStore, providerRecipe, shellText, workText } from "@fry/core";
+import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, launchable, type MemoryStore, providerRecipe, shellText, changeCommand, workText } from "@fry/core";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { CONTEXT_COMMANDS, runContextCommand } from "./context-commands.js";
@@ -101,6 +101,12 @@ export interface LiveControl {
   switched(previous: Session, session: Session): void;
   /** /voice with what followed it: on, off, talk, status, wake, open (§14.3). */
   voice?(arg: string, session: Session): Promise<{ level: "info" | "success" | "warning"; text: string }>;
+  /** /routine with what followed it (Phase 15 §7). */
+  routine?(arg: string, session: Session): Promise<{ level: "info" | "success" | "warning"; text: string }>;
+  /** /watch with what followed it (Phase 15 §7). */
+  watch?(arg: string, session: Session): Promise<{ level: "info" | "success" | "warning"; text: string }>;
+  /** /try with what followed it (Phase 16 §1 B). */
+  try?(arg: string, session: Session): Promise<{ level: "info" | "success" | "warning"; text: string }>;
   close(): Promise<void>;
 }
 
@@ -115,6 +121,17 @@ export interface ChatAppOptions {
   newSession: (model: ModelInfo) => Session;
   /** Open an existing session, for /sessions. */
   openSession: (id: string, model: ModelInfo) => Session;
+  /** Move the session between the terminal, the phone, the browser and the voice. */
+  places?: {
+    /** Send it to the phone. What comes back is why not. */
+    phone(session: Session): string | undefined;
+    /** The session open elsewhere, let go of there; `atWork` holds what to say to it when it was interrupted. */
+    here(current: string): Promise<{ id: string; title?: string; goOn?: string }>;
+  };
+  /** The last night shift's report, and the answers to it. */
+  night?(arg: string): Promise<string>;
+  /** Offline mode: whether it is on, and what is used here. */
+  offline?: { on: boolean; report(model: ModelInfo): string };
   /** Shown under the banner, e.g. "no API key found: using the demo model". */
   notice?: string;
   /**
@@ -501,6 +518,13 @@ export class ChatApp {
     return new TranscriptBuilder(this.theme, this.transcript, { showThinking: () => this.showThinking });
   }
 
+  /** Another place took the session: it is closed there and then, and a new one is on the screen. */
+  letGo(to: string): void {
+    this.session.close();
+    this.attach(this.opts.newSession(this.session.model));
+    this.notice("info", `It goes on in ${to} now. This is a new session; /here brings the other one back.`);
+  }
+
   private attach(session: Session): void {
     this.unsubscribe?.();
     // Browsers on /remote follow the terminal to its new session.
@@ -722,6 +746,7 @@ export class ChatApp {
       cost: stats.total.cost,
       session: shortId(this.session.id),
       ...(this.opts.remote?.running() ? { remote: remoteText(this.opts.remote.viewers()) } : {}),
+      ...(this.opts.offline?.on ? { offline: true } : {}),
       ...(this.opts.live?.status() ? { live: this.opts.live.status()! } : {}),
     });
     // Throttled: the command runs at most every 300 ms however often this is called.
@@ -1246,12 +1271,34 @@ export class ChatApp {
         this.session.close();
         this.attach(this.opts.newSession(this.session.model));
         return this.notice("success", "New session started.");
-      case "change": {
-        const last = this.session.assumptions.at(-1);
-        if (!last) return this.notice("info", "Fry has assumed nothing in this turn that you could change. Just say what you want.");
-        if (!arg) return this.notice("info", `Fry assumes: ${last.assumed}. To change it: /change <what you want instead>`);
-        this.session.object(last.id, arg);
+      case "phone": {
+        const problem = this.opts.places ? this.opts.places.phone(this.session) : "There is no phone to send it to here.";
+        return this.notice(problem ? "warning" : "info", problem ?? "Sending it to your phone …");
+      }
+      case "here": {
+        if (!this.opts.places) return this.notice("warning", "Sessions cannot be moved here.");
+        if (this.session.busy) return this.notice("warning", "Wait for the current reply, or press esc first.");
+        let next: Session;
+        let moved: { id: string; title?: string; goOn?: string };
+        try {
+          moved = await this.opts.places.here(this.session.id);
+          next = this.opts.openSession(moved.id, this.session.model);
+        } catch (error) {
+          return this.notice("warning", error instanceof Error ? error.message : String(error));
+        }
+        this.session.close();
+        this.attach(next);
+        this.notice("success", `“${moved.title ?? "The session"}” is here now.`);
+        if (moved.goOn) this.submit(moved.goOn);
         return;
+      }
+      case "night":
+        return this.notice("info", (await this.opts.night?.(arg)) ?? "Night shifts are not available here.");
+      case "offline":
+        return this.notice("info", this.opts.offline?.report(this.session.model) ?? "Start Fry with --offline to keep everything on this computer.");
+      case "change": {
+        const said = changeCommand(this.session, arg);
+        return said ? this.notice("info", said) : undefined;
       }
       case "status":
         return this.notice("info", workText(this.session));
@@ -1280,7 +1327,16 @@ export class ChatApp {
       case "usage":
         return this.notice("info", this.usageText());
       case "receipt":
-        return this.notice("info", this.session.receipt());
+        return this.notice("info", this.session.receipt(arg));
+      case "taste": {
+        const { session } = this;
+        if (!arg) this.notice("info", "Looking at your corrections …");
+        void session.tasteCommand(arg).then(
+          (text) => session === this.session && this.notice("info", text),
+          (error: unknown) => this.notice("warning", error instanceof Error ? error.message : String(error)),
+        );
+        return;
+      }
       case "project": {
         const { level, text } = this.session.projectCommands(arg);
         return this.notice(level, text);
@@ -1344,9 +1400,14 @@ export class ChatApp {
           (error: unknown) => this.notice("warning", error instanceof Error ? error.message : String(error)),
         );
       }
+      case "routine":
+      case "watch":
+      case "try":
       case "live": {
-        if (!this.opts.live) return this.notice("info", "Live control is not available here. Run `fry live --apps <apps>` in a terminal.");
-        return void this.opts.live.command(arg, this.session).then(
+        const live = this.opts.live;
+        const run = name === "live" ? live?.command : name === "try" ? live?.try : name === "watch" ? live?.watch : live?.routine;
+        if (!live || !run) return this.notice("info", "Live control is not available here. Run `fry live --apps <apps>` in a terminal.");
+        return void run.call(live, arg, this.session).then(
           (out) => {
             this.notice(out.level, out.text);
             this.refreshStatus();

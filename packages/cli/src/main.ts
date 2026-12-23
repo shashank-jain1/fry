@@ -14,6 +14,8 @@ import {
   exportJsonl,
   exportTrajectory,
   exportMarkdown,
+  receiptMarkdown,
+  receiptOf,
   FRY_VERSION,
   fryPaths,
   listProfiles,
@@ -54,7 +56,7 @@ import { checkpointStoreDir, type EvalFlags, evalCommand } from "./eval-command.
 import { type DoctorContext, formatChecks, runDoctor } from "./doctor.js";
 import { updateCommand, updateNotice } from "./update.js";
 import { AccessStore } from "./gateway/access.js";
-import { gatewayCommand, gatewayStatus, telegramToken } from "./gateway/command.js";
+import { gatewayCommand, gatewayStatus, telegramToken, sendToPhone } from "./gateway/command.js";
 import { Gateway } from "./gateway/core.js";
 import { TelegramAdapter, telegramGetMe } from "./gateway/telegram.js";
 import type { GatewayConfig } from "./gateway/core.js";
@@ -64,6 +66,10 @@ import { DELEGATE_OPTIONS, DELEGATE_USAGE, delegateCommand, delegateLauncher } f
 import { buildProvider, modelsCommand } from "./models.js";
 import { runMcpServer } from "./mcp-server.js";
 import { createWorkerHost, type WorkerHost } from "./worker.js";
+import { keepAwake, lastNight, nightAnswer, nightCommand } from "./night.js";
+import { goOnText, lastElsewhere, PLACE_NAMES, settle, takeOver, watchWanted } from "./handover.js";
+import { goOffline, isOffline, offlineReport } from "./offline.js";
+import { findWhisper, staysLocal } from "./assistant/whisper.js";
 import { loadConfig, updateUserConfig, withProjectSettings } from "./config.js";
 import { extensionsReport, loadExtensions, projectRoot, secretFiles, webTools } from "./extensions.js";
 import { mcpCommand, McpLogins } from "./mcp-logins.js";
@@ -77,7 +83,9 @@ import { heyCommand } from "./assistant/command.js";
 import { terminalAsker } from "./assistant/setup.js";
 import { shortcutsCommand, thisComputer } from "./assistant/shortcuts.js";
 import { liveControl, liveWorkflowHost } from "./live-command.js";
-import { forgetLive, formatLiveStats, installOverlay, liveStats, removeOverlay, windowsHelper } from "@fry/live";
+import { routineFiles, routinesIn } from "./routine-command.js";
+import { routineHost, routineProblem, routineRunner } from "./routine-run.js";
+import { clearLiveLog, forgetLive, formatLiveStats, installOverlay, liveLog, liveStats, removeOverlay, windowsHelper } from "@fry/live";
 
 const USAGE = `fry ${FRY_VERSION} — coding agent and personal assistant
 
@@ -93,7 +101,8 @@ Usage
   fry gateway               Run Fry for chat (Telegram), scheduled jobs and webhooks; \`fry gateway help\` for setup and pairing
   fry cron add "<when>" "<prompt>"   Schedule a prompt ("every weekday at 9am"); \`fry cron help\` for more
   fry replay [id]           Print a session transcript from the log (default: most recent)
-  fry export [id]           Write a session as Markdown (--format json for raw events, trajectory for steps, -o file)
+  fry export [id]           Write a session as Markdown (--format json for raw events, trajectory for steps, -o file;
+                            --receipt: what changed and how it was checked, for a pull request)
   fry eval run|report|replay|tasks   Run the task set, compare agents, replay a session (fry eval for help)
   fry doctor                What works, what does not, and how to fix it (--json)
   fry update [check|rollback]   Update Fry; check only looks, rollback goes back a version
@@ -113,6 +122,8 @@ Usage
                             --voice to talk to it: see /voice)
   fry hey                   Voice assistant: say "Hey Fry" and it does it (\`fry hey help\` for start, talk, stop, setup)
   fry shortcuts install     Add Fry and Hey Fry to this computer's apps, with a hotkey (--login: start with the computer; status, remove)
+  fry live log [clear]      What Fry did on the screen in the last 30 days
+  fry routine [show|ok|remove <name>]   Things Fry does the same way each time, without a model
   fry live stats [session]  How live control went: batches, actions a minute, gates, takeovers (--all)
   fry acp                   Run Fry as an ACP agent on stdio, for Zed, JetBrains or another manager
   fry mcp [--mode plan]     Run Fry as an MCP server on stdio (fry_run, fry_sessions, fry_workflow)
@@ -121,6 +132,9 @@ Usage
   fry untrust [path]        Stop trusting a folder
   fry trust list            List trusted folders
   fry extensions            List skills, commands, agents, hooks and MCP servers for this folder
+  fry here                  Go on here with the session that is open on your phone, in the browser or by voice
+  fry night <list> --budget <usd>   Work through a list of tasks, each in its own copy; \`fry night\` is the report
+  fry offline               What leaves this computer (with --offline: nothing, and what is used instead)
   fry workflow list         List workflows (project, user and built-in)
   fry workflow run <name> [key=value …]   Run a workflow; steps print as they finish
   fry workflow resume <run> Continue a stopped run without repeating finished steps
@@ -131,6 +145,7 @@ Options
   -e, --effort <level>      Reasoning effort: off, low, medium, high, max
       --mode <mode>         Permissions: ask (default), auto-edit, auto, full, plan
       --unrestricted        No questions and no limits, for this session only: no sandbox, rules or gates
+      --offline             Nothing leaves this computer: only models, speech and search that run here
       --exec <where>        Run shell commands locally (default), in docker, or on ssh:<host>
       --json                With -p, print events as JSON lines
       --inline              Draw below the prompt in the normal screen instead of using the whole terminal
@@ -143,7 +158,7 @@ OPENROUTER_API_KEY) or from \`fry auth set\`. With no key, Fry uses an offline d
 With -p, calls that would need approval are refused unless --mode or a rule allows them.`;
 
 /** Commands that work for someone or something else than the person typing, or choose the mode themselves. */
-const OWN_MODE_COMMANDS = new Set(["acp", "mcp", "serve", "gui", "hey", "shortcuts", "gateway", "cron", "workflow", "workflows", "eval", "replay", "delegate"]);
+const OWN_MODE_COMMANDS = new Set(["acp", "mcp", "serve", "gui", "hey", "shortcuts", "gateway", "cron", "workflow", "workflows", "eval", "replay", "delegate", "night"]);
 const EFFORTS = new Set(["off", "low", "medium", "high", "max"]);
 
 async function main(): Promise<number> {
@@ -165,6 +180,7 @@ async function main(): Promise<number> {
       ...DELEGATE_OPTIONS,
       all: { type: "boolean" },
       format: { type: "string" },
+      receipt: { type: "boolean" },
       output: { type: "string", short: "o" },
       input: { type: "string", short: "i", multiple: true },
       profile: { type: "string", short: "P" },
@@ -173,6 +189,7 @@ async function main(): Promise<number> {
       cwd: { type: "string" },
       budget: { type: "string" },
       workflow: { type: "string" },
+      routine: { type: "string" },
       loud: { type: "boolean" },
       "print-service": { type: "boolean" },
       tasks: { type: "string" },
@@ -194,6 +211,9 @@ async function main(): Promise<number> {
       "install-overlay": { type: "boolean" },
       "remove-overlay": { type: "boolean" },
       in: { type: "string" },
+      offline: { type: "boolean" },
+      hours: { type: "string" },
+      "at-once": { type: "string" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -210,8 +230,39 @@ async function main(): Promise<number> {
   }
   // Child processes (agents, workers, the gateway's runs) stay in the same profile.
   if (paths.profile) process.env.FRY_PROFILE = paths.profile;
+  if (positionals[0] === "here" && positionals.length === 1) {
+    // Before anything is read: the session's folder decides about the settings, too.
+    const log = new EventLog(paths.db);
+    try {
+      const row = lastElsewhere(log, paths.data);
+      if (!row) return fail("There is no session to bring here.");
+      process.stderr.write(`fry: “${row.title ?? shortId(row.id)}” in ${row.cwd}\n`);
+      const atWork = await takeOver(log, paths.data, row.id, "terminal");
+      process.chdir(row.cwd);
+      values.resume = row.id;
+      positionals.splice(0, 1, ...(atWork ? [goOnText("terminal")] : []));
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    } finally {
+      log.close();
+    }
+  }
   const cwd = process.cwd();
   const [command, ...rest] = positionals;
+  if (values.offline || process.env.FRY_OFFLINE === "1") goOffline();
+  else {
+    // The setting counts for every command, also those that need no other one.
+    try {
+      loadConfig(paths.config);
+    } catch {
+      // Said where the settings are used.
+    }
+  }
+  if (isOffline()) {
+    if (command === "update" || command === "gateway" || command === "agents") return fail(`\`fry ${command}\` needs the internet, and Fry is in offline mode.`);
+    if (values.unrestricted) return fail("Use either --offline or --unrestricted: without limits, nothing keeps a command off the internet.");
+    if (values.exec?.startsWith("ssh")) return fail("Offline mode runs commands on this computer only.");
+  }
   if (command === "update") {
     try {
       if (rest[0] && rest[0] !== "check" && rest[0] !== "rollback") return fail("Usage: fry update [check | rollback]");
@@ -268,6 +319,14 @@ async function main(): Promise<number> {
   }
   if (command === "agents") return await agentsCommand(rest, { config, dataDir: paths.data, print: (l) => void print(l), style: new Theme() });
   if (command === "shortcuts") return shortcutsCommand([...rest, ...(values.login ? ["--login"] : [])], thisComputer((l) => void print(l), process.platform === "win32" ? await windowsHelper({ onBuild: () => print("Building Fry's driver for this computer (once)…") }) : undefined));
+  if (command === "live" && rest[0] === "log" && rest.length <= 2) {
+    if (rest[1] === "clear") return print(`Deleted ${clearLiveLog(paths.data)} day(s) of what was done on the screen.`);
+    return print(liveLog(paths.data, 200));
+  }
+  if (command === "routine" || command === "routines") {
+    const out = await routineFiles(routinesIn(paths), rest.join(" "), process.stdin.isTTY ? (question, text) => (print(text), askYesNo(question)) : undefined);
+    return out ? (out.level === "warning" ? fail(out.text) : print(out.text)) : fail("Usage: fry routine [list | show <name> | ok <name> | remove <name>]. Fry does them in a chat with /live on (/routine <name>), or when you say them to Hey Fry.");
+  }
   if (command === "live" && values.forget && process.platform === "darwin") return print("macOS keeps this permission itself: turn your terminal off in System Settings › Privacy & Security › Accessibility.");
   if (command === "live" && values.forget) {
     return print(forgetLive(paths.data) ? "Forgot the desktop's permission: the next live session asks again." : "There was no saved permission to forget.");
@@ -306,7 +365,7 @@ async function main(): Promise<number> {
       });
     }
     if (command === "replay") return replay(log, cwd, rest[0]);
-    if (command === "export") return exportSession(log, cwd, rest[0], values.format, values.output);
+    if (command === "export") return exportSession(log, cwd, rest[0], values.receipt ? "receipt" : values.format, values.output);
     if (command === "eval") {
       const flags: EvalFlags = {
         ...(values.tasks ? { tasks: values.tasks } : {}),
@@ -348,7 +407,12 @@ async function main(): Promise<number> {
     const remembered = readState(statePath).lastModel;
     // fry live runs on the driver role when the routing file sets one (Phase 8 §12).
     const liveDriver = command === "live" && !values.model && config.roles?.driver ? "role:driver" : undefined;
-    const chosen = await chooseModel(provider, values.model ?? liveDriver ?? config.model, remembered);
+    const chosen = built.here ? await chooseHere(provider, built.here, values.model, [liveDriver, config.model, remembered]) : await chooseModel(provider, values.model ?? liveDriver ?? config.model, remembered);
+    const offline = {
+      on: isOffline(),
+      report: (m?: ModelInfo) => offlineReport({ ...(m && m.provider !== "demo" ? { model: modelRef(m), ...(built.here?.[m.provider] ? { at: built.here[m.provider]! } : {}) } : {}), config, speech: Boolean(findWhisper(config.live?.voice?.stt, paths.data).program && findWhisper(config.live?.voice?.stt, paths.data).model) || staysLocal(config.live?.voice?.stt) }),
+    };
+    if (command === "offline") return print(offline.report(chosen.model));
     const { model } = chosen;
     const doctorContext = (): DoctorContext => ({
       configDir: paths.config,
@@ -376,7 +440,7 @@ async function main(): Promise<number> {
     }
     if (!model) return fail(chosen.notice ?? "No model available.");
 
-    if (command === "gateway" || command === "cron") {
+    if (command === "gateway" || command === "cron" || command === "night") {
       for (const n of built.notices) process.stderr.write(`fry: ${n}\n`);
       const jobs = new JobStore(paths.data);
       let host: WorkerHost | undefined;
@@ -396,6 +460,11 @@ async function main(): Promise<number> {
       ...(built.roles.reviewer ? { reviewerModel: built.roles.reviewer } : {}),
         }));
       const gatewayConfig = config.gateway ?? {};
+      const routines = routinesIn(paths);
+      const doesRoutines = {
+        routine: routineRunner({ dataDir: paths.data, routines, cardsDir: join(paths.config, "cards"), ...(config.live ? { config: config.live } : {}), notice: (t) => void process.stderr.write(`fry: ${t}\n`) }),
+        routineProblem: (name: string, values: Record<string, string>) => routineProblem(routines, name, values),
+      };
       const notifier = desktopNotifier((s) => void process.stderr.write(s));
       const access = new AccessStore(paths.data);
       if (command === "gateway") {
@@ -408,11 +477,37 @@ async function main(): Promise<number> {
           print: (l) => void print(l),
           ...(process.stdin.isTTY ? { readSecret } : {}),
           host: makeHost,
+          log,
           ...(values.model || config.gateway?.model || remembered ? { defaultModel: values.model ?? config.gateway?.model ?? remembered } : {}),
           isTrusted: (p) => trust.isTrusted(p),
           memory: (dir) => new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd: dir }),
           notify: notifier,
-          live: (notice) => liveControl({ dataDir: paths.data, ...(config.live ? { config: config.live } : {}), notice }),
+          ...doesRoutines,
+          live: (notice) => liveControl({ dataDir: paths.data, routines: routinesIn(paths), cardsDir: join(paths.config, "cards"), ...(config.live ? { config: config.live } : {}), notice }),
+        });
+      }
+      if (command === "night") {
+        const stop = new AbortController();
+        const onStop = () => stop.abort();
+        process.once("SIGINT", onStop);
+        process.once("SIGTERM", onStop);
+        return await nightCommand(rest, {
+          dataDir: paths.data,
+          cwd,
+          host: makeHost,
+          print: (l) => void print(l),
+          options: {
+            ...(values.budget ? { budget: values.budget } : {}),
+            ...(values.hours ? { hours: values.hours } : {}),
+            ...(values["at-once"] ? { atOnce: values["at-once"] } : {}),
+            ...(values.check ? { check: values.check } : {}),
+            ...(values.mode ? { mode: values.mode as PermissionMode } : {}),
+            ...(values.model ? { model: values.model } : {}),
+          },
+          ...(config.checks ? { checks: config.checks } : {}),
+          notify: notifier,
+          awake: keepAwake,
+          signal: stop.signal,
         });
       }
       const running = gatewayStatus(paths.data) !== undefined;
@@ -427,6 +522,7 @@ async function main(): Promise<number> {
           ...(values.mode ? { mode: values.mode } : {}),
           ...(values.budget ? { budget: values.budget } : {}),
           ...(values.workflow ? { workflow: values.workflow } : {}),
+          ...(values.routine ? { routine: values.routine } : {}),
           ...(values.loud ? { loud: true } : {}),
           ...(values.input ? { input: values.input } : {}),
         },
@@ -436,11 +532,12 @@ async function main(): Promise<number> {
           print: (l) => void print(l),
           ...(owner ? { ownerChat: owner } : {}),
           gatewayRunning: running,
+          routineProblem: doesRoutines.routineProblem,
           runNow: async (job) => {
             // Chat delivery needs the bot; without a token the result is shown here.
             const token = telegramToken(auth);
             const adapters = token && job.deliver !== "local" ? [new TelegramAdapter({ token, ...(gatewayConfig.telegramApiBase ? { apiBase: gatewayConfig.telegramApiBase } : {}) })] : [];
-            const gateway = new Gateway({ adapters, access, host: makeHost(), jobs, dataDir: paths.data, config: gatewayConfig, notify: notifier, log: (l) => void process.stderr.write(`${l}\n`) });
+            const gateway = new Gateway({ adapters, access, host: makeHost(), jobs, dataDir: paths.data, config: gatewayConfig, notify: notifier, ...doesRoutines, log: (l) => void process.stderr.write(`${l}\n`) });
             const outcome = await gateway.run(Gateway.jobTask(job, Date.now()));
             jobs.finish(job.id, { at: Date.now(), status: outcome.status, ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}), cost: outcome.cost }, Date.now());
             return outcome;
@@ -468,15 +565,28 @@ async function main(): Promise<number> {
       const assistantModel = values.model ?? config.assistant?.model;
       return await heyCommand(rest, {
         dataDir: paths.data,
+        routines: routinesIn(paths),
+        cardsDir: join(paths.config, "cards"),
         config: config.assistant ?? {},
         ...(config.live ? { live: config.live } : {}),
         print: (l) => void print(l),
         notify: desktopNotifier(() => {}),
         transcriber: () => voiceTranscriber(config.live?.voice?.stt, (p) => process.env[KEY_PROVIDERS[p] ?? ""] || auth.get(p)),
         geminiKey: () => process.env.GEMINI_API_KEY || auth.get("google"),
-        openSession: (dir, own, about) => {
+        places: {
+          phone: (id) => sendToPhone(paths.data, id),
+          here: async (id) => {
+            const row = lastElsewhere(log, paths.data, id);
+            if (!row) throw new Error("There is nothing open anywhere else.");
+            const atWork = await takeOver(log, paths.data, row.id, "voice");
+            return { id: row.id, cwd: row.cwd, atWork, ...(row.title ? { title: row.title } : {}) };
+          },
+          watch: (open, letGo) => watchWanted(paths.data, open, letGo),
+        },
+        openSession: (dir, own, about, resume) => {
           const use = values.model ?? own ?? assistantModel;
-          return host.open({ cwd: dir, mode: "ask", questions: true, systemPromptAppend: [PERSONA, about].filter(Boolean).join("\n\n"), ...(use ? { model: use } : {}) });
+          const services = { jobs: { store: jobs, routineProblem: (name: string, values: Record<string, string>) => routineProblem(routinesIn(paths), name, values), defaults: { deliver: new AccessStore(paths.data).ownerChat() ?? ("local" as const), cwd: dir, createdBy: "gui" as const }, running: gatewayStatus(paths.data) !== undefined } };
+          return host.open({ cwd: dir, mode: "ask", questions: true, services, systemPromptAppend: [PERSONA, about].filter(Boolean).join("\n\n"), ...(use ? { model: use } : {}), ...(resume ? { resumeId: resume.id } : {}) });
         },
         ...(process.stdin.isTTY && process.stdout.isTTY ? { ask: terminalAsker() } : {}),
         save: (assistant) => void updateUserConfig(paths.config, { assistant }),
@@ -537,6 +647,7 @@ async function main(): Promise<number> {
       const access = new AccessStore(paths.data);
       const host = createServeHost({
         worker,
+        routineProblem: (name, values) => routineProblem(routinesIn(paths), name, values),
         log,
         provider,
         version: FRY_VERSION,
@@ -558,8 +669,11 @@ async function main(): Promise<number> {
           if (!ref.startsWith("demo")) writeState(statePath, { ...readState(statePath), lastModel: ref });
         },
         ownerChat: () => access.ownerChat(),
+        offlineReport: (s) => offline.report(s.model),
         live: liveControl({
           dataDir: paths.data,
+          routines: routinesIn(paths),
+          cardsDir: join(paths.config, "cards"),
           ...(config.live ? { config: config.live } : {}),
           notice: (t) => void process.stderr.write(`fry: ${t}\n`),
           transcriber: () => voiceTranscriber(config.live?.voice?.stt, (p) => process.env[KEY_PROVIDERS[p] ?? ""] || auth.get(p)),
@@ -631,6 +745,7 @@ async function main(): Promise<number> {
       services: {
         jobs: {
           store: new JobStore(paths.data),
+          routineProblem: (name, values) => routineProblem(routinesIn(paths), name, values),
           defaults: { deliver: new AccessStore(paths.data).ownerChat() ?? "local", cwd, createdBy: "tui" },
           running: gatewayStatus(paths.data) !== undefined,
         },
@@ -638,11 +753,12 @@ async function main(): Promise<number> {
       agents,
       helpers: { ...config.helpers, dataDir: paths.data, ...(config.checks ? { checks: config.checks } : {}) },
       ...(ext.hooks ? { hooks: ext.hooks } : {}),
-      ...qualityOptions(quality, { dataDir: paths.data, cwd }),
+      ...qualityOptions(quality, { dataDir: paths.data, cwd, ...(config.taste === false ? { taste: false } : {}) }),
     };
     ext.mcp?.start();
     const wfContext: WorkflowContext = { base, cwd, configDir: paths.config, trusted, agents, dataDir: paths.data, agentBackends: agentHost, resolveModel: built.resolve };
     if (command === "workflow" || command === "workflows") {
+      wfContext.live = routineHost(routineRunner({ dataDir: paths.data, routines: routinesIn(paths), cardsDir: join(paths.config, "cards"), ...(config.live ? { config: config.live } : {}) }));
       return await workflowCommand(wfContext, model, mode ?? "ask", rest, values.input ?? [], print);
     }
     if (command === "delegate") {
@@ -700,6 +816,8 @@ async function main(): Promise<number> {
     let liveHeard: (text: string) => void = (text) => void process.stderr.write(`fry: heard "${text}"\n`);
     const live = liveControl({
       dataDir: paths.data,
+      routines: routinesIn(paths),
+      cardsDir: join(paths.config, "cards"),
       ...(config.live ? { config: config.live } : {}),
       ...(values["test-session"] ? { testSession: true } : {}),
       notice: (t) => liveNotice(t),
@@ -709,7 +827,7 @@ async function main(): Promise<number> {
       },
     });
     // Workflow steps with `live:` borrow this terminal's live control (Phase 8 §14.5).
-    wfContext.live = liveWorkflowHost(live);
+    wfContext.live = liveWorkflowHost(live, routineRunner({ dataDir: paths.data, routines: routinesIn(paths), cardsDir: join(paths.config, "cards"), ...(config.live ? { config: config.live } : {}) }));
     let liveStarted: string | undefined;
     if (isLive) {
       if (!values.apps && !config.live?.apps) return fail(`Name the apps Fry may use: fry live --apps ${process.platform === "darwin" ? "safari,notes" : "firefox,files"} (or --apps all).`);
@@ -759,6 +877,8 @@ async function main(): Promise<number> {
         onModelChange: (ref) => {
           if (!ref.startsWith("demo")) writeState(statePath, { ...readState(statePath), lastModel: ref });
         },
+        offlineReport: (s) => offline.report(s.model),
+        dataDir: paths.data,
         memory: () => memoryStore,
       },
       () => current ?? session,
@@ -780,6 +900,18 @@ async function main(): Promise<number> {
       workflows,
       delegate,
       remote,
+      offline,
+      places: {
+        phone: (s) => sendToPhone(paths.data, s.id),
+        here: async (id) => {
+          const row = lastElsewhere(log, paths.data, id);
+          if (!row) throw new Error("There is no session in another place.");
+          if (row.cwd !== cwd) throw new Error(`That session is in ${row.cwd}. Start Fry there: \`fry here\` does it for you, in any folder.`);
+          const atWork = await takeOver(log, paths.data, row.id, "terminal");
+          return { id: row.id, ...(row.title ? { title: row.title } : {}), ...(atWork ? { goOn: goOnText("terminal") } : {}) };
+        },
+      },
+      night: (arg) => nightAnswer(paths.data, arg, lastNight(paths.data, cwd) ? cwd : undefined),
       live,
       agentsReport: () => agentsReportText(agentHost.list()),
       agents: () => agentHost.list(),
@@ -825,6 +957,14 @@ async function main(): Promise<number> {
     liveNotice = (text) => app.showNotice("warning", text);
     liveHeard = (text) => app.showNotice("info", `🎙 ${text}`);
     if (liveStarted) app.showNotice("success", liveStarted);
+    watchWanted(
+      paths.data,
+      () => (current ? [current] : [session]),
+      async (s, by) => {
+        await settle(s);
+        app.letGo(PLACE_NAMES[by]);
+      },
+    );
     const done = app.run();
     if (config.updates?.check) {
       void updateNotice(FRY_VERSION, { ...(readState(statePath).lastUpdateCheck ? { lastCheck: readState(statePath).lastUpdateCheck! } : {}) }).then(({ checked, notice }) => {
@@ -887,6 +1027,19 @@ async function gettingStarted(provider: ModelProvider, agents: readonly { id: st
 function listText(items: readonly string[]): string {
   if (items.length <= 1) return items.join("");
   return `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+}
+
+/** Offline: the model that is asked for or was used last when it runs here, else the first that does. */
+async function chooseHere(provider: ModelProvider, here: Record<string, string>, wanted: string | undefined, others: readonly (string | undefined)[]): Promise<{ model?: ModelInfo; notice?: string }> {
+  if (wanted) return provider.resolveModel(wanted) ? { model: provider.resolveModel(wanted)! } : { notice: `"${wanted}" does not run on this computer, and Fry is in offline mode. Here: ${provider.listModels().filter((m) => here[m.provider]).map(modelRef).join(", ") || "none yet"}.` };
+  const usual = others.find((o) => o !== undefined);
+  for (const ref of others) {
+    const model = ref ? provider.resolveModel(ref) : undefined;
+    if (model && model.provider !== "demo") return { model, ...(ref !== usual ? { notice: `${usual} is not on this computer: using ${modelRef(model)}.` } : {}) };
+  }
+  const first = provider.listModels().find((m) => here[m.provider]);
+  if (first) return { model: first, ...(usual ? { notice: `${usual} is not on this computer: using ${modelRef(first)}.` } : {}) };
+  return { model: provider.resolveModel("demo")!, notice: "No model runs on this computer yet. Install Ollama (ollama.com), get a model with `ollama pull qwen3`, and start Fry again." };
 }
 
 async function chooseModel(provider: ModelProvider, wanted: string | undefined, remembered?: string): Promise<{ model?: ModelInfo; notice?: string }> {
@@ -1018,9 +1171,9 @@ function replay(log: EventLog, cwd: string, id: string | undefined): number {
 function exportSession(log: EventLog, cwd: string, id: string | undefined, format: string | undefined, output: string | undefined): number {
   const row = id ? log.findSession(id) : log.listSessions({ cwd, limit: 1 })[0];
   if (!row) return fail(id ? `No session matches "${id}".` : "No sessions in this directory yet.");
-  if (format && format !== "md" && format !== "json" && format !== "trajectory") return fail("--format must be md, json or trajectory.");
+  if (format && !["md", "json", "trajectory", "receipt"].includes(format)) return fail("--format must be md, json, trajectory or receipt.");
   const events = log.events(row.id);
-  const text = format === "json" ? exportJsonl(events) : format === "trajectory" ? `${JSON.stringify(exportTrajectory(row, events), null, 2)}\n` : exportMarkdown(row, events);
+  const text = format === "json" ? exportJsonl(events) : format === "receipt" ? receiptMarkdown(receiptOf(events, { all: true })) : format === "trajectory" ? `${JSON.stringify(exportTrajectory(row, events), null, 2)}\n` : exportMarkdown(row, events);
   if (!output) {
     process.stdout.write(text);
     return 0;

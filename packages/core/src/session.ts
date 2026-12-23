@@ -1,3 +1,4 @@
+import { reworkText, sinceThen, type StandingAssumption, standingAssumptions } from "./assumptions.js";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { agentParts } from "./models/resolve.js";
@@ -6,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { environmentSnapshot, snapshotsEqual } from "./environment.js";
 import type { AgentToolState, LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent, TurnEndReason } from "./events.js";
-import { type InstructionFile, loadInstructions } from "./instructions.js";
+import { type InstructionFile, loadInstructions, repoRoot } from "./instructions.js";
 import type { MemoryStore } from "./memory/store.js";
 import { type EventLog, SessionBusyError } from "./log.js";
 import { AGENT_TOOL, checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, SEARCH_TOOL, suggestRule, UNRESTRICTED } from "./permissions.js";
@@ -36,6 +37,7 @@ import {
   type Usage,
   ZERO_USAGE,
 } from "./provider.js";
+import { addRule, cleanRule, parseRule, refusedEdit, rulesFile, TASTE_SYSTEM, TASTE_USAGE, tastePrompt, type TasteRule, type TasteStore } from "./taste.js";
 import { type BudgetLimits, checkBudget } from "./budget.js";
 import { contextSize, DEFAULT_CONTEXT, type ContextSettings, estimateConversationTokens, estimateTextTokens, usableWindow } from "./context/accounting.js";
 import { type CacheReport, explainLastMiss, requestFingerprint, shortHash } from "./context/cache.js";
@@ -55,7 +57,8 @@ import { withHelperTools } from "./tools/task.js";
 import { localCommand, WorkKeeper, REVIEWER_PROMPT } from "./quality/keeper.js";
 import { PLAN_NOTE, profileFor } from "./quality/profile.js";
 import { detectProject, factsNote, projectCommand, type ProjectFacts, type ProjectStore } from "./quality/project.js";
-import { type ProofFile, proofLine, receiptText, type TurnProof } from "./quality/proof.js";
+import { ON_RECEIPT, receiptOf, receiptText } from "./quality/receipt.js";
+import { type ProofFile, proofLine, type TurnProof } from "./quality/proof.js";
 import { DEFAULT_QUALITY, type QualitySettings } from "./quality/settings.js";
 import { scanInstructions } from "./untrusted.js";
 import { builtinTools, createToolState, toolSchemas } from "./tools/registry.js";
@@ -151,6 +154,8 @@ export interface SessionOptions {
   quality?: QualitySettings;
   /** The project's commands, with the user's corrections; worked out from its files when absent. */
   project?: ProjectStore;
+  /** Where the user's corrections of Fry's code are noted (Phase 16 §2). Absent: they are not. */
+  taste?: TasteStore;
   /** The `reviewer` role's model, for the second look at large changes; else the session's. */
   reviewerModel?: ModelInfo;
 }
@@ -738,6 +743,11 @@ export class Session {
     return this.opts.log.events(this.id);
   }
 
+  /** The project folder. */
+  get cwd(): string {
+    return this.opts.cwd;
+  }
+
   stats(): SessionStats {
     return sessionStats(this.events());
   }
@@ -922,6 +932,11 @@ export class Session {
     this.emit({ type: "question.closed", sessionId: this.id, id });
   }
 
+  /** Ask the user something from outside a turn, such as a routine that comes to a risky step. Undefined when it was stopped. */
+  question(request: Omit<QuestionRequest, "id">, signal: AbortSignal): Promise<QuestionAnswer[] | undefined> {
+    return this.ask(request, signal);
+  }
+
   private ask(request: Omit<QuestionRequest, "id">, signal: AbortSignal): Promise<QuestionAnswer[] | undefined> {
     if (signal.aborted) return Promise.resolve(undefined);
     const id = randomUUID().slice(0, 8);
@@ -973,21 +988,31 @@ export class Session {
   }
 
   /**
-   * The user disagrees with an assumption: the model hears it at its next step, with the files
-   * changed since then. False when there is no such assumption.
+   * The user disagrees with an assumption: the model hears it at its next step, with what was done
+   * since then. False when there is no such assumption.
    */
   object(id: string, text: string): boolean {
     const a = this.assumed.find((x) => x.id === id);
     if (!a || !text.trim()) return false;
     this.assumed = this.assumed.filter((x) => x !== a);
-    const changed = new Set<string>();
-    for (const e of this.events()) {
-      if (e.seq <= a.seq) continue;
-      if (e.type === "tool.result" && !e.isError && (e.name === "edit" || e.name === "write")) for (const p of changedPaths(e.details)) changed.add(p);
-      if (e.type === "agent.tool") for (const c of e.content ?? []) if (c.type === "diff") changed.add(displayPath(this.opts.cwd, c.path));
-    }
-    void this.prompt(`About your assumption "${a.assumed}" (${a.question}): ${text.trim()}\n\n<assumption-rejected>${changed.size > 0 ? `Files changed since you assumed it: ${[...changed].join(", ")}. Correct what depends on it.` : "No files were changed since you assumed it."}</assumption-rejected>`);
+    void this.disagree(a, text);
     return true;
+  }
+
+  /** What was assumed in this whole session and still stands, the oldest first, with what came after it. */
+  get standing(): StandingAssumption[] {
+    return standingAssumptions(this.events(), this.opts.cwd);
+  }
+
+  /** Disagree with any of `standing`, also one of an earlier turn. */
+  async objectTo(a: StandingAssumption, text: string): Promise<void> {
+    this.assumed = this.assumed.filter((x) => x.assumed !== a.assumed || x.question !== a.question);
+    await this.disagree(a, text);
+  }
+
+  private async disagree(a: { seq: number; assumed: string; question: string }, text: string): Promise<void> {
+    const since = this.standing.find((x) => x.assumed === a.assumed && x.question === a.question) ?? sinceThen(this.events(), a.seq, this.opts.cwd);
+    await this.prompt(`About your assumption "${a.assumed}" (${a.question}): ${text.trim()}\n\n<assumption-rejected>${reworkText(since)}</assumption-rejected>`);
   }
 
   /** Answer a permission request. */
@@ -1137,6 +1162,10 @@ export class Session {
     this.rounds = 0;
     this.assumed = [];
     await this.checkpointChain;
+    if (this.opts.taste && !this.opts.subagent) {
+      await this.opts.taste.look(this.opts.checkpoints, (t) => this.redactor.redact(t));
+      if (this.opts.taste.worthTelling()) this.record({ type: "notice", level: "info", text: "You have corrected Fry's code a few times. /taste proposes a rule from that, so that you need not again." });
+    }
     this.turnCheckpoint = await this.checkpoint("before turn");
     this.goodCheckpoint = undefined;
     this.keeper.begin(text);
@@ -1228,6 +1257,7 @@ export class Session {
     } finally {
       if (controller.signal.aborted) reason = "interrupted";
       await this.closeRecord(controller.signal);
+      this.noteWork();
       this.record({ type: "turn.ended", reason });
     }
   }
@@ -1249,9 +1279,9 @@ export class Session {
     return e?.type === "turn.proof" ? e.proof : undefined;
   }
 
-  /** `/receipt`: every file of the last change, and every check. */
-  receipt(): string {
-    return receiptText(this.lastProof);
+  /** `/receipt`: every file of the last change, every check, and what was done on the screen. `all`: of the whole session. */
+  receipt(arg = ""): string {
+    return receiptText(receiptOf(this.events(), { all: arg.trim() === "all" }));
   }
 
   /** `/project`: the project's commands; `arg` corrects one. */
@@ -1525,6 +1555,7 @@ export class Session {
           ...(d.rule ? { rule: d.rule } : {}),
           ...(d.feedback ? { feedback: d.feedback } : {}),
         });
+        if (!d.allow && d.by === "user") this.noteRefusal(call.name, call.args, d.feedback);
       }
       let content = outcome.content;
       const key = `${call.name}:${stableJson(call.args)}`;
@@ -2183,6 +2214,86 @@ export class Session {
     }
   }
 
+  // ── taste ──────────────────────────────────────────────────────
+
+  /** How this turn left the files it changed: what differs next time is the user's. */
+  private noteWork(): void {
+    const { taste } = this.opts;
+    if (!taste || this.opts.subagent) return;
+    const begun = this.events().findLastIndex((e) => e.type === "user.message" && !e.steer);
+    const proof = this.events().slice(begun + 1).findLast((e) => e.type === "turn.proof");
+    const files = proof?.type === "turn.proof" ? proof.proof.files.map((f) => f.path) : [];
+    if (files.length > 0) this.checkpointChain = this.checkpointChain.then(() => (this.lastCheckpointId ? taste.left(this.lastCheckpointId, files) : undefined));
+  }
+
+  private noteRefusal(name: string, args: Record<string, unknown>, words: string | undefined): void {
+    if (!this.opts.taste || this.opts.subagent || (name !== "edit" && name !== "write")) return;
+    const edit = refusedEdit(args);
+    if (edit) this.opts.taste.add({ kind: "refused", path: edit.path, what: this.redactor.redact(edit.what), ...(words?.trim() ? { words: words.trim().slice(0, 500) } : {}), at: Date.now() });
+  }
+
+  /** `/taste`: one rule from the user's corrections, added to AGENTS.md on their yes. */
+  async tasteCommand(arg: string): Promise<string> {
+    const { taste } = this.opts;
+    if (!taste) return 'Corrections are not noted here ("taste": false in the config).';
+    const [what = ""] = arg.trim().split(/\s+/);
+    const own = arg.trim().slice(what.length).trim();
+    const { proposal, notes } = taste;
+    switch (what.toLowerCase()) {
+      case "":
+        break;
+      case "notes":
+        return notes.length === 0 ? NO_NOTES : notes.map((n, i) => `${i + 1}. ${n.kind === "changed" ? "You changed" : "You refused"} ${n.path}${n.words ? `: "${n.words}"` : ""}\n${n.what}`).join("\n\n");
+      case "forget":
+        taste.clear();
+        return "The notes are cleared.";
+      case "no":
+        if (!proposal) return "There is no rule to refuse. /taste proposes one.";
+        taste.settle(true);
+        return "Dropped. It will not be proposed again.";
+      case "yes": {
+        if (!proposal) return "There is no rule to add. /taste proposes one.";
+        const rule = own ? cleanRule(own) : proposal.rule;
+        if (!rule) return "A rule is one sentence, up to 300 characters.";
+        const top = existsSync(rulesFile(this.opts.cwd)) ? this.opts.cwd : (repoRoot(this.opts.cwd) ?? this.opts.cwd);
+        const file = addRule(top, rule);
+        taste.settle(false);
+        return `Added to ${displayPath(this.opts.cwd, file)}: ${rule}`;
+      }
+      default:
+        return TASTE_USAGE;
+    }
+    if (proposal) return ruleText(proposal);
+    if (notes.length === 0) return NO_NOTES;
+    const instructions = loadInstructions(this.opts.cwd, this.opts.configDir ?? "").map((f) => f.text).join("\n\n");
+    const found = parseRule(await this.askBare(TASTE_SYSTEM, tastePrompt(notes, instructions, taste.refused), "/taste"), notes);
+    if (!found) return `No habit shows yet in ${notes.length === 1 ? "one correction" : `${notes.length} corrections`}. /taste notes shows them.`;
+    taste.propose(found);
+    return ruleText(found);
+  }
+
+  /** One question to the model with nothing of the conversation, and no tools. */
+  private async askBare(system: string, text: string, about: string, signal: AbortSignal = AbortSignal.timeout(120_000)): Promise<string> {
+    const model = this.modelInfo;
+    const started = performance.now();
+    let answer = "";
+    let usage: Usage = ZERO_USAGE;
+    if (model.provider === "agent") {
+      if (!this.opts.agentBackends) throw new Error("Agents are not available in this session.");
+      this.agentBridge ??= new AgentBridge(this.agentBridgeHost(), this.opts.agentBackends);
+      ({ answer, usage } = await this.agentBridge.aside(`${system}\n\n${text}`, signal, true));
+    } else {
+      for await (const event of this.opts.provider.stream({ model, system, messages: [{ role: "user", text }], tools: [], sessionId: `${this.id}-aside`, signal })) {
+        if (event.type !== "done") continue;
+        usage = event.result.usage;
+        if (event.result.error) throw new Error(event.result.error);
+        answer = event.result.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim();
+      }
+    }
+    this.record({ type: "aside.answered", question: about, answer: this.redactor.redact(answer), model: modelRef(model), usage, durationMs: Math.round(performance.now() - started) });
+    return answer;
+  }
+
   // ── checkpoints and rewind ─────────────────────────────────────
 
   private async checkpoint(label: string): Promise<string | undefined> {
@@ -2234,6 +2345,7 @@ export class Session {
       if (!store || !checkpoint) {
         lines.push("Files were not changed: there is no checkpoint from before that message.");
       } else {
+        this.opts.taste?.forget();
         const result = await store.restore(checkpoint);
         before = result.before.id;
         this.lastCheckpointId = undefined;
@@ -2723,6 +2835,7 @@ export class Session {
       // Agents may change files without asking Fry: snapshot so /undo and /rewind see the turn.
       this.checkpointChain = this.checkpointChain.then(() => this.checkpoint("after step"));
       await this.closeRecord(controller.signal);
+      this.noteWork();
       this.record({ type: "turn.ended", reason });
     }
   }
@@ -2762,6 +2875,11 @@ export class Session {
         this.agentCallUsage.delete(callId);
         return usage;
       },
+      callRecord: (callId) => {
+        const record = this.agentCallRecords.get(callId);
+        this.agentCallRecords.delete(callId);
+        return record;
+      },
     };
   }
 
@@ -2793,6 +2911,7 @@ export class Session {
 
   /** What subagents started by an agent's calls used, until the call is logged. */
   private readonly agentCallUsage = new Map<string, Usage>();
+  private readonly agentCallRecords = new Map<string, { name: string; details: Record<string, unknown> }>();
 
   /** The tools an agent backend is given: all of Fry's when Fry is its harness, else the attached ones and those it has nothing like. */
   private servedTools(): AnyTool[] {
@@ -2845,10 +2964,12 @@ export class Session {
     const outcome = await this.startCall(call, this.agentScheduler, signal, true);
     const used = outcome.details?.usage;
     if (name === "task" && isUsage(used)) this.agentCallUsage.set(call.id, used);
+    if (ON_RECEIPT.has(name) && outcome.details) this.agentCallRecords.set(call.id, { name, details: outcome.details });
     const d = outcome.decision;
     if (d?.review && !d.interrupted) this.record({ type: "permission.reviewed", callId: call.id, name, ...d.review });
     if (d && !d.interrupted && !(d.allow && d.by === "mode")) {
       this.record({ type: "permission.decided", callId: call.id, name, decision: d.allow ? "allow" : "deny", by: d.by, ...(d.rule ? { rule: d.rule } : {}), ...(d.feedback ? { feedback: d.feedback } : {}) });
+      if (!d.allow && d.by === "user") this.noteRefusal(name, call.args, d.feedback);
     }
     // Its steps cannot be seen from here, so each call counts as one, and news goes with the next result.
     const notes = [await this.keeper.news(0), outcome.isError || signal.aborted ? undefined : await this.keeper.step(signal)].filter((n): n is string => Boolean(n));
@@ -2989,3 +3110,10 @@ export function titleFrom(text: string): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
   return oneLine.length > 60 ? `${oneLine.slice(0, 57)}...` : oneLine;
 }
+
+const NO_NOTES = "Nothing to learn from yet. Fry notes, on this computer only, what you change in the code it wrote and which edits you refuse.";
+
+const ruleText = ({ rule, from }: TasteRule): string => {
+  const files = [...new Set(from.map((n) => n.path))];
+  return `A rule for AGENTS.md, from ${from.length === 1 ? "one correction" : `${from.length} corrections`} of yours (${files.slice(0, 4).join(", ")}${files.length > 4 ? ", …" : ""}):\n\n  ${rule}\n\n/taste yes adds it, /taste yes <your own words> adds those, /taste no drops it for good.`;
+};

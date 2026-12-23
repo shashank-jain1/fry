@@ -309,6 +309,12 @@ async function answersHere(port: number): Promise<boolean> {
   return socket !== undefined;
 }
 
+/** What the page of a session looks like now; undefined when none is open. */
+export async function pagePicture(state: ToolSessionState): Promise<{ data: string; mimeType: string; width: number; height: number } | undefined> {
+  const page = await pages.get(state)?.page.catch(() => undefined);
+  return page?.running ? page.picture() : undefined;
+}
+
 /** End the browser of a session, if it started one. */
 export function closePage(state: ToolSessionState): void {
   void pages.get(state)?.page.then((p) => p.close(), () => {});

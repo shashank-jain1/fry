@@ -62,6 +62,51 @@ The status bar shows `live · Firefox · 42 actions` while Fry Live is on.
 | End it | `/live stop`, Super+Alt+Escape with the overlay, Control+Option+Command+Escape on a Mac, quit Fry, or stop sharing from GNOME's screen-sharing icon |
 | See where it stands | `/live status` |
 
+## See what it did, and take it back
+
+- `/live log`, or `fry live log` in a terminal, lists what Fry did on the screen in the last 30 days: when, in which app, and what a field said before. It stays on this computer. Passwords and hidden apps are never in it. `fry live log clear` empties it, and `"journal": false` turns it off.
+- `/live undo` takes back the last steps where there is a way back: a text put back, a switch turned back. It names what it could not take back. A mail that was sent stays sent.
+
+## What it may do in each app
+
+`/live apps mail=look` sets one app, and Fry keeps it:
+
+| | |
+|---|---|
+| `never` | Not read, not used. Banks and wallets start here |
+| `look` | Read, but nothing is pressed or typed |
+| `risky` | Used; sending, deleting, paying and the like are asked about. All other apps start here |
+| `everything` | Every step is asked about |
+
+## Routines: the second time needs no model
+
+After Fry did something in your apps, keep how it was done:
+
+```
+/routine save weekly-report when I say send the weekly report
+/routine weekly-report
+```
+
+- It runs **without a model**: at once, for free, and offline. When something is not as it was, such as a button with a new name, it stops and the model does the rest.
+- It is a file in `~/.config/fry/routines/` that you can read and change. Write `{to}` where something changes each time and `needs: [to]`, then `/routine weekly-report to=Mia`.
+- **Risky steps are asked about each time.** Saving a routine is never a yes.
+- **Show it instead:** `/watch weekly-report`, do it once yourself in the app in front, then `/watch done` or **Done** in the bar. While Fry watches, the bar is red. It keeps which buttons you pressed and what the fields held at the end, never single keys and never passwords. You see the routine in words before it is kept. `/watch cancel` forgets it. On Linux this needs the overlay, newest version.
+- **On a schedule:** `fry cron add "every friday at 16:00" --routine weekly-report`. The computer has to be on and unlocked, and `fry gateway` running.
+- `/routine` lists them, `/routine show <name>` says one in words, `/routine remove <name>` deletes it.
+- A routine from someone else, or one that was changed, does nothing until you have read it and said `/routine ok <name>`.
+
+## Hints for an app of yours
+
+Fry knows the usual ways and traps of about 15 apps. Add your own as `~/.config/fry/cards/<app>.md`, a few lines each: *"ctrl+shift+e exports. The Save button only shows after a change."*
+
+## Try the app you are building: `/try`
+
+`/try the login with a wrong password` starts your project's app, uses it like a person, and says what works and what does not. Add "and fix it", and it does the same steps again after the fix.
+
+On Linux a desktop app runs on a private desktop that nobody sees, with an empty home folder. On a Mac or Windows, start the app and use `/live <its name>` first: Fry then uses it on your own desktop. Web pages run in Fry's own browser on every system.
+
+Fry keeps pictures of what it reports. At the end it names a page with the report and the pictures. It stays on your computer, in `~/.local/share/fry/tries/`.
+
 ## The overlay: see each step before it happens
 
 On a Mac this is part of Fry: the state is in the menu bar (`Fry ● · Safari`), steps show for 80 ms, the hotkeys use Control+Option+Command, and hidden apps are left out of pictures altogether.
@@ -96,7 +141,7 @@ Talk to Fry while it works: `fry live --apps firefox --voice`, or `/voice on` on
 
 - **Wake word** (the default): start with "Fry": *"Fry, fill in the form with my work address."* Saying "Fry" alone means the next thing you say is for Fry. `live.voice.wakeWord` changes the word.
 - **Talk**: `/voice talk` or Super+Alt+Space, then speak. `/voice open` takes everything said, which suits a quiet room.
-- **Interrupting.** As soon as you start speaking while Fry works, its next step waits. If what you said was for Fry, the turn stops and your words go to the model, so *"Fry, no, the city is Porto"* corrects it mid-way. If it was not, Fry carries on.
+- **Interrupting.** As soon as you start speaking while Fry works, its next step waits. If what you said was for Fry, your words go to the model at once and the work goes on with them: *"Fry, no, the city is Porto"* corrects it mid-way. If it was not, Fry carries on.
 - **Approvals**: while Fry asks, a bare "yes", "allow" or "go ahead" allows once; "no", "stop" or "deny" denies. Anything else denies and goes to the model as your reason, as typing does.
 - **Commands**: "Fry, pause", "Fry, carry on", "Fry, stop" act on live control at once, without the model.
 - **Spoken replies** are off by default. With `live.voice.speak: true`, Fry reads the end of each reply aloud with the system's voice (`say` on a Mac, Windows' own on Windows, `spd-say` on Linux), and stops listening while it speaks.
@@ -134,12 +179,14 @@ steps:
     live: { apps: [firefox] }
 ```
 
+A step can also run one of your routines, without a model: `routine: weekly-report`, with `with: { to: Mia }` for what changes.
+
 The run asks before the step starts, every time: a workflow file cannot give itself your screen. The step's session gets the live tools for those apps only, and live control stops when the step ends. Live steps run from Fry's terminal (`/workflow`) and the GUI.
 
 ## What Fry does and does not do
 
 - **It reads controls, not pixels.** Fry sees each app as a list of controls with names (`e12 button "Save"`), and acts on them directly. That is quick, and it works when a window is covered. With a model that can see images, it can also take a picture of the screen when the controls are not enough. For apps with no controls, a picture with a coordinate grid (`live_look` with `grid`) lets it click by position; such clicks are always asked about.
-- **It acts in batches.** Fry can do up to 20 steps in one go, such as filling in a form. It checks each step's result and stops at the first one that does not do what it expected.
+- **It acts in batches.** Fry can do up to 20 steps in one go, such as filling in a form. It can also drag things and point at them. It checks each step's result and stops at the first one that does not do what it expected.
 - **It always asks before it sends, deletes, pays or changes settings.** Buttons such as Send, Reply, Delete, Move to Trash, Buy, Pay, Install, and anything in a security or privacy window, are *gated*. So are Delete in a file list, Shift+Delete, Command+Delete on a Mac, Ctrl+Enter in a mail or chat app, and clicks by position. Fry asks before every batch that contains one, even in `auto` or `full` mode. "Allow for this session" is not offered for them: one approval covers one batch.
 - **It never reads or types passwords.** Password fields show as `[password field]`. Type passwords yourself.
 - **Some apps are always hidden.** Password managers (Apple's Passwords and Keychain Access, KeePassXC, Bitwarden, 1Password, Seahorse and others) are never read, and they are painted black or no picture is taken while one has a window open. Add your own with the `live.blackout` setting.
@@ -168,6 +215,8 @@ In `~/.config/fry/config.json` (user config only; a project's `.fry/settings.jso
   "live": {
     "apps": ["files", "firefox"],
     "blackout": { "apps": ["signal"], "titles": ["bank", "payroll"] },
+    "access": { "mail": "look" },
+    "journal": true,
     "maxActions": 300,
     "previewMs": 150,
     "voice": {
@@ -184,6 +233,8 @@ In `~/.config/fry/config.json` (user config only; a project's `.fry/settings.jso
 
 - `live.apps`: the apps allowed when `fry live` or `/live` names none.
 - `live.blackout`: more apps, and window titles (matched as words), that Fry never reads.
+- `live.access`: what Fry may do in each app, as above. What you set with `/live apps` comes first.
+- `live.journal`: `false` keeps no list of what was done.
 - `live.maxActions`: the most actions in one live session.
 - `live.previewMs`: how long the overlay shows a step before it happens.
 - `live.voice.mode`: `wake`, `talk` or `open`. `wakeWord`, `speak` and `endSilenceMs` (the silence that ends what you say) as above.

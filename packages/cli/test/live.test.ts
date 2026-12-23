@@ -1,12 +1,13 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AgentBackendHost, type AgentSpec, agentModel, EventLog, Session, type SessionEvent } from "@fry/core";
-import { forgetLive, formatLiveStats, liveStats, restoreTokenPath } from "@fry/live";
+import { forgetLive, formatLiveStats, liveStats, restoreTokenPath, Routines } from "@fry/live";
 import { afterEach, describe, expect, it } from "vitest";
 import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
 import { FakeHelper, mailApp } from "../../live/test/fake-helper.js";
 import { liveControl } from "../src/live-command.js";
+import { desktopProject } from "../src/try-command.js";
 import { voiceTranscriber } from "../src/voice-stt.js";
 
 // Phase 8 §12: /live and `fry live` on a terminal's session, with an in-memory helper.
@@ -21,12 +22,188 @@ const setup = () => {
   dirs.push(dataDir);
   const helper = new FakeHelper([mailApp()]);
   const notices: string[] = [];
-  const control = liveControl({ dataDir, helper, notice: (t) => notices.push(t) });
+  const routines = new Routines(join(dataDir, "routines"), join(dataDir, "live/ok.json"));
+  const control = liveControl({ dataDir, helper, routines, notice: (t) => notices.push(t) });
   const provider = new ScriptedProvider();
   const log = new EventLog(":memory:");
   const make = () => Session.create({ log, provider, model: TEST_MODEL, cwd: "/repo", version: "test", snapshot: () => ({ cwd: "/repo" }), instructions: false, tools: [], mode: "auto" });
-  return { dataDir, helper, notices, control, provider, log, make };
+  return { dataDir, helper, routines, notices, control, provider, log, make };
 };
+
+describe("/watch (Phase 15 §7)", () => {
+  it("is shown once, asks what changes, and does it with other words", async () => {
+    const t = setup();
+    const session = t.make();
+    Object.assign(t.helper, { record: async () => ({ ok: true, keys: true }) });
+    t.helper.overlay = true;
+    expect((await t.control.watch("done", session)).text).toContain("I am not watching");
+    expect((await t.control.watch("write to mia", session)).text).toContain("Show me how to write to mia");
+    const to = t.helper.apps_[0]!.controls[0]!;
+    to.states = ["sensitive", "focused"];
+    const click = (role: string, name: string, n: number) => t.helper.emit({ event: "user-click", app: "geary", window: "", button: "left", x: 1, y: 1, chain: [{ role, name, path: [0, 0, n] }] });
+    click("text", "To", 0);
+    await new Promise((r) => setTimeout(r, 80));
+    to.text = "mia";
+    click("check box", "Request receipt", 2);
+    await new Promise((r) => setTimeout(r, 80));
+    let plan = "";
+    session.subscribe((e) => {
+      if (e.type !== "question.asked") return;
+      plan = e.request.plan!;
+      queueMicrotask(() => session.answer(e.request.id, [{ choices: [0] }, { choices: [0] }]));
+    });
+    // The fake mail app is in front; the user said "done" in a terminal.
+    t.helper.apps_[0]!.active = false;
+    const kept = await t.control.watch("done", session);
+    expect(plan).toContain('set text "To" to "mia"');
+    expect(kept.text).toContain("Kept as");
+    expect(t.routines.get("write-to-mia")!.routine!.needs).toEqual(["to"]);
+    expect(t.routines.said("write to Ada")!.values).toEqual({ to: "Ada" });
+    // Live control was on for this only.
+    expect(t.control.status()).toBeUndefined();
+    await t.control.watch("again", session);
+    expect((await t.control.watch("cancel", session)).text).toContain("Nothing is kept");
+  });
+});
+
+describe("routines on a terminal (Phase 15 §7)", () => {
+  it("keeps what was just done, does it again without the model, and hands over when something changed", async () => {
+    const t = setup();
+    const session = t.make();
+    session.setMode("full");
+    expect((await t.control.routine("weekly", session)).text).toContain("Start live control first");
+    await t.control.command("geary", session);
+    t.provider.queue(
+      { calls: [{ name: "live_look", args: { app: "geary" } }] },
+      { calls: [{ name: "live_act", args: { app: "geary", actions: [{ do: "set", ref: "e1", text: "mia" }, { do: "toggle", ref: "e3", on: true }] } }] },
+      { text: "Done." },
+    );
+    await session.prompt("write to mia");
+    // The receipt says what was done on the screen, without what was typed.
+    const receipt = session.receipt();
+    expect(receipt).toContain("No file was changed.");
+    expect(receipt).toContain('geary: 2 steps done\n    · fill in text "To"\n    · turn check box "Request receipt" on');
+    expect(receipt.replace("write to mia", "")).not.toContain("mia");
+    const kept = await t.control.routine('save weekly when I say write to mia', session);
+    expect(kept.text).toContain('1. geary: set text "To" to "mia"');
+    expect((await t.control.routine("", session)).text).toBe('weekly — 2 steps, say "write to mia"');
+
+    const app = t.helper.apps_[0]!;
+    const calls = t.provider.requests.length;
+    app.controls[0]!.text = "";
+    app.controls[2]!.states = ["sensitive"];
+    expect(await t.control.routine("weekly", session)).toMatchObject({ level: "success", text: "weekly: all 2 steps done." });
+    expect([app.controls[0]!.text, app.controls[2]!.states]).toEqual(["mia", ["sensitive", "checked"]]);
+    expect(t.provider.requests).toHaveLength(calls);
+
+    app.controls[2]!.name = "Receipt";
+    t.provider.queue({ text: "I turned on Receipt." });
+    expect((await t.control.routine("weekly", session)).text).toContain("The model goes on from step 2.");
+    await session.prompt("and?");
+    expect(JSON.stringify(t.provider.requests[calls]!.messages.at(-1))).toContain("stopped after 1 of 2 steps");
+    expect((await t.control.command("undo", session)).text).toMatch(/nothing|Taken back/);
+    session.close();
+    t.log.close();
+  }, 15_000);
+
+  it("asks on the session's card before a risky step, and shows a foreign one first", async () => {
+    const t = setup();
+    const session = t.make();
+    await t.control.command("geary", session);
+    mkdirSync(join(t.dataDir, "routines"));
+    writeFileSync(join(t.dataDir, "routines/mail.yaml"), "name: mail\nsteps:\n  - { app: geary, do: click, find: { role: button, name: Send } }\n");
+    await expect(t.control.routine("mail", session)).rejects.toThrow("Read it first: /routine ok mail");
+    const answer = (n: number) => {
+      const off = session.subscribe((e) => {
+        if (e.type !== "question.asked") return;
+        asked.push(`${e.request.plan ?? ""}|${e.request.questions[0]!.question}`);
+        queueMicrotask(() => session.answer(e.request.id, [{ choices: [n] }]));
+        off();
+      });
+    };
+    const asked: string[] = [];
+    answer(0);
+    expect((await t.control.routine("ok mail", session)).text).toContain("Allowed.");
+    answer(1);
+    expect((await t.control.routine("mail", session)).text).toContain("The user said no");
+    expect(t.helper.apps_[0]!.state!.sent).toBe(false);
+    answer(0);
+    expect((await t.control.routine("mail", session)).level).toBe("success");
+    expect(t.helper.apps_[0]!.state!.sent).toBe(true);
+    expect(asked[0]).toContain('1. geary: press button "Send"  (asks you first)|Let Fry do mail when you ask for it?');
+    expect(asked[1]).toContain("it sends or publishes something. Go on?");
+    expect(t.provider.requests).toHaveLength(0);
+    session.close();
+    t.log.close();
+  });
+
+  it("shows what was done, and keeps what may be done with one app, also while it is off", async () => {
+    const t = setup();
+    const session = t.make();
+    expect((await t.control.command("log", session)).text).toContain("Nothing has been done");
+    expect((await t.control.command("apps geary=never", session)).text).toBe("geary: never read or used.");
+    await t.control.command("all", session);
+    t.provider.queue({ calls: [{ name: "live_look", args: { app: "geary" } }] }, { text: "I may not." });
+    await session.prompt("look");
+    expect(JSON.stringify(t.provider.requests.at(-1)!.messages)).toContain("closed to Fry");
+    session.close();
+    t.log.close();
+  });
+});
+
+describe("/try (Phase 16)", () => {
+  const project = (file: string, text: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "fry-try-"));
+    dirs.push(dir);
+    writeFileSync(join(dir, file), text);
+    return dir;
+  };
+
+  it("knows a desktop app by what the project depends on", () => {
+    for (const [file, text] of [["package.json", '{"devDependencies":{"electron":"^40.0.0"}}'], ["Cargo.toml", '[dependencies]\negui = "0.30"\n'], ["app.py", "import json\nfrom gi.repository import Gtk\n"], ["App.csproj", "<UseWPF>true</UseWPF>"], ["requirements.txt", "PySide6==6.8\n"]] as const) expect([file, desktopProject(project(file, text))]).toEqual([file, true]);
+    for (const [file, text] of [["package.json", '{"dependencies":{"react":"19","electron-to-chromium":"1"}}'], ["Cargo.toml", '[dependencies]\nserde = "1"\n'], ["app.py", "import gist\nprint('import tkinter')\n"], ["App.csproj", "<OutputType>Exe</OutputType>"]] as const) expect([file, desktopProject(project(file, text))]).toEqual([file, false]);
+  });
+
+  it("gives a desktop app the live tools for this one turn, and takes them away after", async () => {
+    const t = setup();
+    const session = Session.create({ log: t.log, provider: t.provider, model: TEST_MODEL, cwd: project("app.py", "import tkinter\n"), version: "test", snapshot: () => ({}), instructions: false, tools: [], mode: "full" });
+    t.provider.queue({ calls: [{ name: "live_look", args: { app: "geary" } }] }, { text: "It works." });
+    const done = new Promise<void>((r) => session.subscribe((e) => void (e.type === "turn.idle" && r())));
+    expect((await t.control.try("the login --app", session)).text).toContain("private desktop");
+    await done;
+    const asked = JSON.stringify(t.provider.requests[0]!.messages.at(-1));
+    expect(asked).toContain("/try the login\\n");
+    expect(asked).toContain("a person would: the login.");
+    expect(asked).toContain("try_start");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(t.control.running()).toBe(false);
+    expect(session.toolNames).toEqual([]);
+    session.close();
+    t.log.close();
+  });
+
+  it("starts nothing on the screen for a web page, and uses live control when it is on already", async () => {
+    const t = setup();
+    const session = t.make();
+    const turn = () => new Promise<void>((r) => session.subscribe((e) => void (e.type === "turn.idle" && r())));
+    t.provider.queue({ text: "Fine." }, { text: "Fine." });
+    let done = turn();
+    expect((await t.control.try("", session)).text).toBe("Trying it.");
+    await done;
+    expect(t.control.running()).toBe(false);
+    expect(JSON.stringify(t.provider.requests[0]!.messages.at(-1))).toContain("use the page tool");
+    await t.control.command("geary", session);
+    done = turn();
+    await t.control.try("sending a mail", session);
+    await done;
+    await new Promise((r) => setTimeout(r, 50));
+    // The user turned it on, so it stays on.
+    expect(t.control.running()).toBe(true);
+    expect(JSON.stringify(t.provider.requests[1]!.messages.at(-1))).toContain("on the user's own desktop");
+    session.close();
+    t.log.close();
+  });
+});
 
 describe("live control on a terminal", () => {
   it("starts on /live <apps>, adds the tools and the prompt section, and takes them away on stop", async () => {
@@ -37,7 +214,7 @@ describe("live control on a terminal", () => {
     const started = await control.command("geary", session);
     expect(started.level).toBe("success");
     expect(started.text).toContain("Fry Live is on for geary");
-    expect(session.toolNames).toEqual(["live_act", "live_apps", "live_look"]);
+    expect(session.toolNames).toEqual(["live_act", "live_apps", "live_look", "live_routine"]);
     expect(control.status()).toBe("live · geary · 0 actions");
     provider.queue({ calls: [{ name: "live_look", args: { app: "geary" } }] }, { text: "I see a draft." });
     await session.prompt("look at my mail");

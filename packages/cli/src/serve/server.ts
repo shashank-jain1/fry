@@ -1,3 +1,4 @@
+import { goOnText, settle, takeOver, watchWanted } from "../handover.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -78,6 +79,7 @@ export class GuiServer {
   private readonly opening = new Map<string, Promise<Attachable>>();
   private readonly allowedHosts = new Set<string>();
   private readonly heartbeat: ReturnType<typeof setInterval>;
+  private offWanted: (() => void) | undefined;
   private readonly idleTimer: ReturnType<typeof setInterval>;
   private readonly sse = new Set<SseClient>();
   private port = 0;
@@ -108,6 +110,17 @@ export class GuiServer {
     this.heartbeat.unref();
     this.idleTimer = setInterval(() => void this.closeIdle(), 30_000);
     this.idleTimer.unref();
+    // The terminal behind /remote looks itself.
+    if (host.kind !== "remote" && host.dataDir)
+      this.offWanted = watchWanted(
+        host.dataDir,
+        () => [...new Set(this.lives.values())].flatMap((l) => (l instanceof LiveSession ? [l.session] : [])),
+        async (session) => {
+          const live = [...this.lives.values()].find((l) => l instanceof LiveSession && l.session === session);
+          await settle(session);
+          if (live) await this.closeAttachable(live);
+        },
+      );
     // Live control's state shows in the status bar of the session that has it.
     host.live?.onChange(() => {
       for (const l of new Set(this.lives.values())) if (l instanceof LiveSession) l.scheduleState();
@@ -165,6 +178,7 @@ export class GuiServer {
   async stop(): Promise<void> {
     clearInterval(this.heartbeat);
     clearInterval(this.idleTimer);
+    this.offWanted?.();
     for (const c of this.sse) c.end();
     const all = new Set(this.lives.values());
     this.lives.clear();
@@ -490,10 +504,19 @@ export class GuiServer {
     const row = this.host.log.findSession(id);
     if (!row) throw new HttpError(404, `No session matches "${id}".`);
     const current = this.lives.get(row.id);
+    let atWork = false;
     if (current instanceof LiveSession) return current;
     if (current instanceof Follower) {
       if (!takeover) return current;
-      if (!current.free()) throw new HttpError(409, "The session is still open in another Fry.");
+      if (!current.free()) {
+        if (!this.host.dataDir) throw new HttpError(409, "The session is still open in another Fry.");
+        try {
+          atWork = await takeOver(this.host.log, this.host.dataDir, row.id, "browser");
+        } catch (error) {
+          throw new HttpError(409, message(error));
+        }
+        if (this.lives.get(row.id) !== current) return this.openSession(id, false);
+      }
       this.lives.delete(row.id);
       const clients = [...current.clients];
       await current.close();
@@ -505,7 +528,9 @@ export class GuiServer {
     const open = this.host.open;
     const promise = (async (): Promise<Attachable> => {
       try {
-        return this.register(await open({ cwd: row.cwd, resumeId: row.id }));
+        const live = this.register(await open({ cwd: row.cwd, resumeId: row.id }));
+        if (atWork) void live.session.prompt(goOnText("browser")).catch(() => {});
+        return live;
       } catch (error) {
         if (error instanceof SessionBusyError) {
           const follower = new Follower(row.id, row.cwd, this.host.log, error.holder);

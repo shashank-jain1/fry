@@ -238,7 +238,7 @@ export class ChatView {
     this.header.append(h("div", { class: "head-title" }, h("h1", { text: title, title }), h("span", { class: "cwd", text: s ? shortPath(s.cwd, this.host.info.home) : "", title: s?.cwd ?? "" }), panel));
     this.host.setTitle(`${this.allApprovals().length > 0 ? "● " : ""}${title} · Fry`);
     if (s && !s.writable) {
-      this.showBanner(s.holder ? `Open in another Fry (pid ${s.holder.pid}${s.holder.host ? ` on ${s.holder.host}` : ""}). Watching only.` : "The other Fry has let go of this session.", s.holder ? undefined : "Take over", s.holder ? undefined : () => void this.takeOver());
+      this.showBanner(s.holder ? `Open in another Fry (pid ${s.holder.pid}${s.holder.host ? ` on ${s.holder.host}` : ""}). Watching only.` : "The other Fry has let go of this session.", "Take over", () => void this.takeOver());
     } else if (this.banner.dataset.kind === "follower") this.hideBanner();
     const readOnly = !!s && !s.writable;
     if (this.input.disabled !== readOnly) {

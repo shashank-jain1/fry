@@ -5,6 +5,7 @@ import type { GatewayConfig } from "./gateway/core.js";
 import type { BudgetLimits, ContextSettings, Effort, ExecConfig, FallbackChains, HelperSettings, PermissionMode, PermissionRules, QualitySettings, RoleTable, SandboxConfig } from "@fry/core";
 import type { CustomProviderConfig } from "@fry/providers";
 import type { LiveConfig } from "@fry/live";
+import { goOffline, isOffline, offlineConfig } from "./offline.js";
 import type { AssistantConfig } from "./assistant/assistant.js";
 
 export interface FryConfig {
@@ -63,6 +64,10 @@ export interface FryConfig {
   keybindings?: string;
   /** Where shell commands run: local (default), docker or ssh (Phase 6 §4). Never taken from a project's settings. */
   exec?: ExecConfig;
+  /** false: do not note, on this computer, what you change in Fry's code (for /taste). */
+  taste?: boolean;
+  /** Nothing leaves this computer (Phase 16 §3); the same as --offline. User config only. */
+  offline?: boolean;
   /** Look for a newer Fry at most once a day and say so; off unless true (Phase 6 §6.3). */
   updates?: { check?: boolean };
   /** Hey Fry, the voice assistant (Phase 10 §10). User config only. */
@@ -75,7 +80,9 @@ export interface FryConfig {
 
 /** Read ~/.config/fry/config.json. A missing file is an empty config; a broken one is an error. */
 export function loadConfig(configDir: string): FryConfig {
-  return readJson(join(configDir, "config.json")) ?? {};
+  const config: FryConfig = readJson(join(configDir, "config.json")) ?? {};
+  if (config.offline === true) goOffline();
+  return isOffline() ? offlineConfig(config) : config;
 }
 
 /**
@@ -102,6 +109,7 @@ export function withProjectSettings(config: FryConfig, cwd: string, trusted = fa
     allow: [...(config.permissions?.allow ?? []), ...(trusted ? (project.permissions?.allow ?? []) : [])],
     ask: [...(config.permissions?.ask ?? []), ...(project.permissions?.ask ?? [])],
     deny: [...(config.permissions?.deny ?? []), ...(project.permissions?.deny ?? [])],
+    ...(config.permissions?.commands ? { commands: config.permissions.commands } : {}),
   };
   return {
     config: {

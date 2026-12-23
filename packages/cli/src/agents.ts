@@ -2,6 +2,7 @@
  * `fry agents [--all] [--refresh]` and the agent backend host the CLI and TUI share
  * (Phase 4 §5.2). Listing only looks at PATH: no agent is started, downloaded or installed.
  */
+import { isOffline } from "./offline.js";
 import { spawn } from "node:child_process";
 import { AGENT_RECIPES, type AgentBackendHost, type AgentConfigEntry, type AgentSpec, agentRecipe, CLAUDE_LEAN_TOOLS, createAcpHost, discoverAgents, FRY_VERSION, type InstallPlan, installPlan, launchable, loadRegistry, refreshRegistry, registryAge, shellText } from "@fry/core";
 import type { FryConfig } from "./config.js";
@@ -39,6 +40,8 @@ export interface AgentHostOptions {
 export function createAgentHost(config: AgentsConfig, dataDir: string, opts: AgentHostOptions = {}): AgentBackendHost {
   let cached: { at: number; agents: AgentSpec[] } | undefined;
   const agents = (): AgentSpec[] => {
+    // They talk to their own servers.
+    if (isOffline()) return [];
     const now = Date.now();
     if (!cached || now - cached.at > 5000) cached = { at: now, agents: withClaudeTools(discoverAgents({ config: config.agents, dataDir, ...(opts.env ? { env: opts.env } : {}) }), config.claude?.tools) };
     return cached.agents;

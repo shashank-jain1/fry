@@ -25,7 +25,6 @@ import {
   projectConversation,
   proofLine,
   QuickChecks,
-  receiptText,
   Redactor,
   sendBackText,
   Session,
@@ -210,7 +209,6 @@ describe("the record of evidence", () => {
     await run(e, "npm test", "ℹ pass 3\nℹ fail 1", 1);
     const bad = await e.proof(facts);
     expect(proofLine(bad)?.text).toMatch(/^✗ failing: 1 test/);
-    expect(receiptText(bad)).toContain("✗ npm test  (3 passed, 1 failed)");
   });
 
   it("takes the code as it was when the check started", async () => {
@@ -323,7 +321,6 @@ describe("the record of evidence", () => {
     const proof = await e.proof(facts);
     expect(proof.verdict).toBe("no-code");
     expect(proofLine(proof)).toBeUndefined();
-    expect(receiptText(proof)).toContain("A README.md");
     expect(sendBackText(proof, "Done.", facts)).toBeUndefined();
   });
 

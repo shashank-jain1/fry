@@ -43,10 +43,11 @@ ln -s "$PWD/packages/cli/dist/main.js" ~/.local/bin/fry
 | `fry agents` | Coding agents Fry can drive (`--refresh` downloads the ACP registry); `fry agents install <id>` and `fry agents login <id>` set one up |
 | `fry delegate <goal>` | Manager mode: split a goal into tasks for agents in git worktrees, verify each, merge what passes |
 | `fry gui [folder]` | Open Fry in its own window; starts `fry serve` in the background if needed. See [the GUI](docs/user/gui.md) |
-| `fry live [instruction] --apps a,b` | Let Fry see and use these apps on the screen (`--apps all`, `--test-session`, `--forget`, `--voice`, `--install-overlay`; `fry live stats`). See [Fry Live](docs/user/live.md) |
+| `fry live [instruction] --apps a,b` | Let Fry see and use these apps on the screen (`--apps all`, `--test-session`, `--forget`, `--voice`, `--install-overlay`; `fry live log`, `fry live stats`). See [Fry Live](docs/user/live.md) |
 | `fry serve` | Serve the GUI on 127.0.0.1 and print its sign-in link (`--port`, `--host`; `fry serve stop`) |
 | `fry acp` / `fry mcp` | Run Fry as an ACP agent (for Zed, JetBrains or another manager) or as an MCP server |
-| `fry export [id]` | Write a session as Markdown (`--format json` for raw events, `-o file`) |
+| `fry routine [show\|ok\|remove <name>]` | Things Fry does the same way each time, without a model |
+| `fry export [id]` | Write a session as Markdown (`--format json` for raw events, `-o file`); `--receipt` writes what changed and how it was checked, for a pull request |
 | `fry extensions` | Skills, commands, agents, hooks and MCP servers found for this folder |
 | `fry workflow list\|run\|resume\|runs\|show` | Run workflows; `run <name> key=value …`, `resume <run-id>` |
 | `fry trust [path]` | Let a folder's settings allow tools, run hooks and start MCP servers |
@@ -54,6 +55,9 @@ ln -s "$PWD/packages/cli/dist/main.js" ~/.local/bin/fry
 | `fry memory` | What Fry remembers (`path` shows the files, `forget <words>` removes an entry) |
 | `fry gateway` | Run Fry for Telegram, scheduled jobs and webhooks; `setup`, `pending`, `pair <code>`, `revoke`, `status`, `--print-service` |
 | `fry cron add "<when>" "<prompt>"` | Schedule a prompt (`"every weekday at 9am"`, `"in 20 minutes"`, cron syntax); `brief`, `list`, `rm`, `pause`, `resume`, `run`, `log` |
+| `fry night <list> --budget <usd>` | Work through a list of tasks, each in its own copy of the project; `fry night` is the report, with `show`, `yes`, `no` and `go` |
+| `fry here` | Go on here with the session open on your phone, in the browser or by voice |
+| `fry offline` | What leaves this computer; `--offline` keeps everything on it |
 | `fry profiles` | List profiles; `--profile <name>` keeps separate config, keys, memory, chats and jobs |
 | `fry doctor` | What works, what does not, and how to fix it |
 | `fry update [check\|rollback]` | Update Fry, after asking; `rollback` goes back a version |
@@ -63,7 +67,7 @@ Options: `-m, --model` (`sonnet`, `opus`, `haiku`, `fable`, `gemini`, `demo`, an
 
 Fry uses the whole terminal window: the conversation scrolls in its own area and the input box stays at the bottom. When you quit, the conversation is printed to your normal terminal. `--inline`, or `"fullscreen": false` in the config, draws below your prompt instead, in the terminal's own scrollback.
 
-Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/receipt`, `/project`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/memory`, `/remember`, `/gateway`, `/delegate`, `/helpers`, `/goal`, `/review`, `/security-review`, `/theme`, `/keys`, `/doctor`, `/remote`, `/live`, `/voice`, `/exit`, plus your own commands and skills as `/name`.
+Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/sessions`, `/usage`, `/receipt`, `/change`, `/taste`, `/night`, `/phone`, `/here`, `/offline`, `/project`, `/thinking`, `/extensions`, `/workflow`, `/agents`, `/memory`, `/remember`, `/gateway`, `/delegate`, `/helpers`, `/goal`, `/review`, `/security-review`, `/theme`, `/keys`, `/doctor`, `/remote`, `/live`, `/routine`, `/try`, `/voice`, `/exit`, plus your own commands and skills as `/name`.
 
 - **Esc** interrupts the model and any running tools; work so far is kept.
 - **Mouse wheel, PageUp/PageDown, Home/End** scroll the conversation; **Ctrl+Shift+F** searches it. Dragging selects text and copies it to the clipboard.

@@ -35,7 +35,7 @@ VERSION = 2
 SHELL_NAME = "dev.fry.Live.Shell"
 SHELL_PATH = "/dev/fry/Live/Shell"
 # Argument signatures of the overlay extension's methods (§14.2).
-SHELL_METHODS = {"Version": ("()", "(s)"), "Windows": ("()", "(s)"), "Activate": ("(u)", "(b)"), "Show": ("(s)", None), "Status": ("(s)", None), "Ask": ("(ss)", None), "Answered": ("(s)", None), "Hide": ("(b)", None), "Clear": ("()", None), "Orb": ("(s)", None), "Marks": ("()", "(s)"), "State": ("()", "(s)")}
+SHELL_METHODS = {"Version": ("()", "(s)"), "Windows": ("()", "(s)"), "Activate": ("(u)", "(b)"), "Show": ("(s)", None), "Status": ("(s)", None), "Ask": ("(ss)", None), "Answered": ("(s)", None), "Hide": ("(b)", None), "Clear": ("()", None), "Orb": ("(s)", None), "Record": ("(b)", None), "Marks": ("()", "(s)"), "State": ("()", "(s)")}
 # A cached tree is used at most this long after it was read, even with no events (§14.5).
 TREE_CACHE_S = 3.0
 MAX_NODES = 2000
@@ -709,7 +709,7 @@ class Helper:
         self.voice = None
         self.player = None
         # Commands and answers from the overlay extension, whenever it is there.
-        for signal in ("Command", "Answer"):
+        for signal in ("Command", "Answer", "Pressed"):
             self.bus.signal_subscribe(SHELL_NAME, SHELL_NAME, signal, SHELL_PATH, None, Gio.DBusSignalFlags.NONE, self._on_shell, None)
 
     def _on_shell(self, _conn, _sender, _path, _iface, signal, params, *_):
@@ -718,6 +718,120 @@ class Helper:
             send({"event": "shell-command", "command": args[0]})
         elif signal == "Answer":
             send({"event": "shell-answer", "id": args[0], "decision": args[1]})
+        elif signal == "Pressed":
+            try:
+                self._pressed(json.loads(args[0]))
+            except (GLib.Error, ValueError) as e:
+                send({"event": "user-click", "app": "", "window": "", "button": "left", "x": 0, "y": 0, "chain": [], "problem": str(e)[:200]})
+
+    def _pressed(self, p):
+        """Say what the user pressed: the element at that place, and what it is in."""
+        for app in desktop_apps():
+            try:
+                if app.get_process_id() == p["pid"]:
+                    break
+            except GLib.Error:
+                continue
+        else:
+            return
+        px, py = p["x"], p["y"]
+        best = None
+        for i in range(app.get_child_count()):
+            top = app.get_child_at_index(i)
+            if top is None or top.get_component_iface() is None:
+                continue
+            t = Atspi.Component.get_extents(top, Atspi.CoordType.WINDOW)
+            if t.width <= 0 or t.height <= 0:
+                continue
+            for rect in (p["frame"], p["buffer"]):
+                off = abs(rect[2] - t.width) + abs(rect[3] - t.height)
+                if not p["popup"] and (top.get_name() or "") != p["title"]:
+                    off += 1000
+                if best is None or off < best[0]:
+                    best = (off, i, top, rect, t)
+        chain = []
+        window = p["title"]
+        entry = self._menu_entry(app) if p["popup"] else None
+        if entry is not None or best is not None:
+            _off, index, top, rect, t = best
+            x, y = int(px - rect[0] + t.x), int(py - rect[1] + t.y)
+            acc = entry or top
+            # Most toolkits answer with the next level only.
+            for _ in range(0 if entry is not None else MAX_DEPTH):
+                # A closed menu keeps its entries, and where they were.
+                if acc.get_role_name() == "menu":
+                    break
+                inner = self._below(acc, x, y)
+                if inner is None or inner == acc:
+                    break
+                acc = inner
+            while acc is not None and acc != app and len(chain) < 24:
+                role = acc.get_role_name()
+                if role == "application":
+                    break
+                password = role == "password text"
+                chain.append({"role": role, "name": "" if password else (acc.get_name() or ""), "path": self._path(acc, app), **({"password": True} if password else {})})
+                acc = acc.get_parent()
+        send({"event": "user-click", "app": app.get_name() or "", "window": window, "button": p["button"], "x": px, "y": py, "chain": chain})
+
+    def _below(self, acc, x, y):
+        """What an element shows at a place. Closed menus keep their entries and old places."""
+        try:
+            if acc.get_component_iface() is None:
+                return None
+            inner = Atspi.Component.get_accessible_at_point(acc, x, y, Atspi.CoordType.WINDOW)
+            if inner is None or inner == acc or inner.get_state_set().contains(Atspi.StateType.SHOWING):
+                return inner
+            for i in range(min(acc.get_child_count(), 300)):
+                child = acc.get_child_at_index(i)
+                if child is None or child.get_component_iface() is None or not child.get_state_set().contains(Atspi.StateType.SHOWING):
+                    continue
+                r = Atspi.Component.get_extents(child, Atspi.CoordType.WINDOW)
+                if r.x <= x < r.x + r.width and r.y <= y < r.y + r.height:
+                    return child
+        except GLib.Error:
+            pass
+        return None
+
+    def _path(self, acc, app):
+        path = []
+        while acc is not None and acc != app and len(path) < MAX_DEPTH + 2:
+            parent = acc.get_parent()
+            if parent is None:
+                break
+            i = acc.get_index_in_parent()
+            # Some toolkits count without the title bar, or do not say.
+            if i < 0 or parent.get_child_at_index(i) != acc:
+                i = next((n for n in range(min(parent.get_child_count(), 500)) if parent.get_child_at_index(n) == acc), -1)
+            path.append(i)
+            acc = parent
+        return list(reversed(path))
+
+    def _menu_entry(self, app):
+        """The entry of an open menu below the pointer: menus are windows of their own, which say
+        no place on Wayland, but the entry that is pointed at is marked."""
+        found, budget = None, [1500]
+
+        def walk(acc, depth):
+            nonlocal found
+            budget[0] -= 1
+            if budget[0] < 0 or depth > MAX_DEPTH:
+                return
+            role = acc.get_role_name()
+            if role in ("text", "terminal", "table", "tree table", "list box", "document web"):
+                return
+            if (role == "menu" or role.endswith("menu item")) and acc.get_state_set().contains(Atspi.StateType.SELECTED):
+                found = acc
+            for i in range(acc.get_child_count()):
+                child = acc.get_child_at_index(i)
+                if child is not None:
+                    walk(child, depth + 1)
+
+        try:
+            walk(app, 0)
+        except GLib.Error:
+            pass
+        return found
 
     def shell_present(self):
         try:
@@ -928,6 +1042,11 @@ class Helper:
         # Pointer barriers (GNOME's hot corner) clamp a move that crosses them to one axis; the
         # second move starts past them and lands.
         inp.motion(p["x"], p["y"])
+        if not getattr(inp, "pointed", False):
+            # Where no mouse was before, apps learn of one only now. Without a moment for that,
+            # the first press is lost.
+            inp.pointed = True
+            time.sleep(0.25)
         inp.motion(p["x"], p["y"])
         if p.get("button"):
             code = BTN.get(p["button"], BTN["left"])
@@ -940,9 +1059,31 @@ class Helper:
                 inp.button(code, True)
                 time.sleep(0.03)
                 inp.button(code, False)
+        if p.get("drag"):
+            self.drag(inp, (p["x"], p["y"]), (p["toX"], p["toY"]))
         if p.get("scroll"):
             inp.axis(0, int(p["scroll"]))
         return {"ok": True}
+
+    def drag(self, inp, start, end):
+        """Hold the button and move, in steps: toolkits begin a drag only after some way, and look
+        at what is below at each step."""
+        time.sleep(0.05)
+        inp.button(BTN["left"], True)
+        try:
+            time.sleep(0.12)
+            steps = max(12, min(40, int(max(abs(end[0] - start[0]), abs(end[1] - start[1])) / 15)))
+            for i in range(1, steps + 1):
+                inp.motion(start[0] + (end[0] - start[0]) * i / steps, start[1] + (end[1] - start[1]) * i / steps)
+                time.sleep(0.012)
+            # Once more on the spot: some lists only then say where it would go.
+            time.sleep(0.08)
+            inp.motion(end[0] + 1, end[1])
+            time.sleep(0.12)
+            inp.motion(end[0], end[1])
+            time.sleep(0.05)
+        finally:
+            inp.button(BTN["left"], False)
 
     def m_frame(self, p):
         inp = self.need_input()
@@ -1068,6 +1209,19 @@ class Helper:
         else:
             self.watching = False
         return {"ok": True}
+
+    def m_record(self, p):
+        """Say what the user presses, while they show Fry how something is done. Only presses:
+        Wayland tells nobody else's keys, and Fry would not ask."""
+        on = bool(p.get("on", True))
+        if on and not self.shell_present():
+            raise Fail("Watching what you do needs Fry's overlay on this desktop: fry live --install-overlay, then log out and in once.")
+        try:
+            self.shell_call("Record", [on])
+        except GLib.Error:
+            if on:
+                raise Fail("Fry's overlay on this desktop is an older one, which cannot watch: fry live --install-overlay, then log out and in once.")
+        return {"ok": True, "keys": False}
 
     def m_listen(self, p):
         if self.voice is not None:

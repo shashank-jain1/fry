@@ -118,6 +118,7 @@ static class Driver {
       case "hello": return new Json { { "version", VERSION }, { "backend", "windows" }, { "platform", "windows" }, { "shell", "windows" }, { "apps", Apps.Running().Count } };
       case "takeover": { bool on = false; Ui.Do(delegate { on = Input.StartWatching(); }); return new Json { { "available", on } }; }
       case "watch": { bool on = false; Ui.Do(delegate { on = Input.StartWatching(); }); Input.Watch(p.Bool("on") != false); return new Json { { "ok", on } }; }
+      case "record": { bool on = false; Ui.Do(delegate { on = Input.StartWatching(); }); if (!on) throw new Fail("Windows does not let Fry see what you press."); Input.Record(p.Bool("on") != false); return new Json { { "ok", true }, { "keys", true } }; }
       case "locked": return new Json { { "locked", Native.Locked() } };
       case "start_input": Ui.Do(delegate { Input.StartWatching(); }); return new Json();
       case "listen": if (voice != null) voice.Stop(); voice = null; voice = new Voice(p); return ok;
@@ -146,7 +147,10 @@ static class Driver {
         return ok;
       }
       case "pointer": {
-        int x = p.Int("x", 0) + Shot.Origin.X, y = p.Int("y", 0) + Shot.Origin.Y;
+        // Elements say where they are on the screen; places in a picture count from its corner.
+        bool onScreen = p.Bool("onScreen") == true;
+        int ox = onScreen ? 0 : Shot.Origin.X, oy = onScreen ? 0 : Shot.Origin.Y;
+        int x = p.Int("x", 0) + ox, y = p.Int("y", 0) + oy;
         var app = InFront(p);
         bool own = false;
         Ui.Do(delegate { own = Ui.Overlay.Interactive(new System.Drawing.Point(x, y)); });
@@ -157,6 +161,15 @@ static class Driver {
           if (!app.Windows.Any(w => w.Handle == h || w.Pid == pid)) throw new Fail("Another app is at that point, not " + app.Name + ", so Fry did not click.");
         }
         if (p.Str("button") != null) Input.Click(x, y, p.Str("button"), p.Bool("double") == true);
+        if (p.Bool("drag") == true) {
+          int tx = p.Int("toX", 0) + ox, ty = p.Int("toY", 0) + oy;
+          if (app != null) {
+            IntPtr t = Native.GetAncestor(Native.WindowFromPoint(new POINT { X = tx, Y = ty }), 2);
+            int tp = Native.Pid(t);
+            if (!app.Windows.Any(w => w.Handle == t || w.Pid == tp)) throw new Fail(app.Name + " is not what is at the place to drop it, so Fry did not drag.");
+          }
+          Input.Drag(x, y, tx, ty);
+        } else if (p.Bool("hover") == true) Input.Hover(x, y);
         if (p.Int("scroll", 0) != 0) Input.Wheel(x, y, p.Int("scroll", 0));
         return ok;
       }

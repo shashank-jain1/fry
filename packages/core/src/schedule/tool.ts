@@ -8,6 +8,8 @@ interface Args {
   action: "create" | "list" | "remove" | "pause" | "resume";
   when?: string;
   prompt?: string;
+  routine?: string;
+  values?: Record<string, string>;
   name?: string;
   mode?: PermissionMode;
   budget_usd?: number;
@@ -27,6 +29,7 @@ export const scheduleTool: Tool<Args> = {
   description: [
     "Schedule a prompt to run later or repeatedly, in a fresh session; its reply is sent to the user (to this chat when talking through a chat app).",
     'action: create (when = a phrase like "every weekday at 9am", "every 2 hours", "tomorrow at 18:00", "in 20 minutes", or a cron expression; prompt = what the run should do, written to stand alone), list, remove/pause/resume (id).',
+    "Give routine (and values it needs) in place of prompt to do one of the user's routines on their screen, without a model.",
     "Runs are read-only (plan mode) unless mode says otherwise; each has a budget (budget_usd, default 0.50).",
     "By default a run that finds nothing worth reporting stays silent; set report_always for reminders that must always arrive.",
   ].join(" "),
@@ -36,6 +39,8 @@ export const scheduleTool: Tool<Args> = {
       action: { type: "string", enum: ["create", "list", "remove", "pause", "resume"] },
       when: { type: "string", description: "When to run, in words or as a cron expression" },
       prompt: { type: "string", description: "What each run should do" },
+      routine: { type: "string", description: "A routine of the user's to do, in place of prompt" },
+      values: { type: "object", description: "What the routine needs, by name", additionalProperties: { type: "string" } },
       name: { type: "string", description: "A short name for the job" },
       mode: { type: "string", enum: ["plan", "ask", "auto-edit", "auto", "full"], description: "Permission mode for runs; default plan" },
       budget_usd: { type: "number", description: "Most a run may spend, in US dollars" },
@@ -46,7 +51,7 @@ export const scheduleTool: Tool<Args> = {
   },
   describe(args) {
     if (args.action === "create") {
-      return { subject: `create ${args.when ?? ""}`, paths: [], title: `Schedule "${args.name ?? args.prompt?.slice(0, 60) ?? "a job"}" ${args.when ?? ""} (${args.mode ?? "plan"} mode)`, permission: "exec" };
+      return { subject: `create ${args.when ?? ""}`, paths: [], title: args.routine ? `Schedule your routine ${args.routine} ${args.when ?? ""}: it uses your screen then` : `Schedule "${args.name ?? args.prompt?.slice(0, 60) ?? "a job"}" ${args.when ?? ""} (${args.mode ?? "plan"} mode)`, permission: "exec" };
     }
     if (args.action === "resume") return { subject: `resume ${args.id ?? ""}`, paths: [], title: `Resume scheduled job ${args.id ?? ""}`, permission: "exec" };
     if (args.action === "list") return { subject: "list", paths: [], title: "List scheduled jobs", permission: "meta" };
@@ -63,10 +68,16 @@ export const scheduleTool: Tool<Args> = {
       switch (args.action) {
         case "create": {
           if (!args.when?.trim()) throw new ToolError("create needs when.");
-          if (!args.prompt?.trim()) throw new ToolError("create needs prompt.");
+          const values = Object.fromEntries(Object.entries(args.values ?? {}).map(([k, v]) => [k, String(v)]));
+          if (args.routine) {
+            // The screen is the owner's.
+            if (!jobs.routineProblem || defaults.scope === "own") throw new ToolError("Routines cannot be scheduled from here.");
+            const problem = jobs.routineProblem(args.routine, values);
+            if (problem) throw new ToolError(problem);
+          } else if (!args.prompt?.trim()) throw new ToolError("create needs prompt or routine.");
           const job = store.add({
             when: args.when,
-            prompt: args.prompt,
+            ...(args.routine ? { routine: { name: args.routine, values } } : { prompt: args.prompt! }),
             ...(args.name ? { name: args.name } : {}),
             deliver: defaults.deliver,
             cwd: defaults.cwd,

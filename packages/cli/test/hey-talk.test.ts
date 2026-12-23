@@ -2,6 +2,7 @@ import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeHelper, mailApp } from "../../live/test/fake-helper.js";
+import { heyCommand } from "../src/assistant/command.js";
 import { closest } from "../src/assistant/sounds.js";
 import { closeReason, setupMessage } from "../src/assistant/gemini-live.js";
 import { Learned } from "../src/assistant/learn.js";
@@ -304,6 +305,17 @@ describe("Gemini Live", () => {
     await wait(() => t.assistant.state === "listening", "listening for more");
   });
 
+  it("asks what can wait when the user pauses, though the model ends its turn meanwhile", async () => {
+    const t = await talk({ config: { followUpSeconds: 1 } });
+    await call(t);
+    t.gemini.hears("Hey Fry, make it quieter");
+    t.gemini.calls("1", "ask_later", { question: "Shall I mute it at night?" });
+    await wait(() => t.gemini.results.length === 1, "the result");
+    await pause(30);
+    t.gemini.turnDone();
+    await wait(() => t.shown().some((o) => o.text?.includes("Shall I mute it at night?")), "the question");
+  });
+
   it("shows the answer when it has no voice", async () => {
     const t = await talk({ config: { speak: false } });
     await call(t);
@@ -313,6 +325,28 @@ describe("Gemini Live", () => {
     await wait(() => t.notes.includes("About 8849 metres."), "the answer");
     expect(t.helper.played).toBe(0);
   });
+
+  it("takes a bare yes to its own offer to remember, whatever the model makes of it", async () => {
+    const t = await talk({ config: { followUpSeconds: 1 } });
+    const act = { calls: [{ name: "live_act", args: { app: "geary", actions: [{ do: "set", ref: "e1", text: "mia" }, { do: "set", ref: "e2", text: "Report" }, { do: "toggle", ref: "e3", on: true }] } }] };
+    await call(t);
+    for (const time of [1, 2]) {
+      t.provider.queue({ calls: [{ name: "live_look", args: { app: "geary" } }] }, act, { text: "Done." });
+      t.gemini.hears("Prepare the weekly report");
+      // The model puts it differently each time.
+      t.gemini.calls(String(time), "do_task", { request: `Fill in the report, please (${time})` });
+      await wait(() => t.gemini.results.length === time, `time ${time}`);
+      t.gemini.turnDone();
+      // It learns what is asked for again, not what is said twice in a row.
+      if (time === 1) await pause(1100);
+    }
+    await wait(() => t.shown().some((o) => o.text?.includes("Shall I remember how to do that?")), "the offer");
+    t.gemini.hears("Yes.");
+    t.gemini.says("Great!");
+    t.gemini.turnDone();
+    await wait(() => t.routines.list().length === 1, "the routine");
+    expect(t.routines.list()[0]).toMatchObject({ name: "prepare-the-weekly-report" });
+  }, 15_000);
 
   it("gives bigger things to Fry's own agent, and takes only the user's yes", async () => {
     const t = await talk();
@@ -371,4 +405,35 @@ describe("Gemini Live", () => {
     expect(m.setup.sessionResumption).toEqual({ handle: "h" });
     expect(m.setup.tools[0].functionDeclarations[0]).toEqual({ name: "a", description: "b", behavior: "NON_BLOCKING" });
   });
+});
+
+describe("fry hey speakers", () => {
+  const run = async (self: boolean, user: boolean) => {
+    const lines: string[] = [];
+    const helper = open();
+    helper.playMs = 60;
+    let said = 0;
+    const speaker = {
+      say: async () => {},
+      cancel: () => {},
+      render: async () => {
+        // What the microphone gets while each sentence plays: the first shows how loud Fry comes back, the last is the one the user speaks over.
+        const loud = ++said > 2 && (said <= 4 ? self : user);
+        for (let i = 0; i < 40; i++) setTimeout(() => helper.mic(loud ? 14_000 : 60), 5 + i);
+        return { pcm: Buffer.alloc(9600), rate: 24_000 };
+      },
+    };
+    const code = await heyCommand(["speakers"], { dataDir: folder(), config: {}, print: (l: string) => void lines.push(l), notify: () => {}, transcriber: () => ({ name: "t", transcribe: async () => "" }), openSession: () => Promise.reject(new Error("no")), helper, speaker } as never);
+    return { code, text: lines.join("\n"), helper };
+  };
+
+  it("says whether it hears itself, and whether it hears the user", async () => {
+    const [good, echo, deaf] = await Promise.all([run(false, true), run(true, true), run(false, false)]);
+    expect(good.code, good.text).toBe(0);
+    expect(good.text).toContain("✓ It did not take its own voice for yours.");
+    expect(good.text).toContain("✓ It heard you");
+    expect(echo.code).toBe(1);
+    expect(echo.text).toContain("because it heard itself");
+    expect(deaf.text).toContain("✗ It did not notice you.");
+  }, 15_000);
 });

@@ -45,9 +45,11 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `theme` | name | `fry` | `fry`, `fry-light`, `contrast`, `plain`, or one of yours |
 | `keybindings` | path | `~/.config/fry/keybindings.json` | The key bindings file |
 | `statusLine` | `{ command, position }` | none | Your own status line; `position` is `below` or `replace` |
+| `offline` | boolean | `false` | Nothing leaves this computer, the same as `--offline`; see [permissions-and-safety.md](permissions-and-safety.md#offline). User config only |
+| `taste` | boolean | `true` | Note, on this computer only, what you change in Fry's code, for `/taste` |
 | `updates` | `{ "check": true }` | off | Look for a newer release at most once a day and say so |
-| `assistant` | `{ ask, voice, pace, names, listen, look, speak, replies, engine, gemini, learn, followUpSeconds, model, apps }` | none | Hey Fry, the voice assistant; `fry hey setup` asks for most of it. User config only; see [hey-fry.md](hey-fry.md#settings) |
-| `live` | `{ apps, blackout, maxActions, previewMs, voice }` | none | Fry Live: default apps, apps and window titles never read, the action limit, the overlay's preview time, and voice (mode, wake word, spoken replies, speech to text). User config only; see [live.md](live.md#settings) |
+| `assistant` | `{ ask, voice, language, pace, names, listen, look, speak, replies, engine, gemini, learn, followUpSeconds, model, apps }` | none | Hey Fry, the voice assistant; `fry hey setup` asks for most of it. User config only; see [hey-fry.md](hey-fry.md#settings) |
+| `live` | `{ apps, blackout, access, journal, maxActions, previewMs, voice }` | none | Fry Live: default apps, apps and window titles never read, what may be done in each app, the list of what was done, the action limit, the overlay's preview time, and voice (mode, wake word, spoken replies, speech to text). User config only; see [live.md](live.md#settings) |
 | `search` | `{ "searxng": "http://localhost:8080" }` | none | Your own SearXNG for web searches; its settings must allow the `json` format. Or save a Brave key with `fry auth set brave`. User config only |
 | `mcpServers`, `hooks` | objects | none | See [extending.md](extending.md) |
 

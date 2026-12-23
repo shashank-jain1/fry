@@ -437,7 +437,10 @@ final class Overlay: NSObject {
     self.item = item
     let paused = status.string("state") == "paused"
     let app = status.string("app").map { " · \($0)" } ?? ""
-    item.button?.title = paused ? "Fry ❚❚" : "Fry ●\(app)"
+    let watching = status.string("state") == "watching"
+    item.button?.title = paused ? "Fry ❚❚" : watching ? "" : "Fry ●\(app)"
+    // Red for as long as Fry sees what the user does.
+    item.button?.attributedTitle = watching ? NSAttributedString(string: "Fry ● watching", attributes: [.foregroundColor: NSColor.systemRed]) : NSAttributedString(string: item.button?.title ?? "")
     let menu = NSMenu()
     menu.autoenablesItems = false
     func line(_ s: String) {
@@ -448,7 +451,7 @@ final class Overlay: NSObject {
     line("\(status.int("actions") ?? 0) actions\(status.string("cost").map { " · \($0)" } ?? "")\(status.string("voice").map { " · \($0)" } ?? "")")
     for next in (status["next"] as? [String] ?? []).prefix(6) { line("next: \(next)") }
     menu.addItem(.separator())
-    for (title, c) in [(paused ? "Resume" : "Pause", "toggle"), ("Stop", "stop"), ("Talk", "talk")] {
+    for (title, c) in watching ? [("Done", "stop")] : [(paused ? "Resume" : "Pause", "toggle"), ("Stop", "stop"), ("Talk", "talk")] {
       let i = NSMenuItem(title: title, action: #selector(chosen(_:)), keyEquivalent: "")
       i.target = self
       i.representedObject = c

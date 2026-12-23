@@ -1,10 +1,11 @@
 /**
  * `fry gateway …` (Phase 5 §5, §6): run the gateway, set up Telegram, approve pairing codes.
  */
+import { lastElsewhere, NO_PHONE, offerToPhone } from "../handover.js";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type JobStore, Redactor, wrapUntrusted } from "@fry/core";
+import { type EventLog, type JobStore, Redactor, wrapUntrusted } from "@fry/core";
 import type { AuthStore } from "../auth.js";
 import { AccessStore } from "./access.js";
 import { Gateway, type GatewayConfig, expandHome } from "./core.js";
@@ -48,7 +49,16 @@ export function telegramToken(auth: AuthStore, env: NodeJS.ProcessEnv = process.
   return env.TELEGRAM_BOT_TOKEN?.trim() || auth.get("telegram");
 }
 
+/** Move a session to the owner's chat. Undefined when it is on its way, else why it cannot go. */
+export function sendToPhone(dataDir: string, id: string): string | undefined {
+  if (!gatewayStatus(dataDir)?.platforms.length || !new AccessStore(dataDir).ownerChat()) return NO_PHONE;
+  offerToPhone(dataDir, id);
+  return undefined;
+}
+
 export interface GatewayCommandContext {
+  /** The sessions, so that they can move between places. */
+  log?: EventLog;
   dataDir: string;
   configDir: string;
   auth: AuthStore;
@@ -66,6 +76,8 @@ export interface GatewayCommandContext {
   fetch?: typeof fetch;
   /** Fry Live for the owner's chat (Phase 8 §14.5). */
   live?: ConstructorParameters<typeof Gateway>[0]["live"];
+  routine?: ConstructorParameters<typeof Gateway>[0]["routine"];
+  routineProblem?: ConstructorParameters<typeof Gateway>[0]["routineProblem"];
 }
 
 export const GATEWAY_USAGE = `fry gateway                 Run the gateway: chat (Telegram), scheduled jobs and webhooks, until Ctrl+C
@@ -185,6 +197,9 @@ async function runGateway(ctx: GatewayCommandContext, access: AccessStore): Prom
     ...(ctx.memory ? { memory: ctx.memory } : {}),
     ...(ctx.notify ? { notify: ctx.notify } : {}),
     ...(ctx.live ? { live: ctx.live } : {}),
+    ...(ctx.routine ? { routine: ctx.routine } : {}),
+    ...(ctx.routineProblem ? { routineProblem: ctx.routineProblem } : {}),
+    ...(ctx.log ? { elsewhere: (here?: string) => lastElsewhere(ctx.log!, ctx.dataDir, here) } : {}),
     log,
   });
   let bot: string | undefined;
@@ -236,6 +251,7 @@ async function runGateway(ctx: GatewayCommandContext, access: AccessStore): Prom
   heartbeat();
   const scheduler = new Scheduler({ jobs: ctx.jobs, run: (job, at) => gateway.run(Gateway.jobTask(job, at)), log, onTick: heartbeat });
   scheduler.start();
+  const offHandover = ctx.log ? gateway.watchHandover(ctx.log) : undefined;
   const jobs = ctx.jobs.list().filter((j) => j.enabled).length;
   ctx.print(
     [
@@ -251,6 +267,7 @@ async function runGateway(ctx: GatewayCommandContext, access: AccessStore): Prom
     process.once("SIGTERM", resolve);
   });
   log("gateway: stopping");
+  offHandover?.();
   await scheduler.stop();
   await webhooks?.stop();
   await gateway.stop();

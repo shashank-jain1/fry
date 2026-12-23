@@ -1,9 +1,17 @@
-import type { LiveHost, Session } from "@fry/core";
-import { type FryLive, type HelperApi, type LiveConfig, parseApps, type Speaker, startLive, systemSpeaker, type Transcriber, VoiceControl, type VoiceIntent, type VoiceMode } from "@fry/live";
+import type { AnyTool, LiveHost, Session } from "@fry/core";
+import { type FryLive, type HelperApi, type LiveConfig, liveLog, parseApps, type Routines, setLiveAccess, type Speaker, startLive, systemSpeaker, type Transcriber, VoiceControl, type VoiceIntent, type VoiceMode } from "@fry/live";
 import type { LiveControl } from "@fry/tui";
+import { desktopProject, tryPrompt, tryStartTool } from "./try-command.js";
+import type { RoutineRunner } from "./routine-run.js";
+import { tryReport } from "./try-report.js";
+import { frontApp, keepShown, startWatching, type Watching } from "./watch-command.js";
+import { askYes, doRoutine, riskyApp, routineFiles, saveRoutine } from "./routine-command.js";
 
-const SUBCOMMANDS = new Set(["pause", "resume", "stop", "apps", "status"]);
+const SUBCOMMANDS = new Set(["pause", "resume", "stop", "apps", "status", "undo", "log"]);
+/** Tools that change nothing: what is done on the screen beside them is still all there is to remember. */
+export const LOOKS_ONLY = /^(live_|read$|grep$|glob$|ask_user$|todo|web_|session_|memory|skill$|page$)/;
 const GROUP = "live";
+const TRY = "try";
 const mac = process.platform === "darwin";
 const example = mac ? "safari,notes" : "firefox,files";
 /** The user's hand is still on the keyboard or mouse from asking, or from answering an approval. */
@@ -15,6 +23,9 @@ export interface LiveControlOptions {
   config?: LiveConfig;
   /** fry live --test-session: drive a new private GNOME session, not the desktop. */
   testSession?: boolean;
+  /** The user's routines and app cards (Phase 15). */
+  routines?: Routines;
+  cardsDir?: string;
   /** Where to say things outside a command's answer (the helper stopped, a pause). */
   notice?(text: string): void;
   /** A helper already running (tests). */
@@ -41,6 +52,12 @@ export type LiveControlHandle = LiveControl & {
   session(): Session | undefined;
   voiceControl(): VoiceControl | undefined;
   voice(arg: string, session?: Session): ReturnType<NonNullable<LiveControl["voice"]>>;
+  /** /routine with what followed it. */
+  routine(arg: string, session: Session): ReturnType<LiveControl["command"]>;
+  /** /watch with what followed it: the user shows Fry how something is done. */
+  watch(arg: string, session: Session): ReturnType<LiveControl["command"]>;
+  /** /try with what followed it. */
+  try(arg: string, session: Session): ReturnType<LiveControl["command"]>;
 };
 
 export function liveControl(opts: LiveControlOptions): LiveControlHandle {
@@ -49,6 +66,9 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
   let unwatch: (() => void) | undefined;
   let voice: VoiceControl | undefined;
   let notBefore = 0;
+  /** A routine that runs, without the model. */
+  let routine: AbortController | undefined;
+  let watching: Watching | undefined;
   const grace = (ms: number) => (notBefore = Math.max(notBefore, Date.now() + ms));
   const voiceConfig = opts.config?.voice ?? {};
   /** Approvals go to the overlay's bar too; whichever answer comes first wins (§14.2). */
@@ -60,7 +80,11 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
       else if (e.type === "permission.resolved") {
         grace(ANSWERED_MS);
         live.controller.answered(e.callId);
-      } else if (e.type === "user.message") grace(ASKED_MS);
+      } else if (e.type === "user.message") {
+        grace(ASKED_MS);
+        live.controller.newRequest();
+      } else if (e.type === "question.closed") grace(ANSWERED_MS);
+      else if (e.type === "tool.started" && !LOOKS_ONLY.test(e.call.name)) live.controller.otherStep(e.call.name);
       else if (e.type === "assistant.message" && e.stopReason === "stop" && voice) {
         const text = e.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
         if (text.trim()) void voice.speak(text);
@@ -95,6 +119,12 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
         interrupt: () => session?.abort(),
         respond: (id, decision, feedback) => session?.respond(id, { decision: decision === "allow" ? "allow-once" : "deny", ...(feedback ? { feedback } : {}) }),
         send: (text) => void session?.prompt(text),
+        // Said while it works, it is a correction: the step that runs is cut short, and the work goes on with it.
+        correct: (text) => {
+          if (!session?.steerable) return false;
+          void session.promptNow(text).catch((e: unknown) => opts.notice?.(e instanceof Error ? e.message : String(e)));
+          return true;
+        },
         command: (c) => {
           if (c === "pause") started.controller.pause("paused by voice");
           else if (c === "resume") void started.controller.resume().catch((e: unknown) => opts.notice?.(e instanceof Error ? e.message : String(e)));
@@ -125,20 +155,23 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
   const end = async () => {
     await voiceOff();
     const was = live;
+    await watching?.show.stop().catch(() => {});
+    watching = undefined;
     live = undefined;
     unwatch?.();
     unwatch = undefined;
     session?.detachTools(GROUP);
+    session?.detachTools(TRY);
     changed();
     await was?.close();
   };
 
-  const start = async (apps: string[] | "all", target: Session) => {
+  const start = async (apps: string[] | "all", target: Session, testSession = opts.testSession === true) => {
     const started = await startLive({
       dataDir: opts.dataDir,
       apps,
       ...(opts.config ? { config: opts.config } : {}),
-      ...(opts.testSession ? { testSession: true } : {}),
+      ...(testSession ? { testSession: true } : {}),
       ...(opts.helper ? { helper: opts.helper } : {}),
       // Claude Code takes pictures in a tool's result, whatever Fry knows of its model.
       imagesAllowed: () => session?.model.images === true || (session?.model.provider === "agent" && session.attachedToolsReach() === true),
@@ -150,7 +183,10 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
           void end();
         }
       },
-      working: () => session === undefined || (session.busy && session.pendingApprovals.length === 0 && Date.now() >= notBefore),
+      ...(opts.routines ? { routines: opts.routines } : {}),
+      ...(opts.cardsDir ? { cardsDir: opts.cardsDir } : {}),
+      risky: riskyApp,
+      working: () => session === undefined || ((session.busy || (routine !== undefined && session.pendingQuestions.length === 0)) && session.pendingApprovals.length === 0 && Date.now() >= notBefore),
       onProgress: (text) => opts.notice?.(text),
       onAnswer: (id, decision) => session?.respond(id, { decision: decision === "allow" ? "allow-once" : "deny" }),
       onCommand: (command) => {
@@ -164,6 +200,7 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
       onPause: (reason) => {
         // The user has the mouse or keyboard: Fry stops at once and waits.
         session?.abort();
+        routine?.abort();
         opts.notice?.(`Live control paused: ${reason}. /live resume when Fry should carry on.`);
       },
     });
@@ -209,8 +246,111 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
       }
       return { level: "info", text: "/voice on | off | talk | status | wake | open" };
     },
+    async routine(arg, target) {
+      const store = opts.routines;
+      if (!store) return { level: "info", text: "Routines are not available here." };
+      const files = await routineFiles(store, arg, (question, text) => askYes(target, question, new AbortController().signal, { plan: text }));
+      if (files) return files;
+      const [sub, ...rest] = arg.trim().split(/\s+/);
+      if (!live) return { level: "info", text: `Start live control first: /live <apps|all>, then /routine ${arg.trim()}.` };
+      if (sub === "save") return { level: "success", text: saveRoutine(store, live.controller, rest.join(" ")) };
+      if (routine || target.busy) return { level: "info", text: "Fry is working. Wait until it is done, or press Esc." };
+      routine = new AbortController();
+      grace(ASKED_MS);
+      try {
+        const { signal } = routine;
+        const out = await doRoutine(store, live.controller, sub === "run" ? rest.join(" ") : arg, (why) => askYes(target, `${why}. Go on?`, signal, { from: "The routine" }), signal);
+        if (out.ok) return { level: "success", text: out.text };
+        if (signal.aborted || out.refused) return { level: "info", text: out.text };
+        // Something is not as it was: the model looks, and does the rest.
+        void target.prompt(`I started my routine with /routine ${arg.trim()}.\n${out.text}\n\nLook at the app and do the rest.`).catch((e: unknown) => opts.notice?.(e instanceof Error ? e.message : String(e)));
+        return { level: "warning", text: `${out.problem ?? "It did not go as before."} The model goes on from step ${out.done + 1}.` };
+      } finally {
+        routine = undefined;
+      }
+    },
+    async watch(arg, target) {
+      const store = opts.routines;
+      if (!store) return { level: "info", text: "Routines are not available here." };
+      const word = arg.trim().toLowerCase();
+      const finish = async (own?: string) => {
+        const was = watching!;
+        watching = undefined;
+        const shown = await was.show.stop(own);
+        if (was.own) await end();
+        return { was, shown };
+      };
+      if (word === "done" || word === "cancel" || word === "stop") {
+        if (!watching || !live) return { level: "info", text: "I am not watching. /watch <what it is>, such as /watch send the weekly report." };
+        const { was, shown } = await finish(await frontApp(live));
+        return word === "cancel" ? { level: "info", text: "Stopped watching. Nothing is kept." } : keepShown(target, store, shown, was.words);
+      }
+      if (watching) return { level: "info", text: "I am watching already. /watch done when you are finished, /watch cancel to forget it." };
+      if (target.busy) return { level: "info", text: "Fry is working. Wait until it is done, or press Esc." };
+      const own = live === undefined;
+      if (live && session !== target) return { level: "info", text: "Live control is on in another session. /live stop there first." };
+      if (own) {
+        await start("all", target);
+      }
+      try {
+        watching = await startWatching(live as unknown as FryLive, arg, own, () => {
+          void finish()
+            .then(({ was, shown }) => keepShown(target, store, shown, was.words))
+            .then((out) => opts.notice?.(out.text))
+            .catch((e: unknown) => opts.notice?.(e instanceof Error ? e.message : String(e)));
+        });
+      } catch (error) {
+        if (own) await end();
+        return { level: "warning", text: error instanceof Error ? error.message : String(error) };
+      }
+      return { level: "success", text: `Show me${watching.words ? ` how to ${watching.words}` : ""}: do it once, at your own pace. I keep which controls you use and what you fill in, not your keys, and no passwords. Fry's mark is red for as long as I watch.\nThen choose Done in that mark, or type /watch done here. /watch cancel forgets it.` };
+    },
+    async try(arg, target) {
+      const flag = /(?:^|\s)--app(?=\s|$)/;
+      const what = arg.replace(flag, " ").trim();
+      if (target.busy) return { level: "info", text: "Fry is working. Wait until it is done, or press Esc." };
+      let level: "info" | "warning" = "info";
+      let said = "Trying it.";
+      let starts: AnyTool[] = [];
+      let own = false;
+      if (live && session !== target) return { level: "info", text: "Live control is on in another session. /live stop there first." };
+      if (!live && (flag.test(arg) || desktopProject(target.cwd))) {
+        const reach = target.attachedToolsReach();
+        if (reach !== true) return { level: "warning", text: reach };
+        if (process.platform !== "linux" && !opts.helper) return { level: "info", text: "This is a desktop app, and here Fry can only try it on your own desktop. Start the app, then /live <its name>, then /try again." };
+        try {
+          const { privateSession, helper } = await start("all", target, true).then(() => live as unknown as FryLive);
+          own = true;
+          if (privateSession) starts = [tryStartTool(privateSession, helper, target.cwd)];
+          said = "Trying it on a private desktop: nothing happens on yours.";
+        } catch (error) {
+          return { level: "warning", text: `The private desktop did not start: ${error instanceof Error ? error.message : String(error)}\nTo try the app on your own desktop: start it, then /live <its name>, then /try again.` };
+        }
+      }
+      // An agent that takes no tools of Fry's reports in words alone.
+      const report = target.attachedToolsReach() === true ? tryReport(opts.dataDir, target.id.slice(-6), () => live as unknown as FryLive | undefined) : undefined;
+      if (report) target.attachTools(TRY, [...starts, report.tool]);
+      const off = target.subscribe((e) => {
+        if (e.type !== "turn.idle") return;
+        off();
+        target.detachTools(TRY);
+        const last = target.events().findLast((x) => x.type === "assistant.message");
+        const words = last?.type === "assistant.message" ? last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n").trim() : "";
+        try {
+          const file = report?.finish({ asked: what || "Trying the app", said: words });
+          if (file) opts.notice?.(`The report with its pictures: ${file}`);
+        } catch (error) {
+          opts.notice?.(`The report was not written: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        if (own) void end();
+      });
+      void target.prompt(`/try${what ? ` ${what}` : ""}\n\n<command-expansion name="try">\n${tryPrompt(what, own ? "private" : live ? "desktop" : "none")}\n</command-expansion>`).catch((e: unknown) => opts.notice?.(e instanceof Error ? e.message : String(e)));
+      return { level, text: said };
+    },
     async command(arg, target) {
       const word = arg.trim().split(/\s+/)[0] ?? "";
+      if (word === "log") return { level: "info", text: liveLog(opts.dataDir) };
+      if (!live && word === "apps" && arg.includes("=")) return { level: "info", text: setLiveAccess(opts.dataDir, arg.trim().slice(4)).text };
       if (!live) {
         if (SUBCOMMANDS.has(word)) return { level: "info", text: `Live control is off. /live <apps|all> starts it, e.g. /live ${example}.` };
         const apps = arg.trim() ? parseApps(arg) : opts.config?.apps;
@@ -219,7 +359,7 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
         if (reach !== true) return { level: "warning", text: reach };
         return { level: "success", text: await start(apps, target) };
       }
-      if (!SUBCOMMANDS.has(word)) return { level: "info", text: "Live control is already on. /live apps <a,b> changes the apps; /live stop ends it." };
+      if (!SUBCOMMANDS.has(word)) return { level: "info", text: "Live control is already on. /live apps <a,b> changes the apps; /live undo takes the last steps back; /live stop ends it." };
       if (word === "stop") {
         await end();
         return { level: "info", text: "Live control stopped; the live tools are gone from this session." };
@@ -246,8 +386,16 @@ export function liveControl(opts: LiveControlOptions): LiveControlHandle {
  * What a workflow's `live:` step uses (Phase 8 §14.5): this terminal's live control, for the
  * step's session, stopped when the step ends. The engine has already asked the user.
  */
-export function liveWorkflowHost(control: LiveControlHandle): LiveHost {
+export function liveWorkflowHost(control: LiveControlHandle, routine?: RoutineRunner): LiveHost {
   return {
+    ...(routine
+      ? {
+          routine: (run) => {
+            if (control.running()) throw new Error("live control is on in this terminal: /live stop first");
+            return routine(run);
+          },
+        }
+      : {}),
     async start(apps, session) {
       if (control.running()) throw new Error("live control is already on in this terminal: /live stop first, or drop live: from the step");
       const out = await control.command(apps === "all" ? "all" : apps.join(","), session);

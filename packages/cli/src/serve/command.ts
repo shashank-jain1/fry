@@ -1,9 +1,10 @@
+import { isHere, isOffline } from "../offline.js";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type AgentSpec, type Delivery, type EventLog, JobStore, MemoryStore, type ModelProvider } from "@fry/core";
+import { type AgentSpec, type Delivery, type EventLog, JobStore, MemoryStore, type ModelProvider, type Session } from "@fry/core";
 import type { GatewayControl } from "@fry/tui";
 import { delegateLauncher } from "../delegate.js";
 import type { WorkerHost } from "../worker.js";
@@ -59,6 +60,7 @@ export interface ServeHostOptions {
   checks?: string[];
   agents?(): AgentSpec[];
   agentsReport?(): string;
+  offlineReport?(session: Session): string;
   agentModels?(agentId: string, cwd: string): Promise<{ id: string; name?: string; description?: string }[]>;
   doctor?(): Promise<string>;
   gateway?: GatewayControl;
@@ -71,6 +73,7 @@ export interface ServeHostOptions {
   /** Fry Live for /live and /voice in the GUI. */
   live?: GuiHost["live"];
   gatewayRunning?(): boolean;
+  routineProblem?(name: string, values: Record<string, string>): string | undefined;
 }
 
 /** The GUI's sessions come from the worker host, as `fry acp` and the gateway's do. */
@@ -92,6 +95,7 @@ export function createServeHost(opts: ServeHostOptions): GuiHost {
         services: {
           jobs: {
             store: new JobStore(opts.dataDir),
+            ...(opts.routineProblem ? { routineProblem: opts.routineProblem } : {}),
             defaults: { deliver: opts.ownerChat?.() ?? "local", cwd: request.cwd, createdBy: "gui" },
             running: opts.gatewayRunning?.() ?? false,
           },
@@ -113,7 +117,9 @@ export function createServeHost(opts: ServeHostOptions): GuiHost {
     ...(opts.agents ? { agents: opts.agents } : {}),
     ...(opts.agentsReport ? { agentsReport: opts.agentsReport } : {}),
     ...(opts.agentModels ? { agentModels: opts.agentModels } : {}),
+    dataDir: opts.dataDir,
     ...(opts.doctor ? { doctor: opts.doctor } : {}),
+    ...(opts.offlineReport ? { offlineReport: opts.offlineReport } : {}),
     ...(opts.gateway ? { gateway: opts.gateway } : {}),
     ...(opts.theme ? { theme: opts.theme } : {}),
     ...(opts.saveTheme ? { saveTheme: opts.saveTheme } : {}),
@@ -137,6 +143,10 @@ export async function runServe(host: GuiHost, opts: { dataDir: string; port?: nu
     return 1;
   }
   const listen = opts.host ?? "127.0.0.1";
+  if (isOffline() && !isHere(listen)) {
+    opts.print("Offline mode: Fry serves this computer only. Leave --host out.");
+    return 1;
+  }
   const server = new GuiServer(host, {
     staticDir: webRoot(),
     ...(opts.port !== undefined ? { port: opts.port } : {}),

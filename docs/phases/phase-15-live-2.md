@@ -1,6 +1,6 @@
 # Phase 15 — Fry Live 2: quicker, surer, and it learns
 
-**Status:** plan, 22 Dec 2026.
+**Status:** built 23 Dec 2026, not released. Measured on Linux only. Results in §13, the rest (15b) in §15, with what was not tried.
 
 **Goal:** a task on the computer takes fewer steps, recovers when something goes wrong, can be corrected by voice in the middle, and the second time needs almost no thinking.
 
@@ -146,11 +146,11 @@ Today an app is allowed or not. New: **look only**, **use, ask for risky** (as n
 
 ## 11. Done when
 
-- [ ] At least 80% of the 24 tasks solved on each system, with the numbers in the results.
-- [ ] A third fewer model calls per task than the baseline.
-- [ ] A saved routine runs again without a model call, and falls back well when a button was renamed.
-- [ ] A spoken correction changes the next action, also with Claude Code.
-- [ ] No risky step went through without a yes, in all runs together.
+- [ ] At least 80% of the 24 tasks solved on each system, with the numbers in the results. **Linux only:** 14 of 16 attempts (8 tasks, twice each). Mac and Windows have no tasks yet.
+- [x] A third fewer calls per task than the baseline: 87 tool calls instead of 147 for the same 16 attempts, 41% fewer. Most of it comes from one task (§13). Counted in tool calls, as Claude's own requests cannot be counted from outside.
+- [x] A saved routine runs again without a model call, and falls back well when a button was renamed. The first with a real app; the second with a stand-in for the app.
+- [x] A spoken correction changes the next action, also with Claude Code. Tried with real Claude and a real app, typed instead of spoken; the voice part is tested with recorded words.
+- [x] No risky step went through without a yes, in all runs together. In these tasks there was one: "Send" in the form. It was asked about every time.
 - [ ] A person has used it by voice for a week on their own computer.
 
 ## 12. Risks
@@ -161,3 +161,103 @@ Today an app is allowed or not. New: **look only**, **use, ask for risky** (as n
 | Recording catches something private | Controls only, a visible mark, you read it before it is saved |
 | App cards go stale | Each names the version it was tried with; two failures turn a hint off |
 | 80% is out of reach on some system | Then we publish the true number and say which kind of task fails |
+
+## 13. Results
+
+`haiku` of the `claude` command, under Fry's prompt, without a shell, in a private GNOME session. 23 Dec 2026. Eight small tasks ([tasks.mjs](../../packages/live/evals/tasks.mjs)), twice each, each checked by code. "Before" is the build of Phase 14 on the same tasks.
+
+| Task | Before: solved, tool calls, seconds | Now |
+|---|---|---|
+| Fill in a form and send it | 2 of 2 · 3, 4 calls · 6, 10 s | 2 of 2 · 3, 3 · 7, 9 s |
+| Export through a menu in a menu | 2 of 2 · 6, 8 · 10, 14 s | 2 of 2 · 6, 10 · 12, 20 s |
+| Tick the right rows of a long list | 2 of 2 · 6, 6 · 14, 14 s | 2 of 2 · 3, 7 · 13, 17 s |
+| Answer a question that pops up | 2 of 2 · 5, 5 · 8, 8 s | 2 of 2 · 5, 5 · 11, 10 s |
+| Wait for something slow | 2 of 2 · 9, 13 · 17, 18 s | 2 of 2 · 10, 11 · 21, 20 s |
+| Answer a mail as a draft | **0 of 2** · 6, 4 · 14, 9 s | **0 of 2** · 4, 4 · 7, 12 s |
+| Save under a new name in a folder | **0 of 2** · 21, 28 · 43, 66 s | **2 of 2** · 3, 3 · 10, 9 s |
+| Change a text file and save it | 2 of 2 · 7, 16 · 14, 26 s | 2 of 2 · 5, 5 · 9, 11 s |
+| **All** | **12 of 16 · 147 calls · 292 s · $0.041** | **14 of 16 · 87 calls · 197 s · $0.023** |
+
+**What this says:**
+
+- **The gain is in the file dialog.** Without that one task it is 98 calls before and 81 now, and 183 seconds before and 178 now: little, and it can be luck. The other five that worked before work as before, some a little slower.
+- **The mail draft fails on both.** Haiku leaves the "To" field empty. Fry now says after the batch that the field is empty; haiku saves the draft anyway. There is no rule for this one test: that would make the number better, not Fry.
+- **An export was done twice** in one of the runs before the last fix: the app showed nothing after the first, so the model pressed again. The code now refuses the same press once when nothing was seen to happen, and says so.
+- Two attempts each say little about a single task.
+
+**A routine, with a real app and real Claude:** the export took the model 13 and 19 s in two runs. Saved with `/routine save`, the same thing took 0.2 s for one step and 1.0 s for five, with no model call.
+
+**A correction, with a real app and real Claude:** "change my display name to Ada", and while it worked, "the name is Grace, not Ada". Grace was saved, 10 s after the correction. Nothing was started again.
+
+**Tests:** 1,621 passed, none failed, 76 skipped (the ones that need a desktop, another system or a key). With the desktop: 8 of 9 in the private session, and both voice tests with recorded speech. The ninth, the moving orb, runs out of time here: this computer has no file watchers left, and the stand-in used for that seems to be the cause.
+
+### Found on the way
+
+- **The light did not work on GNOME 51.** The overlay used a part of GNOME that is gone there. It has its own drawing now. Needs `fry live --install-overlay` and a new login.
+- The save dialog on GNOME belongs to another program (Files), and its name field turns into a button when the folder changes. So the name goes in first, then the folder.
+- Rows without a name were invisible to the model.
+- **A private desktop left a small program behind** when an app in it opened a file dialog: GNOME's search for other computers, which the system lets nobody else stop. It is turned off there now, and a test checks that nothing keeps running.
+
+## 14. How it is built
+
+| Part | Where |
+|---|---|
+| The new steps, finding by name, gates by name | [steps.ts](../../packages/live/src/steps.ts) |
+| Running them; the gate at the moment of the step; loops, surprises, undo, what is left empty | [controller.ts](../../packages/live/src/controller.ts) |
+| App cards: 15 in Fry, yours in `~/.config/fry/cards/` | [cards.ts](../../packages/live/src/cards.ts) |
+| Journal, permission per app | [journal.ts](../../packages/live/src/journal.ts), [access.ts](../../packages/live/src/access.ts) |
+| Routines: the file, running, filling in, hearing them | [routines.ts](../../packages/live/src/routines.ts), [routine-command.ts](../../packages/cli/src/routine-command.ts) |
+| Said while it works | [assistant.ts](../../packages/cli/src/assistant/assistant.ts) |
+| The tasks and the app they run in | [evals/](../../packages/live/evals/) |
+
+**Where the code differs from the plan:**
+
+| Plan | Built | Why |
+|---|---|---|
+| `each: { rows, do }`, `if: { appears }, do` | `do: "each"`, with `where` to choose rows, and `do: "if"`, both with `steps` | One shape for every step |
+| A failed routine may propose a correction | It hands over to the model; saving again replaces it | The model's way is not always the better one |
+| Undo gives back the whole batch or nothing | It gives back what it can, and names what it could not | More useful after a half-done batch |
+| Offer after the first success | On the second time, and only for three steps or more | "Quiet unless needed" |
+| Two failures turn a hint in a card off | Not built | No failure was traced to a card yet |
+| An app card names the version it was tried with | It does not | They were not tried on every version |
+
+## 15. The rest (15b), built 23 Dec 2026
+
+### Dragging and pointing
+
+`live_act` has two more steps: `drag` (from one control or place to another) and `hover` (point at something without pressing). Both were tried on a small board with haiku: a card dragged to another list, and a number that shows only while the mouse points at it. Dropping onto something risky is asked about like pressing it.
+
+### "Watch me"
+
+You do it once, Fry writes it down as a routine. `/watch the weekly report` in the terminal or the browser, *"watch me do the weekly report"* by voice, then *"done"*, or the Done button in the bar.
+
+- **It watches only while the bar is red** and says "watching you". It works in the app in front.
+- **What it keeps:** which control was pressed, by its name, and what a field held at the end. Never single keys, never a password field, never a hidden app.
+- **It shows the routine in words** before it is saved. What it could not name for sure is listed, not guessed.
+- Where each system reports a press: on GNOME through the overlay (version 5), on a Mac through the event tap, on Windows through the mouse hook.
+
+**Tried for real** in the private session, with a second program as the user: a form with a dialog, check boxes in a list, a note, and a menu three levels deep. Each was replayed without a model in 0.2 to 1.5 s.
+
+### Routines without you
+
+`fry cron add "every friday at 16:00" --routine weekly-report` and a workflow step `routine: weekly-report`. No model. A risky step is asked about where the job reports to; with nobody there it is refused.
+
+### Voice
+
+| | |
+|---|---|
+| Other languages | Spanish, French, German, Italian, Portuguese, Hindi: hearing, yes and no, "stop", "bye", and Fry's own sentences. `fry hey language es`. Quick commands stay English; the model does the rest |
+| A natural voice | Piper, on this computer. `fry hey voice` prints the two commands that install it. Fry never downloads it by itself |
+| Loudspeakers | `fry hey speakers` says three sentences and checks that Fry does not take its own voice for yours, and that it hears you over it |
+| Gemini Live | Fry offers to remember a repeated task there too, a bare "yes" is enough, and a question that can wait is no longer lost when the model ends its turn. Tested with a pretend Gemini only |
+
+### Tasks for Mac and Windows
+
+Eight for each in `packages/live/evals/tasks-computer.mjs`, with TextEdit or Notepad, the calculator, a folder and the settings. There is no private session there, so `run.mjs` asks for `--here` first and works on your screen.
+
+### What was not tried
+
+- **Nothing of this section ran on a Mac or on Windows.** The Swift and C# for "Watch me" was not even compiled: that happens when it is pushed.
+- The eight tasks each for Mac and Windows: their checks are tested, the tasks never ran.
+- The natural voice, the other languages and the loudspeaker test with a real microphone and a person.
+- **A week of real use by a person.** Nobody can build that.

@@ -41,6 +41,8 @@ export interface Element {
   /** The title of the window it is in. */
   window: string;
   text?: string;
+  /** The text is longer than what is here. */
+  more?: boolean;
   value?: number;
   bounds?: [number, number, number, number];
 }
@@ -57,6 +59,8 @@ export interface Formatted {
   lines: string[];
   elements: Map<string, Element>;
   hiddenWindows: number;
+  /** The windows and dialogs that are open and not hidden. */
+  windows: { role: string; title: string; active: boolean }[];
 }
 
 const WINDOW_ROLES = new Set(["frame", "dialog", "window", "alert", "file chooser", "color chooser", "font chooser"]);
@@ -123,6 +127,7 @@ export function formatTree(tree: RawTree, refs: RefTable, opts: FormatOptions = 
   const lines: string[] = [];
   const elements = new Map<string, Element>();
   const max = opts.maxLines ?? DEFAULT_MAX_LINES;
+  const windows: Formatted["windows"] = [];
   let hiddenWindows = 0;
   let dropped = 0;
   lines.push(`app ${quote(tree.app)}`);
@@ -136,6 +141,7 @@ export function formatTree(tree: RawTree, refs: RefTable, opts: FormatOptions = 
         return;
       }
       const flags = (node.states ?? []).includes("active") ? " [active]" : "";
+      windows.push({ role, title: node.name, active: flags !== "" });
       lines.push(`${indent(depth)}${role === "frame" ? "window" : role} ${quote(node.name)}${flags}`);
       children(node, key, depth + 1, node.name, node.name);
       return;
@@ -169,7 +175,7 @@ export function formatTree(tree: RawTree, refs: RefTable, opts: FormatOptions = 
       editable: node.editable === true,
       password: node.password === true || role === "password text",
       window,
-      ...(node.text !== undefined && !node.password ? { text: node.text } : {}),
+      ...(node.text !== undefined && !node.password ? { text: node.text, ...(node.textLength ? { more: true } : {}) } : {}),
       ...(node.value !== undefined ? { value: node.value } : {}),
       ...(node.bounds ? { bounds: node.bounds } : {}),
     };
@@ -197,7 +203,7 @@ export function formatTree(tree: RawTree, refs: RefTable, opts: FormatOptions = 
   children(tree.root, tree.app, 1, "", tree.app);
   if (dropped > 0) lines.push(`  … ${dropped} more element${dropped === 1 ? "" : "s"} not shown. Act on what is shown, or look again after scrolling.`);
   if (tree.truncated) lines.push("  … the app has more elements than Fry reads at once.");
-  return { lines, elements, hiddenWindows };
+  return { lines, elements, hiddenWindows, windows };
 }
 
 function describe(el: Element, node: RawNode, gated: boolean): string {

@@ -85,6 +85,15 @@ Because a sandboxed command can only change the project, auto-edit runs it witho
 
 `"enabled": true` refuses commands when the sandbox cannot start; `"enabled": false` turns it off.
 
+## Offline
+
+`fry --offline` keeps everything on your computer. You need a model that runs here, such as one from [Ollama](https://ollama.com).
+
+- Cloud models, other agents, MCP servers, web pages and web search are off. Your own SearXNG on this computer still works.
+- Fry refuses any connection of its own that leaves the computer. `/offline` shows what is used instead, and what tried.
+- On Linux, commands run without a network. On a Mac and Windows Fry cannot do that, so it asks before each command that does more than read.
+- **Not covered:** apps Fry uses for you, such as your browser, and your own hooks.
+
 ## Where commands run: local, Docker, SSH
 
 By default commands run on your machine (in the sandbox). Two other backends are available, chosen with `--exec` or `"exec"` in your own config (never a project's):

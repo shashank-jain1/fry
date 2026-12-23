@@ -346,25 +346,6 @@ export function returnedLine(reason: "proof" | "problems" | "review" | "stuck"):
   return { proof: "Not checked yet, so Fry sent it back", problems: "New problems, so Fry sent it back", review: "A second look found problems", stuck: "Going in circles; Fry said so" }[reason];
 }
 
-/** `/receipt`: the whole record of the last turn that changed something. */
-export function receiptText(proof: TurnProof | undefined): string {
-  if (!proof) return "No turn in this session has changed a file yet.";
-  const lines = [proofLine(proof)?.text.split(" · ")[0] ?? "No code changed.", "", "Files"];
-  for (const f of proof.files.slice(0, 40)) lines.push(`  ${f.status === "added" ? "A" : f.status === "deleted" ? "D" : "M"} ${f.path}  +${f.added} −${f.removed}`);
-  if (proof.files.length > 40) lines.push(`  … and ${proof.files.length - 40} more`);
-  lines.push("", "Checks");
-  if (proof.checks.length === 0) lines.push("  none ran");
-  for (const c of proof.checks) {
-    const how = c.ok === undefined ? "?" : c.ok ? "✓" : "✗";
-    const counts = [c.passed !== undefined ? `${c.passed} passed` : "", c.failed ? `${c.failed} failed` : ""].filter(Boolean).join(", ");
-    lines.push(`  ${how} ${c.command.replace(/\s+/g, " ").slice(0, 100)}${counts ? `  (${counts})` : ""}${c.stale ? "  — before the last change" : ""}${c.by === "fry" ? "  — run by Fry" : ""}`);
-  }
-  for (const w of proof.weakened ?? []) lines.push(`  ⚠ ${w.path}: ${w.what}`);
-  if (proof.problems) lines.push(`  ✗ ${proof.problems} new problem${proof.problems === 1 ? "" : "s"} from the quick checks`);
-  if (proof.sentBack) lines.push("", proof.sentBack === 1 ? "Fry sent the work back once." : `Fry sent the work back ${proof.sentBack} times.`);
-  return lines.join("\n");
-}
-
 /** What the model is told when its work is not proven. Undefined when it may stop. */
 export function sendBackText(proof: TurnProof, reply: string, facts: ProjectFacts, newProblems?: string): string | undefined {
   if (proof.verdict === "no-code" || proof.files.length === 0) return undefined;

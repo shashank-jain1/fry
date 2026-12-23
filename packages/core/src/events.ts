@@ -64,6 +64,8 @@ export type LoggedEventData =
       content?: ({ type: "text"; text: string } | { type: "diff"; path: string; oldText?: string; newText: string })[];
       /** What a subagent started by this call used. */
       usage?: Usage;
+      /** One of Fry's own tools, called by the agent: its name, and what Fry keeps of it for the receipt. */
+      fry?: { name: string; details: Record<string, unknown> };
     }
   | { type: "worktree.created"; path: string; branch: string; task: string }
   | { type: "worktree.removed"; path: string; merged: boolean }

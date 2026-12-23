@@ -45,7 +45,7 @@ export function loadInstructions(cwd: string, configDir: string): InstructionFil
   return files;
 }
 
-function repoRoot(cwd: string): string | undefined {
+export function repoRoot(cwd: string): string | undefined {
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     if (existsSync(join(dir, ".git"))) return dir;
     if (dirname(dir) === dir) return undefined;

@@ -85,6 +85,8 @@ export class Talk {
   /** The next turn answers a tool's result. */
   private expected = false;
   private readonly running = new Set<string>();
+  /** The sentence the host has heard. */
+  private told = "";
 
   constructor(
     private readonly opts: TalkOptions,
@@ -220,6 +222,7 @@ export class Talk {
     // The words of a sentence may still come in when the model has begun with it.
     if (this.fresh && Date.now() - this.lastPiece > APART_MS) {
       this.words = "";
+      this.told = "";
       this.acted = false;
     }
     this.fresh = false;
@@ -245,6 +248,13 @@ export class Talk {
       this.silence();
       return this.host.stop();
     }
+    this.tell(text);
+  }
+
+  /** The host hears each sentence once: what the model does for it may come before it is known to be complete. */
+  private tell(text: string): void {
+    if (text === this.told) return;
+    this.told = text;
     this.host.heard(text);
   }
 
@@ -320,6 +330,7 @@ export class Talk {
       this.turn = this.turn === "hold" ? "drop" : "new";
     }
     const said = this.request;
+    if (said && this.active_ && !dismissal(said, this.host.names, true)) this.tell(said);
     await Promise.all(
       calls.map(async (call) => {
         this.running.add(call.id);

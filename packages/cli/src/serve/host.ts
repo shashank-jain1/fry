@@ -1,4 +1,4 @@
-import type { AgentSpec, EventLog, MemoryStore, ModelProvider, PermissionMode } from "@fry/core";
+import type { AgentSpec, EventLog, MemoryStore, ModelProvider, PermissionMode, Session } from "@fry/core";
 import type { GatewayControl } from "@fry/tui";
 import type { LiveControlHandle } from "../live-command.js";
 import type { GuiSessionHandle } from "./live.js";
@@ -19,6 +19,10 @@ export interface GuiHost {
   agentsReport?(): string;
   agentModels?(agentId: string, cwd: string): Promise<{ id: string; name?: string; description?: string }[]>;
   doctor?(): Promise<string>;
+  /** Fry's data folder, for what other commands keep there. */
+  dataDir?: string;
+  /** What leaves this computer, for /offline. */
+  offlineReport?(session: Session): string;
   gateway?: GatewayControl;
   /** The theme named in the config, and where the choice is saved. */
   theme?: string;

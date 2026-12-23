@@ -12,6 +12,8 @@ export interface FakeControl {
   editable?: boolean;
   /** What pressing it does to the app. */
   onPress?: (app: FakeApp) => void;
+  /** What is in it: a row's parts, a menu's items. */
+  inside?: FakeControl[];
 }
 
 export interface FakeApp {
@@ -19,6 +21,8 @@ export interface FakeApp {
   title: string;
   active?: boolean;
   controls: FakeControl[];
+  /** An open dialog. */
+  dialog?: { title: string; controls: FakeControl[] };
   /** Whatever the app's buttons change. */
   state?: Record<string, unknown>;
 }
@@ -71,8 +75,10 @@ export class FakeHelper implements HelperApi {
     return { result: null } as never;
   }
 
-  async bounds() {
-    return { bounds: [10, 20, 100, 30] as [number, number, number, number] };
+  async bounds(req?: { path?: readonly number[] }) {
+    // One below the other, by their place in the window.
+    const n = req?.path?.[2] ?? 0;
+    return { bounds: [10, 20 + 40 * n, 100, 30] as [number, number, number, number] };
   }
 
   async takeover() {
@@ -96,7 +102,7 @@ export class FakeHelper implements HelperApi {
 
   async apps(): Promise<AppInfo[]> {
     this.calls.push({ method: "apps", params: {} });
-    return [{ name: "gnome-shell", pid: 1, windows: [{ title: "Main stage", role: "window", active: false }] }, ...this.apps_.map((a, i) => ({ name: a.name, pid: 100 + i, windows: [{ title: a.title, role: "frame", active: a.active === true }] }))];
+    return [{ name: "gnome-shell", pid: 1, windows: [{ title: "Main stage", role: "window", active: false }] }, ...this.apps_.map((a, i) => ({ name: a.name, pid: 100 + i, windows: [{ title: a.title, role: "frame", active: a.active === true && !a.dialog }, ...(a.dialog ? [{ title: a.dialog.title, role: "dialog", active: a.active === true }] : [])] }))];
   }
 
   private app(name: string): FakeApp {
@@ -108,8 +114,8 @@ export class FakeHelper implements HelperApi {
   async tree(name: string): Promise<RawTree> {
     this.calls.push({ method: "tree", params: { name } });
     const app = this.app(name);
-    const controls: RawNode[] = app.controls.map((c, i) => ({
-      path: [0, 0, i],
+    const node = (c: FakeControl, path: number[]): RawNode => ({
+      path,
       role: c.role,
       name: c.name,
       states: c.states ?? ["sensitive"],
@@ -117,19 +123,22 @@ export class FakeHelper implements HelperApi {
       ...(c.password ? { password: true } : {}),
       ...(c.editable ? { editable: true } : {}),
       ...(c.text !== undefined && !c.password ? { text: c.text } : {}),
-    }));
+      ...(c.inside ? { children: c.inside.map((x, k) => node(x, [...path, k])) } : {}),
+    });
+    const controls = app.controls.map((c, i) => node(c, [0, 0, i]));
     return {
       app: app.name,
       pid: 100,
       truncated: false,
-      root: { path: [], role: "application", name: app.name, children: [{ path: [0], role: "frame", name: app.title, states: app.active ? ["active"] : [], children: [{ path: [0, 0], role: "filler", name: "", children: controls }] }] },
+      root: { path: [], role: "application", name: app.name, children: [{ path: [0], role: "frame", name: app.title, states: app.active ? ["active"] : [], children: [{ path: [0, 0], role: "filler", name: "", children: controls }] }, ...(app.dialog ? [{ path: [1], role: "dialog", name: app.dialog.title, states: ["active"], children: [{ path: [1, 0], role: "filler", name: "", children: app.dialog.controls.map((c, i) => node(c, [1, 0, i])) }] }] : [])] },
     };
   }
 
   async act(req: Parameters<HelperApi["act"]>[0]) {
     this.calls.push({ method: "act", params: req });
     const app = this.app(req.app);
-    const c = app.controls[req.path[2]!];
+    let c = (req.path[0] === 1 ? app.dialog?.controls : app.controls)?.[req.path[2]!];
+    for (const k of req.path.slice(3)) c = c?.inside?.[k];
     if (!c || c.role !== req.role || c.name !== req.name) throw new Error("That element is no longer there. Look again.");
     if (c.password && (req.action === "set" || req.action === "read")) throw new Error("That is a password field.");
     this.acts++;

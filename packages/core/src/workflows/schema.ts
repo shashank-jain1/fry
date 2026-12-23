@@ -9,7 +9,7 @@ import { checkDeep, checkTemplate } from "./expr.js";
  * parser that reports every problem in a file at once, each with its YAML path.
  */
 
-export const STEP_KINDS = ["prompt", "run", "parallel", "foreach", "loop", "gate", "workflow"] as const;
+export const STEP_KINDS = ["prompt", "run", "parallel", "foreach", "loop", "gate", "workflow", "routine"] as const;
 export type StepKind = (typeof STEP_KINDS)[number];
 /** Multi-model shorthands (Phase 4 §8.2), expanded by the parser into the kinds above. */
 export const SHORTHAND_KINDS = ["council", "arena", "architect"] as const;
@@ -65,6 +65,13 @@ export interface ToolCallSpec {
   args: Record<string, unknown>;
 }
 
+/** One of the user's routines, done on the screen without a model (Phase 15 §7). */
+export interface RoutineStepDef extends StepBase {
+  kind: "routine";
+  routine: string;
+  values: Record<string, unknown>;
+}
+
 export interface RunStep extends StepBase, ToolCallSpec {
   kind: "run";
   /** Script workflows only: the folder the tool runs in (permission checks use it as the root). */
@@ -115,7 +122,7 @@ export interface WorkflowStep extends StepBase {
   inputs: Record<string, unknown>;
 }
 
-export type StepDef = PromptStep | RunStep | ParallelStep | ForeachStep | LoopStep | GateStep | WorkflowStep;
+export type StepDef = PromptStep | RunStep | ParallelStep | ForeachStep | LoopStep | GateStep | WorkflowStep | RoutineStepDef;
 
 export type InputType = "string" | "number" | "boolean" | "array" | "object";
 
@@ -429,6 +436,15 @@ class Checker {
           else this.template(`${path}.gate.review.prompt`, review.prompt);
           step = { ...base, kind, gate: { type, prompt: String(review.prompt ?? ""), ...this.agentFields(`${path}.gate.review`, review) } };
         }
+        break;
+      }
+      case "routine": {
+        this.unknownKeys(path, raw, [...common, "routine", "with"]);
+        if (typeof raw.routine !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(raw.routine)) this.add(`${path}.routine`, "must be the name of one of your routines");
+        if (raw.with !== undefined && !isObj(raw.with)) this.add(`${path}.with`, "must be a mapping of what the routine needs");
+        const problem = checkDeep(raw.with);
+        if (problem) this.add(`${path}.with`, problem);
+        step = { ...base, kind, routine: String(raw.routine ?? ""), values: isObj(raw.with) ? raw.with : {} };
         break;
       }
       case "workflow": {

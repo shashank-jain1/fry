@@ -35,6 +35,11 @@ func handle(_ method: String, _ p: JSON) throws -> JSON {
   case "watch":
     takeover.watch(p.bool("on") ?? true)
     return ["ok": takeover.start()]
+  case "record":
+    let on = p.bool("on") ?? true
+    guard takeover.start() else { throw Fail("macOS does not let Fry see what you press: System Settings › Privacy & Security › Accessibility.") }
+    takeover.record(on)
+    return ["ok": true, "keys": true]
   case "locked": return ["locked": screenLocked()]
   case "start_input":
     try needsAccessibility()

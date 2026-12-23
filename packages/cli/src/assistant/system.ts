@@ -1,3 +1,4 @@
+import { isOffline, OfflineError, staysHere } from "../offline.js";
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir, hostname, loadavg, uptime } from "node:os";
@@ -97,6 +98,7 @@ function linux(exec: Run): SystemControl {
       else await exec("systemctl", [{ sleep: "suspend", shutdown: "poweroff", restart: "reboot" }[action]]);
     },
     async openUrl(url) {
+      if (isOffline() && !staysHere(url)) throw new OfflineError(new URL(webAddress(url)).hostname);
       await exec("xdg-open", [webAddress(url)]);
     },
     async openPlace(p) {
@@ -144,6 +146,7 @@ function mac(exec: Run): SystemControl {
       else await script(`tell application "System Events" to ${{ sleep: "sleep", shutdown: "shut down", restart: "restart", logout: "log out" }[action]}`);
     },
     async openUrl(url) {
+      if (isOffline() && !staysHere(url)) throw new OfflineError(new URL(webAddress(url)).hostname);
       await exec("open", [webAddress(url)]);
     },
     async openPlace(p) {
@@ -180,6 +183,7 @@ function windows(exec: Run): SystemControl {
       else await exec("shutdown.exe", { shutdown: ["/s", "/t", "5"], restart: ["/r", "/t", "5"], logout: ["/l"] }[action]);
     },
     async openUrl(url) {
+      if (isOffline() && !staysHere(url)) throw new OfflineError(new URL(webAddress(url)).hostname);
       await exec("rundll32.exe", ["url.dll,FileProtocolHandler", webAddress(url)]);
     },
     async openPlace(p) {

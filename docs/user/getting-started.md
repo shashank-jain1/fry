@@ -102,7 +102,8 @@ Useful commands inside a session (`/help` lists all):
 | `/undo`, `/rewind` | Put files back as they were before a turn |
 | `/new`, `/sessions` | Start fresh / open a recent session |
 | `/usage` | Tokens and cost so far |
-| `/receipt` | What the last change touched, and what was checked |
+| `/receipt` | What the last work changed, how it was checked, and what was done in apps; `/receipt all` for the session |
+| `/try <what>` | Fry starts your app, uses it like a person, and says what works |
 | `/project` | The project's test and check commands, and how to correct them |
 | `/todos` | Fry's task list for this turn |
 | `/remember <text>` | Save a fact for future sessions |
@@ -144,7 +145,7 @@ Fry's own record decides what it says, not the model's words. A check counts onl
 
 `⚠ tests changed` is added when the turn removed or skipped a test, or made one expect less. That can be right, so Fry only says it.
 
-`/receipt` lists every file and check. `/project` shows the commands Fry found for tests, types, lint and build. Correct one with `/project test = make unit`; `none` turns it off and `auto` goes back to what Fry found.
+`/receipt` lists every file and check, and `fry export --receipt` writes it for a pull request. `/project` shows the commands Fry found for tests, types, lint and build. Correct one with `/project test = make unit`; `none` turns it off and `auto` goes back to what Fry found.
 
 Fry can do more than show it, such as sending unchecked work back to the model: see [`quality`](configuration.md#quality).
 
@@ -152,7 +153,11 @@ Fry can do more than show it, such as sending unchecked work back to the model: 
 
 Sometimes the answer decides what gets built, and the code cannot tell. Then Fry shows a question with a few choices: press a number, type your own answer, or choose "You decide". An answer is never a permission: a command still asks as it did before.
 
-Fry can also go on with a guess, shown as *assumed: I'll use SQLite*. Say nothing and it stays. `/change Postgres` corrects it, and Fry is told which files it changed since.
+Fry can also go on with a guess, shown as *assumed: I'll use SQLite*. Say nothing and it stays. `/change Postgres` corrects it, and Fry is told which files it changed since. `/change` alone lists every guess that still stands and what followed from it; `/change 2 Postgres` corrects the second one.
+
+### What Fry learns from your corrections
+
+When you change code that Fry wrote, or refuse an edit, Fry makes a note on your computer. `/taste` turns the notes into one proposed rule, such as *"Use named exports"*. `/taste yes` adds it to `AGENTS.md`, `/taste no` drops it for good. `"taste": false` in the config turns the notes off.
 
 For larger work Fry may show a **plan** first: go, go but ask before edits, no, or say what should be different. In plan mode a "go" lets it start editing. Set `questions` in the [configuration](configuration.md#fields) to `few` or `never` if it asks too much.
 
@@ -167,6 +172,28 @@ fry -r ses_abc123                       # resume a session by id
 ```
 
 With `-p` nobody can answer an approval, so actions that need one are refused. Use `--mode auto-edit` (edits inside the project and sandboxed commands run), `--mode auto` (a guardian model decides the rest; see below), or allow rules.
+
+## Work through a list at night
+
+Write the tasks as a list, one per line, and say what it may cost:
+
+```bash
+fry night tasks.md --budget 5             # leave it open; --hours 6 ends it by time
+fry night                                 # in the morning: the report
+fry night show 2                          # the receipt, Fry's words and the changes
+fry night yes 2                           # bring it into your folder, uncommitted
+fry night no 3                            # throw it away
+```
+
+Each task works in its own copy of the project, so your folder stays as it is until you say yes. Nobody can answer at night: what Fry would ask about is refused, and the report says so. It needs a git project with at least one commit. `fry night go` continues what was stopped, and fits in work that no longer fits your folder.
+
+## Go on somewhere else
+
+- `/phone` moves the session to your phone. It needs [Telegram](assistant.md#telegram) and `fry gateway` running.
+- `/here` brings it back, in the terminal or in the chat. `fry here` does it from any folder.
+- In the browser, open the session and press **Take over**.
+
+If Fry was at work, it stops for a moment and goes on in the new place.
 
 ## Updating
 

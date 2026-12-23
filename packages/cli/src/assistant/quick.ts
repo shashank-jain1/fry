@@ -19,7 +19,13 @@ export type Quick =
   | { do: "url"; url: string }
   | { do: "remember"; what: string }
   | { do: "teach"; said: string; means: string }
-  | { do: "learned" | "forget-all" };
+  /** Keep how the last task was done, as a routine. */
+  | { do: "keep"; as?: string }
+  /** The user shows how something is done. */
+  | { do: "watch"; what: string }
+  /** The conversation goes to the phone, or what is open elsewhere comes here. */
+  | { do: "move"; to: "phone" | "here" }
+  | { do: "learned" | "forget-all" | "take-back" };
 
 const NUMBERS: Record<string, number> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20, thirty: 30, forty: 40, "forty five": 45, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90, hundred: 100, "a hundred": 100, "one hundred": 100 };
 const NUMBER = `\\d+|${Object.keys(NUMBERS).sort((a, b) => b.length - a.length).join("|")}`;
@@ -48,7 +54,7 @@ export function quickCommands(text: string): Quick[] | undefined {
   const all: Quick[] = [];
   for (const part of parts) {
     const q = quickCommand(part) ?? (all.at(-1)?.do === "open" ? quickCommand(`open ${part}`) : undefined);
-    if (!q || ["sleep", "briefing", "help", "learned", "forget-all", "teach", "remember"].includes(q.do)) return undefined;
+    if (!q || ["sleep", "briefing", "help", "learned", "forget-all", "teach", "remember", "watch"].includes(q.do)) return undefined;
     all.push(q);
   }
   return all;
@@ -93,6 +99,11 @@ export function quickCommand(text: string): Quick | undefined {
   if (/^(?:what (?:have you learned|do you know|do you remember) about me|what have you learned)$/.test(s)) return { do: "learned" };
   if (/^forget everything (?:you (?:have )?learned|about me)$/.test(s)) return { do: "forget-all" };
   if ((m = /^(?:when|whenever|if) i say (.+?),? (?:then |you should |i mean |i want you to |that means |it means )?((?:open|play|turn|set|go|search|start|launch|show|close|mute|pause|make|create|write|find|take|lock|put|switch|stop|remind|google|look)\b.+)$/.exec(s))) return { do: "teach", said: m[1]!, means: m[2]! };
+  if ((m = /^(?:remember|learn|save|keep) (?:how (?:to do|you did) (?:that|this|it)|how (?:that|this|it) (?:is|was) done|(?:that|this|it) as a routine)(?: (?:as|for when i say|when i say|called) (.+))?$/.exec(s))) return { do: "keep", ...(m[1] ? { as: m[1] } : {}) };
+  if ((m = /^(?:watch me|watch how i|let me show you|i'll show you|i will show you)(?: how (?:to|i))?(?: (.+))?$/.exec(s))) return { do: "watch", what: m[1] ?? "" };
+  if (/^(?:take (?:that|it) back|undo what you (?:just )?did|undo your last step)$/.test(s)) return { do: "take-back" };
+  if (/^(?:send|move|hand|transfer) (?:this|that|it|this (?:chat|conversation|session)) (?:over )?to my phone$|^(?:continue|go on)(?: with (?:this|that|it))? on my phone$/.test(s)) return { do: "move", to: "phone" };
+  if (/^(?:continue|go on|carry on|pick up)(?: with)? (?:what i was doing|where i (?:left off|was)|my (?:last )?(?:session|work))(?: (?:here|in the terminal|on my phone|in the browser))?$/.test(s)) return { do: "move", to: "here" };
   if ((m = /^remember (?:that )?(?!to )(.{4,})$/.exec(s))) return { do: "remember", what: text.replace(/^[\s\S]*?\bremember\s+(?:that\s+)?/i, "").trim() };
   const task = findTask(s);
   if (task) return { do: "task", task: task.id };

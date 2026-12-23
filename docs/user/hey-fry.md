@@ -55,6 +55,10 @@ The first time, the system asks for what Fry needs:
 | Editing | "copy that", "paste it here", "undo", "select all", "save this" |
 | The screen, places, settings | "take a screenshot", "open my downloads", "open Bluetooth settings" |
 | Teaching it | "remember that my sister is called Meera", "when I say movie time, open Netflix", "forget everything you learned" |
+| Routines | "remember how to do that", then the same words again; "take that back" |
+| Showing it | "watch me do the weekly report", then do it, then "done" |
+| Moving on | "send this to my phone", "continue what I was doing" |
+| While it works | "what are you doing?" |
 | Itself | "what can you do", "stop", "never mind", "bye" |
 
 It also understands these when a word was misheard, as in "clothes this tab". Tabs, editing and the screen need the same permission as using your apps.
@@ -65,7 +69,11 @@ Several in one sentence work too: "open Spotify and turn the volume up".
 
 Afterwards Fry listens for 8 more seconds, so you can give the next command without its name. If it has a question that can wait, it asks it when you pause.
 
-**You always come first.** Speak while Fry is speaking, and it stops and listens. While it works, *"Hey Fry, no, the other folder"* corrects it. **Esc**, *"stop"* and *"bye"* end whatever it does. While the light is on, Esc is Fry's and does not reach your apps. On Linux, Esc needs the newest overlay: run `fry live --install-overlay` again, then log out and in.
+**You always come first.** Speak while Fry is speaking, and it stops and listens. While it works, *"Hey Fry, no, the other folder"* corrects it in the middle, without starting again, and *"and then close it"* is done afterwards. Small things, such as the volume, happen beside the work. **Esc**, *"stop"* and *"bye"* end whatever it does. While the light is on, Esc is Fry's and does not reach your apps. On Linux, Esc needs the newest overlay: run `fry live --install-overlay` again, then log out and in.
+
+**The second time is quick.** When you ask for the same task in your apps a second time, Fry asks once whether to remember how it is done. Say yes, and from then on those words run it at once, without a model. Risky steps are still asked about each time. See [routines](live.md#routines-the-second-time-needs-no-model).
+
+**Ask about what you see:** "what does this error mean?", "read this to me", "what's on my screen?" Fry reads the window in front.
 
 When something is unclear, Fry asks you aloud, with at most three choices. Say one of them, "the second one", something else, or "you decide".
 
@@ -184,12 +192,18 @@ In `~/.config/fry/config.json`:
 | `model` | The model it uses, when it should not be Fry's usual one |
 | `apps` | `"all"`, or a list such as `["firefox", "files"]` |
 
-Another language: download whisper's `ggml-base.bin` instead of the English model and set `live.voice.stt.language`. Quick commands are understood in English only; the model understands the rest.
+| `language` | `"es"`, `"fr"`, `"de"`, `"it"`, `"pt"` or `"hi"`: see below |
+
+## Another language, another voice
+
+- `fry hey language es` lets you speak with it in Spanish. Also `fr`, `de`, `it`, `pt`, `hi`, and `en` to go back. It says what else is needed, such as a speech model that knows more than English. The quick commands above are understood in English only; everything else, and "yes", "no", "stop" and "bye", in your language.
+- `fry hey voice` shows the commands that install a natural voice (Piper), made on your computer. Fry does not download it by itself. Then set `"voice": "neural"`.
+- `fry hey speakers` checks your loudspeakers: whether Fry takes its own voice for yours, and whether it hears you while it speaks.
 
 ## If something is wrong
 
 - **It does not wake up.** `fry hey test` listens for 20 seconds and shows how loud your microphone is and what Fry makes of your words, then says what to change. If it hears you but not its name, another name may work better: `fry hey setup` changes it. `fry hey status` says whether it runs and what it hears with. Its log is `~/.local/share/fry/assistant/hey.log` (started from the icon on a Mac: `~/Library/Logs/hey-fry.log`).
-- **It stops in the middle of a sentence by itself.** It takes its own voice for yours. Turn the speakers down a little, or use headphones.
+- **It stops in the middle of a sentence by itself.** It takes its own voice for yours. `fry hey speakers` checks that. Turn the speakers down a little, or use headphones.
 - **It does not stop when you speak over it.** Speak louder than it does, or press Esc.
 - **It understood something wrong.** Say "No, I said…" with the right words: it remembers. [Gemini Live](#gemini-live) understands unclear speech better.
 - **It is slow to answer.** The time goes to the model. `fry hey setup` offers faster ones.

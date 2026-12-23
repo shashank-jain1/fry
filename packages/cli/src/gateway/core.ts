@@ -3,6 +3,8 @@
  * through the worker host like any other session; progress edited in place; approvals as
  * buttons that fail closed; scheduled and webhook runs delivered to a chat.
  */
+import { goOnText, PLACE_NAMES, settle, takeOffer, takeOver, watchWanted } from "../handover.js";
+import { nightAnswer } from "../night.js";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -33,10 +35,13 @@ import {
   editedPaths,
   helperEndLine,
   helpersCommand,
+  type EventLog,
+  type SessionRow,
 } from "@fry/core";
 import { pauseWork } from "@fry/tui";
 import type { WorkerHost, WorkerSession } from "../worker.js";
 import { workflowHost } from "../workflows.js";
+import { routineHost, type RoutineRunner } from "../routine-run.js";
 import type { AccessStore } from "./access.js";
 import type { ButtonPress, ChatAdapter, IncomingMessage, MessageRef } from "./types.js";
 
@@ -68,6 +73,8 @@ export interface GatewayOptions {
   isTrusted?: (path: string) => boolean;
   /** Memory for a folder, for /memory. */
   memory?: (cwd: string) => MemoryStore;
+  /** The session "/here" means. */
+  elsewhere?(here?: string): SessionRow | undefined;
   /** Desktop notification, for local delivery. */
   notify?: (title: string, body: string) => void;
   log?: (line: string) => void;
@@ -77,6 +84,9 @@ export interface GatewayOptions {
    * Absent: /live says it is not available.
    */
   live?: (notice: (text: string) => void) => GatewayLive;
+  /** Does one of the user's routines on this computer's screen (Phase 15 §7). */
+  routine?: RoutineRunner;
+  routineProblem?(name: string, values: Record<string, string>): string | undefined;
   /** Overrides for tests. */
   approvalTimeoutMs?: number;
   editGapMs?: number;
@@ -159,6 +169,7 @@ export interface RunTask {
   name: string;
   prompt?: string;
   workflow?: { name: string; inputs: Record<string, unknown> };
+  routine?: { name: string; values: Record<string, string> };
   cwd: string;
   model?: string;
   mode: PermissionMode;
@@ -193,6 +204,8 @@ const HELP = [
   "/btw <question> — ask on the side while I work",
   "/pause — finish the current step, then wait; again to go on",
   "/status — what I'm doing, model, mode, folder, cost",
+  "/taste — one rule for AGENTS.md from your corrections; /taste yes, /taste no",
+  "/night — the night shift's report; /night show 2, /night yes 2, /night no 2",
   "/receipt — what the last change touched, and what was checked",
   "/project — the project's test and check commands",
   "/model [name] — show or change the model",
@@ -202,6 +215,7 @@ const HELP = [
   "/memory — what Fry remembers; /remember <text> saves something",
   "/jobs — scheduled jobs for this chat (/jobs rm <id>)",
   "/approve, /deny — answer the oldest approval",
+  "/here — go on here with what is open in the terminal, the browser or by voice",
   "/resume <id> — continue a session started elsewhere",
   "/live <apps> — let Fry use apps on your computer's screen (owner only); /live stop",
   "Anything else is sent to Fry.",
@@ -237,6 +251,61 @@ export class Gateway {
         button: (b) => void this.onButton(adapter, b).catch((e) => this.log(`gateway: ${adapter.platform}: ${errorText(e)}`)),
         error: (e) => this.log(`gateway: ${adapter.platform}: ${e.message}`),
       });
+    }
+  }
+
+  /**
+   * The owner sent a session here from another place, or somebody there wants one of the chats' (Phase
+   * 16 §2). Returns what ends the looking.
+   */
+  watchHandover(log: Pick<EventLog, "leaseHolder">): () => void {
+    this.leases = log;
+    const { dataDir } = this.opts;
+    const off = watchWanted(dataDir, () => [...this.chats.values()].flatMap((c) => (c.open ? [c.open.session] : [])), async (session, by) => {
+      const chat = [...this.chats.values()].find((c) => c.open?.session === session);
+      if (!chat) return;
+      await settle(session);
+      await this.closeSession(chat);
+      delete chat.record.sessionId;
+      this.saveRecord(chat);
+      await chat.adapter.send(chat.chatId, `It goes on in ${PLACE_NAMES[by]} now. /here brings it back.`).catch(() => {});
+    });
+    const timer = setInterval(() => {
+      const id = takeOffer(dataDir);
+      if (id) void this.receive(id).catch((e) => this.log(`gateway: hand over: ${errorText(e)}`));
+    }, 400);
+    timer.unref();
+    return () => {
+      clearInterval(timer);
+      off();
+    };
+  }
+
+  private leases: Pick<EventLog, "leaseHolder"> | undefined;
+
+  private async receive(id: string): Promise<void> {
+    const owner = this.opts.access.ownerChat();
+    const adapter = owner && this.adapters.get(owner.platform);
+    const row = this.opts.host.findSession(id);
+    if (!adapter || !row) return;
+    await this.moveHere(this.chat(adapter, owner.chatId), row);
+  }
+
+  /** Open a session from another place in this chat, and go on with what it was doing. */
+  private async moveHere(chat: Chat, row: SessionRow): Promise<void> {
+    const say = (text: string) => chat.adapter.send(chat.chatId, text);
+    try {
+      const atWork = this.leases ? await takeOver(this.leases, this.opts.dataDir, row.id, "phone") : false;
+      await this.closeSession(chat);
+      chat.record = { ...chat.record, sessionId: row.id, cwd: row.cwd, model: row.model };
+      this.saveRecord(chat);
+      const session = await this.session(chat);
+      const last = session.events().findLast((e) => e.type === "assistant.message" && e.parts.some((p) => p.type === "text" && p.text.trim()));
+      const words = last?.type === "assistant.message" ? last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim() : "";
+      await say([`📱 “${row.title ?? row.id.slice(-8)}” is here now, in ${shortHome(row.cwd)}.`, words && `Last: ${words.length > 600 ? `…${words.slice(-600)}` : words}`, atWork ? "It was at work, and goes on." : "Write to go on. /here in the terminal brings it back."].filter(Boolean).join("\n\n"));
+      if (atWork) void session.prompt(goOnText("phone")).catch((error) => void say(`⚠ ${errorText(error)}`).catch(() => {}));
+    } catch (error) {
+      await say(`⚠ ${errorText(error)}`);
     }
   }
 
@@ -353,6 +422,7 @@ export class Gateway {
         services: {
           jobs: {
             store: this.opts.jobs,
+            ...(this.opts.routineProblem ? { routineProblem: this.opts.routineProblem } : {}),
             defaults: {
               deliver: { platform: chat.adapter.platform, chatId: chat.chatId },
               cwd: chat.record.cwd,
@@ -720,7 +790,16 @@ export class Gateway {
       }
       case "receipt": {
         const session = await this.session(chat);
-        return say(session.receipt());
+        return say(session.receipt(arg));
+      }
+      case "taste": {
+        if (!this.opts.access.isOwner(chat.adapter.platform, m.userId)) return say("Only the owner can change the project's rules.");
+        return say(await (await this.session(chat)).tasteCommand(arg).catch(errorText));
+      }
+      case "night": {
+        // It is about the projects on this computer, whichever chat asks.
+        if (!this.opts.access.isOwner(chat.adapter.platform, m.userId)) return say("Only the owner can look at the night shift.");
+        return say((await nightAnswer(this.opts.dataDir, arg)).slice(0, 12_000));
       }
       case "project": {
         const session = await this.session(chat);
@@ -840,6 +919,14 @@ export class Gateway {
           return say(`⚠ ${errorText(error)}`);
         }
       }
+      case "here": {
+        if (!this.opts.access.isOwner(chat.adapter.platform, m.userId)) return say("Only the owner can bring sessions here.");
+        const row = this.opts.elsewhere?.(chat.open?.session.id);
+        if (!row) return say("There is no session in another place.");
+        if (!this.folderAllowed(row.cwd)) return say(`That session is in ${shortHome(row.cwd)}, which is not an allowed folder. Send it from there with /phone, or trust the folder with \`fry trust\` on the computer.`);
+        await this.moveHere(chat, row);
+        return true;
+      }
       case "resume": {
         // A session holds everything said in it, so only the owner may open one by id, only by
         // its full id or its last 8 characters, and only in a folder /cd could switch to.
@@ -888,8 +975,8 @@ export class Gateway {
       else void this.ask(chatKey, request, respond, { name: task.name, cwd: task.cwd });
     };
     try {
-      const { text, sessionId, cost } = task.workflow ? await this.runWorkflow(task, approve) : await this.runPrompt(task, approve);
-      if (task.silent && isSilent(text)) return { status: "silent", ...(sessionId ? { sessionId } : {}), cost, text };
+      const { text, sessionId, cost } = task.routine ? await this.runRoutine(task, approve) : task.workflow ? await this.runWorkflow(task, approve) : await this.runPrompt(task, approve);
+      if (task.silent && (isSilent(text) || task.routine)) return { status: "silent", ...(sessionId ? { sessionId } : {}), cost, text };
       await this.deliver(task.deliver, task.heading, text || "(no reply)");
       return { status: "delivered", ...(sessionId ? { sessionId } : {}), cost, text };
     } catch (error) {
@@ -897,6 +984,16 @@ export class Gateway {
       await this.deliver(task.deliver, `⚠ ${task.heading.replace(/^\S+\s/, "")} failed`, message).catch(() => {});
       return { status: "failed", cost: 0, text: message };
     }
+  }
+
+  /** The user's own routine: no model, and only its risky steps are asked about. */
+  private async runRoutine(task: RunTask, approve: (request: PermissionRequest, respond: (r: ApprovalResponse) => void) => void): Promise<{ text: string; sessionId: string; cost: number }> {
+    if (!this.opts.routine) throw new Error("Routines are not available here.");
+    if (this.live?.running()) throw new Error("Fry is using the screen for a chat. /live stop there first.");
+    let n = 0;
+    const out = await this.opts.routine({ ...task.routine!, ask: routineAsk(approve, task.name, () => `routine-${this.now()}-${++n}`) });
+    if (!out.ok) throw new Error(out.text);
+    return { text: out.text, sessionId: "", cost: 0 };
   }
 
   private async runPrompt(task: RunTask, approve: (request: PermissionRequest, respond: (r: ApprovalResponse) => void) => void): Promise<{ text: string; sessionId: string; cost: number }> {
@@ -937,6 +1034,7 @@ export class Gateway {
   private async runWorkflow(task: RunTask, approve: (request: PermissionRequest, respond: (r: ApprovalResponse) => void) => void): Promise<{ text: string; sessionId: string; cost: number }> {
     const prepared = await this.opts.host.workflow?.(task.cwd);
     if (!prepared) throw new Error("Workflows are not available here.");
+    if (this.opts.routine && !prepared.context.live) prepared.context.live = routineHost(this.opts.routine);
     try {
       const def = await loadWorkflow(task.workflow!.name, { cwd: task.cwd, configDir: prepared.context.configDir, trusted: prepared.context.trusted });
       const model = task.model ? (prepared.context.resolveModel?.(task.model) ?? prepared.model) : prepared.model;
@@ -963,6 +1061,7 @@ export class Gateway {
       name: job.name,
       ...(job.prompt ? { prompt: job.prompt } : {}),
       ...(job.workflow ? { workflow: job.workflow } : {}),
+      ...(job.routine ? { routine: job.routine } : {}),
       cwd: job.cwd,
       ...(job.model ? { model: job.model } : {}),
       mode: job.mode,
@@ -976,6 +1075,11 @@ export class Gateway {
 }
 
 // ── helpers ──────────────────────────────────────────────────────
+
+/** A routine's risky step as an approval in the chat. */
+function routineAsk(approve: (request: PermissionRequest, respond: (r: ApprovalResponse) => void) => void, name: string, id: () => string): (why: string) => Promise<boolean> {
+  return (why) => new Promise((done) => approve({ callId: id(), tool: "live_routine", title: `${name}: ${why}`, suggestedRule: "live_routine", gate: "a step of your routine" }, (r) => done(r.decision !== "deny")));
+}
 
 function scheduledNoteFor(job: Job, now: number): string {
   const note = scheduledNote(job, now);

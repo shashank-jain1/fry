@@ -16,7 +16,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const VERSION = '4';
+const VERSION = '5';
 const NAME = 'dev.fry.Live.Shell';
 const PATH = '/dev/fry/Live/Shell';
 const XML = `<node><interface name="${NAME}">
@@ -30,13 +30,18 @@ const XML = `<node><interface name="${NAME}">
   <method name="Hide"><arg type="b" direction="in"/></method>
   <method name="Clear"/>
   <method name="Orb"><arg type="s" direction="in"/></method>
+  <method name="Record"><arg type="b" direction="in"/></method>
   <method name="Marks"><arg type="s" direction="out"/></method>
   <method name="State"><arg type="s" direction="out"/></method>
   <signal name="Command"><arg type="s"/></signal>
+  <signal name="Pressed"><arg type="s"/></signal>
   <signal name="Answer"><arg type="s"/><arg type="s"/></signal>
 </interface></node>`;
 
-const COLOURS = {live: '#ff5f1f', paused: '#f5c211', listening: '#3584e4', stopped: '#9a9996'};
+const COLOURS = {live: '#ff5f1f', paused: '#f5c211', listening: '#3584e4', stopped: '#9a9996', watching: '#e01b24'};
+const DIALOG_TYPES = [Meta.WindowType.DIALOG, Meta.WindowType.MODAL_DIALOG];
+// The pointer is asked for this often while the user shows Fry how something is done.
+const RECORD_MS = 12;
 // The assistant's orb (Phase 10 §7): one colour a state, as [r, g, b] from 0 to 1.
 const ORB = {listening: [0.29, 0.62, 1], thinking: [0.62, 0.45, 1], working: [1, 0.42, 0.17], speaking: [0.24, 0.82, 0.62], asking: [0.96, 0.76, 0.07]};
 const ORB_WORDS = {listening: 'Listening…', asking: 'Yes or no?'};
@@ -105,19 +110,33 @@ if (distance_in > 420.0 * unit) {
 }
 `;
 
-const Glow = GObject.registerClass(class FryGlow extends Shell.GLSLEffect {
-    vfunc_build_pipeline() {
-        // The name moved from Shell to Cogl in GNOME 48.
-        const hook = (Shell.SnippetHook ?? Cogl.SnippetHook).FRAGMENT;
-        this.add_glsl_snippet(hook, GLOW_DECLARATIONS, GLOW_CODE, true);
-    }
+// GNOME 51 has no GLSLEffect any more; its ShaderEffect takes the same code another way. A class may
+// not define a function its parent lacks, so there is one for each.
+const Glow = Shell.GLSLEffect
+    ? GObject.registerClass(class FryGlow extends Shell.GLSLEffect {
+        vfunc_build_pipeline() {
+            // The name moved from Shell to Cogl in GNOME 48.
+            const hook = (Shell.SnippetHook ?? Cogl.SnippetHook).FRAGMENT;
+            this.add_glsl_snippet(hook, GLOW_DECLARATIONS, GLOW_CODE, true);
+        }
 
-    put(name, ...values) {
-        this._places ??= {};
-        this._places[name] ??= this.get_uniform_location(name);
-        this.set_uniform_float(this._places[name], values.length, values);
-    }
-});
+        put(name, ...values) {
+            this._places ??= {};
+            this._places[name] ??= this.get_uniform_location(name);
+            this.set_uniform_float(this._places[name], values.length, values);
+        }
+    })
+    : GObject.registerClass(class FryGlow extends Clutter.ShaderEffect {
+        vfunc_get_static_snippet() {
+            const snippet = Cogl.Snippet.new(Cogl.SnippetHook.FRAGMENT, GLOW_DECLARATIONS, null);
+            snippet.set_replace(GLOW_CODE);
+            return snippet;
+        }
+
+        put(name, ...values) {
+            this.set_uniform_float(name, values.length, values);
+        }
+    });
 const KEYS = [['pause-key', 'toggle'], ['stop-key', 'stop'], ['talk-key', 'talk']];
 
 export default class FryLiveExtension extends Extension {
@@ -141,6 +160,7 @@ export default class FryLiveExtension extends Extension {
         for (const [key] of KEYS)
             Main.wm.removeKeybinding(key);
         this._escape(false);
+        this.Record(false);
         this._dbus.unexport();
         this._dbus = null;
         Gio.bus_unown_name(this._owner);
@@ -162,7 +182,8 @@ export default class FryLiveExtension extends Extension {
         const out = [];
         for (const actor of global.get_window_actors()) {
             const w = actor.meta_window;
-            if (w.skip_taskbar || w.get_window_type() === Meta.WindowType.DESKTOP)
+            // A dialog is in no taskbar, but it is a window.
+            if ((w.skip_taskbar && !DIALOG_TYPES.includes(w.get_window_type())) || w.get_window_type() === Meta.WindowType.DESKTOP)
                 continue;
             const f = w.get_frame_rect();
             const b = w.get_buffer_rect();
@@ -217,7 +238,7 @@ export default class FryLiveExtension extends Extension {
         this._ensureBar();
         const colour = COLOURS[this._state] ?? COLOURS.live;
         this._dot.set_style(`background-color: ${colour}; border-radius: 5px; width: 10px; height: 10px; margin-right: 6px;`);
-        const parts = ['Fry', this._state === 'live' ? 'live' : this._state];
+        const parts = ['Fry', this._state === 'watching' ? 'watching you' : this._state];
         if (s.app)
             parts.push(s.app);
         if (typeof s.actions === 'number')
@@ -227,6 +248,10 @@ export default class FryLiveExtension extends Extension {
         this._label.set_text(parts.join(' · '));
         this._next.label.set_text(s.next?.length ? `Next: ${s.next.slice(0, 5).join(' → ')}` : (s.step ?? 'Waiting'));
         this._toggle.label.set_text(this._state === 'paused' ? 'Resume' : 'Pause');
+        // While it watches there is only one thing to say: that this is all.
+        const watching = this._state === 'watching';
+        this._stop.label.set_text(watching ? 'Done' : 'Stop');
+        this._toggle.visible = this._talk.visible = !watching;
         this._cost.label.set_text(s.cost ? `Cost so far: ${s.cost}` : '');
         this._cost.visible = Boolean(s.cost);
     }
@@ -311,6 +336,44 @@ export default class FryLiveExtension extends Extension {
         if (look === 'orb')
             this._orbArt.queue_repaint();
         this._orbPlace();
+    }
+
+    /**
+     * While the user shows Fry how something is done, say where a mouse button goes down and in
+     * which window. Only then; keys are not seen, and nothing is held up.
+     */
+    Record(on) {
+        if (this._recording) {
+            GLib.source_remove(this._recording);
+            this._recording = 0;
+        }
+        if (!on)
+            return;
+        let before = 0;
+        const buttons = [[Clutter.ModifierType.BUTTON1_MASK, 'left'], [Clutter.ModifierType.BUTTON2_MASK, 'middle'], [Clutter.ModifierType.BUTTON3_MASK, 'right']];
+        this._recording = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RECORD_MS, () => {
+            const [x, y, mask] = global.get_pointer();
+            for (const [bit, button] of buttons) {
+                if (mask & bit && !(before & bit))
+                    this._pressed(x, y, button);
+            }
+            before = mask;
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _pressed(x, y, button) {
+        // The desktop's own bars and menus belong to no window.
+        let actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+        while (actor && !(actor instanceof Meta.WindowActor))
+            actor = actor.get_parent();
+        const w = actor?.meta_window;
+        if (!w)
+            return;
+        const f = w.get_frame_rect();
+        const b = w.get_buffer_rect();
+        const popup = ![Meta.WindowType.NORMAL, Meta.WindowType.UTILITY, ...DIALOG_TYPES].includes(w.get_window_type());
+        this._dbus?.emit_signal('Pressed', new GLib.Variant('(s)', [JSON.stringify({x, y, button, pid: w.get_pid(), title: w.get_title() ?? '', popup, frame: [f.x, f.y, f.width, f.height], buffer: [b.x, b.y, b.width, b.height]})]));
     }
 
     /** While the assistant is there, Escape sends it away; the apps do not get the key then. */
@@ -591,8 +654,8 @@ export default class FryLiveExtension extends Extension {
         this._bar.menu.addMenuItem(this._next);
         this._bar.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._toggle = this._bar.menu.addAction('Pause', () => this._command('toggle'));
-        this._bar.menu.addAction('Stop', () => this._command('stop'));
-        this._bar.menu.addAction('Talk', () => this._command('talk'));
+        this._stop = this._bar.menu.addAction('Stop', () => this._command('stop'));
+        this._talk = this._bar.menu.addAction('Talk', () => this._command('talk'));
         this._cost = new PopupMenu.PopupMenuItem('', {reactive: false});
         this._bar.menu.addMenuItem(this._cost);
         Main.panel.addToStatusArea('fry-live', this._bar, 0, 'right');

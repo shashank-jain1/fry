@@ -1,3 +1,4 @@
+import { isOneOf, language } from "./languages.js";
 import { execFile, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -163,6 +164,12 @@ const HUSH = "stop|stop (?:it|that|talking|there)|be quiet|quiet|shut up|enough|
 /** Whether these words send Fry away, or tell it to stop. `toFry`: they are certainly meant for it. */
 export function dismissal(text: string, names: readonly string[], toFry: boolean): "dismiss" | "stop" | undefined {
   const plain = normalizeSpeech(text);
+  if (language()) {
+    const bare = plain.replace(new RegExp(`(?: (?:${names.map(normalizeSpeech).map(escaped).join("|")}))+$`, "u"), "");
+    // Overheard, "gracias" is about anything.
+    if (isOneOf("hush", bare)) return "stop";
+    if (toFry && isOneOf("go", bare)) return "dismiss";
+  }
   const after = `(?: (?:${[...names.map(normalizeSpeech).map(escaped), "now", "then", "for now", "please"].join("|")}))*`;
   if (new RegExp(`^${POLITE_BEFORE}(?:${toFry ? GO_TO_FRY : GO})${after}$`, "u").test(plain)) return "dismiss";
   return new RegExp(`^${POLITE_BEFORE}(?:${HUSH})${after}$`, "u").test(plain) ? "stop" : undefined;
@@ -173,7 +180,8 @@ export function dismissal(text: string, names: readonly string[], toFry: boolean
  * a request is easily taken for another one.
  */
 export function unfinished(text: string): boolean {
-  if (/[?!]\s*$/.test(text)) return false;
+  // Where a sentence stops is known for English only.
+  if (/[?!]\s*$/.test(text) || language()) return false;
   const s = normalizeSpeech(text);
   return /(?:^| )(?:and|or|the|a|an|my|to|for|with|from|about|then|because|called|named|um|uh|erm|hmm)$/.test(s) ? !/(?:what|who|which|where) .*(?:for|to|with|from|about)$/.test(s) : /^(?:please |can you |could you )*(?:open|launch|search|search for|look up|set|turn|call|send|write|find|go to|remind me|tell|move|delete|create|make|change|show me|switch to)$/.test(s);
 }
@@ -181,9 +189,10 @@ export function unfinished(text: string): boolean {
 /** Lower case, no punctuation, single spaces: the form the word lists are in. */
 export function normalizeSpeech(text: string): string {
   return text
+    .normalize("NFC")
     .toLowerCase()
     .replace(/[’']/g, "'")
-    .replace(/[^\p{L}\p{N}' ]+/gu, " ")
+    .replace(/[^\p{L}\p{M}\p{N}' ]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -191,7 +200,7 @@ export function normalizeSpeech(text: string): string {
 /** Names that are also ordinary words at the start of a sentence: they count only after "hey". */
 const NEEDS_HEY = new Set(["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]);
 /** What speech to text makes of a name. Taken only after "hey": on their own they are words. */
-const SOUNDS_LIKE: Record<string, string[]> = { fry: ["frye", "fri", "frie", "phry"], jarvis: ["jervis"], edith: ["edit", "edyth"] };
+const SOUNDS_LIKE: Record<string, string[]> = { fry: ["frye", "fri", "frie", "phry", "frai", "fray", "फ्राई", "फ्राय", "फ्राइ"], jarvis: ["jervis"], edith: ["edit", "edyth"] };
 const GREETING = "hey|ok|okay|hi|hello|yo";
 const escaped = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -200,7 +209,7 @@ function wakePattern(names: readonly string[], gap: string): RegExp {
   const known = names.map(normalizeSpeech).filter(Boolean);
   const loose = known.flatMap((n) => [n, ...(SOUNDS_LIKE[n] ?? [])]).map(escaped);
   const bare = known.filter((n) => !NEEDS_HEY.has(n)).map(escaped);
-  const either = [`(?:${GREETING})${gap}+(?:${loose.join("|")})`, ...(bare.length > 0 ? [`(?:${bare.join("|")})`] : [])];
+  const either = [`(?:${GREETING}${language() ? `|${language()!.greet}` : ""})${gap}+(?:${loose.join("|")})`, ...(bare.length > 0 ? [`(?:${bare.join("|")})`] : [])];
   return new RegExp(`^${gap}*(?:${either.join("|")})(?=${gap}|$)${gap}*`, "iu");
 }
 
@@ -224,7 +233,7 @@ export async function hearName(transcriber: Transcriber, wav: Buffer, plain: str
   if (words.length === 0) return undefined;
   if (words.slice(0, 2).some((w) => NEEDS_HEY.has(w) && !names.some((n) => normalizeSpeech(n) === w))) return undefined;
   const hinted = await transcriber.transcribe(wav, signal, nameHint(names));
-  const greeted = new RegExp(`^(?:${GREETING}) `, "u").test(normalizeSpeech(hinted));
+  const greeted = new RegExp(`^(?:${GREETING}${language() ? `|${language()!.greet}` : ""}) `, "u").test(normalizeSpeech(hinted));
   return greeted && addressed(hinted, names) ? hinted : undefined;
 }
 
@@ -261,6 +270,8 @@ export function interpretSpeech(said: string, ctx: { heardName?: boolean; mode: 
     rest = plain.slice(woke[0].length).trim();
     if (!rest) return { kind: "wake" };
   }
+  if (ctx.approvalPending && language() && isOneOf("no", rest)) return { kind: "approve", decision: "deny" };
+  if (ctx.approvalPending && language() && isOneOf("yes", rest)) return { kind: "approve", decision: "allow" };
   if (ctx.approvalPending && (YES.has(rest) || NO.has(rest))) return { kind: "approve", decision: YES.has(rest) ? "allow" : "deny" };
   // While Fry is there, "bye" and "stop" need no name.
   const ends = ctx.awake !== undefined && (addressed || ctx.awake) ? dismissal(rest, names, addressed) : undefined;
@@ -286,11 +297,13 @@ export interface VoiceTarget {
   respond(callId: string, decision: "allow" | "deny", feedback?: string): void;
   /** A message from the user, as if typed. */
   send(text: string): void;
+  /** Words said while it works. True when they were taken care of: the work goes on, and they are not sent again. */
+  correct?(text: string): boolean;
   command(command: "pause" | "resume" | "stop"): void;
   /** Whether Fry is there: what ends it needs no name then. Without this, "bye" is a message like others. */
   awake?(): boolean;
-  /** The user sent it away. */
-  dismiss?(): void;
+  /** The user sent it away, with these words. */
+  dismiss?(said?: string): void;
   /** Words that are likely now, for speech to text. */
   vocabulary?(): string;
   /** Somebody else hears the user at the moment: utterances are only kept, for when that fails. */
@@ -340,7 +353,7 @@ export interface Speaker {
 export function spdSpeaker(opts: VoiceChoice = {}): Speaker {
   // spd-say counts from -100 to 100, where 0 is the usual pace.
   const rate = Math.max(-100, Math.min(100, Math.round(((opts.pace ?? 1) - 1) * 100)));
-  return programSpeaker("spd-say", ["-w", "-e", ...(opts.voice ? ["-y", opts.voice] : []), ...(rate ? ["-r", String(rate)] : [])], () => void spawn("spd-say", ["-C"], { stdio: "ignore" }).on("error", () => {}));
+  return programSpeaker("spd-say", ["-w", "-e", ...(opts.voice ? ["-y", opts.voice] : opts.language ? ["-l", opts.language] : []), ...(rate ? ["-r", String(rate)] : [])], () => void spawn("spd-say", ["-C"], { stdio: "ignore" }).on("error", () => {}));
 }
 
 /** macOS's own voice. The text goes in on stdin, so nothing in it is read as an option. */
@@ -419,6 +432,8 @@ export interface VoiceChoice {
   voice?: string;
   /** 1 is the voice's own pace. */
   pace?: number;
+  /** Two letters, when no voice was chosen. macOS and Windows need a voice for that. */
+  language?: string;
 }
 
 /** The system's speech on this computer. */
@@ -441,10 +456,10 @@ export interface SystemVoice {
 const ODD_VOICES = /^(albert|bad news|bahh|bells|boing|bubbles|cellos|deranged|fred|good news|hysterical|jester|junior|kathy|organ|pipe organ|princess|ralph|superstar|trinoids|whisper|wobble|zarvox|agnes|bruce|vicki|victoria|eddy|flo|grandma|grandpa|reed|rocko|sandy|shelley)\b/i;
 const PLACES: Record<string, string> = { US: "American", GB: "British", AU: "Australian", IN: "Indian", IE: "Irish", ZA: "South African", CA: "Canadian", NZ: "New Zealand" };
 
-/** English voices from `say -v ?`: the most natural ones first. */
-export function macVoices(listing: string): SystemVoice[] {
+/** Voices of one language from `say -v ?`: the most natural ones first. */
+export function macVoices(listing: string, lang = "en"): SystemVoice[] {
   const found = listing.split("\n").flatMap((line) => {
-    const m = /^(.+?)\s+en[_-](?:[A-Za-z]{4}[_-])?([A-Z]{2})\S*\s+#/.exec(line);
+    const m = new RegExp(`^(.+?)\\s+${lang}[_-](?:[A-Za-z]{4}[_-])?([A-Z]{2})\\S*\\s+#`).exec(line);
     if (!m || ODD_VOICES.test(m[1]!)) return [];
     const grade = /\(premium\)/i.test(m[1]!) ? 0 : /\(enhanced\)/i.test(m[1]!) ? 1 : /^siri/i.test(m[1]!) ? 0 : 2;
     return [{ name: m[1]!, grade, about: `${PLACES[m[2]!] ?? m[2]!}${grade === 0 ? ", very natural" : grade === 1 ? ", natural" : ""}` }];
@@ -452,25 +467,25 @@ export function macVoices(listing: string): SystemVoice[] {
   return found.sort((a, b) => a.grade - b.grade || Number(b.about.startsWith("American")) - Number(a.about.startsWith("American")) || a.name.localeCompare(b.name)).map(({ name, about }) => ({ name, about }));
 }
 
-/** English voices from `spd-say -L`, without the hundred variants of each. */
-export function speechDispatcherVoices(listing: string): SystemVoice[] {
+/** Voices of one language from `spd-say -L`, without the hundred variants of each. */
+export function speechDispatcherVoices(listing: string, lang = "en"): SystemVoice[] {
   const common = (v: SystemVoice) => ["en-us", "en-gb"].indexOf(v.about.toLowerCase()) >>> 0;
   return listing.split("\n").flatMap((line) => {
-    const m = /^\s*(.+?)\s{2,}(en(?:[-_]\S+)?)\s+(\S+)\s*$/i.exec(line);
+    const m = new RegExp(`^\\s*(.+?)\\s{2,}(${lang}(?:[-_]\\S+)?)\\s+(\\S+)\\s*$`, "i").exec(line);
     return m && /^none$/i.test(m[3]!) ? [{ name: m[1]!, about: m[2]! }] : [];
   }).sort((a, b) => common(a) - common(b));
 }
 
 /** The voices to choose from; none when the system does not tell. */
-export async function systemVoices(): Promise<SystemVoice[]> {
+export async function systemVoices(lang = "en"): Promise<SystemVoice[]> {
   const run = (file: string, args: string[]) => new Promise<string>((resolve) => execFile(file, args, { timeout: 10_000, windowsHide: true, maxBuffer: 8 << 20 }, (_e, stdout) => resolve(stdout ?? "")));
-  if (process.platform === "darwin") return macVoices(await run("/usr/bin/say", ["-v", "?"]));
-  if (process.platform === "linux") return speechDispatcherVoices(await run("spd-say", ["-L"]));
+  if (process.platform === "darwin") return macVoices(await run("/usr/bin/say", ["-v", "?"]), lang);
+  if (process.platform === "linux") return speechDispatcherVoices(await run("spd-say", ["-L"]), lang);
   if (process.platform !== "win32") return [];
   const out = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name }"]);
   return out.split(/\r?\n/).flatMap((l) => {
-    const [name, lang = ""] = l.trim().split("|");
-    return name && /^en/i.test(lang) ? [{ name, about: PLACES[lang.slice(3).toUpperCase()] ?? lang }] : [];
+    const [name, place = ""] = l.trim().split("|");
+    return name && place.toLowerCase().startsWith(lang) ? [{ name, about: PLACES[place.slice(3).toUpperCase()] ?? place }] : [];
   });
 }
 
@@ -812,16 +827,16 @@ export class VoiceControl {
       }
       intent.text = text;
     }
-    this.act(intent);
+    this.act(intent, text);
   }
 
-  private act(intent: VoiceIntent): void {
+  private act(intent: VoiceIntent, said?: string): void {
     const pending = this.target.pendingApproval();
     this.forget();
     if (intent.kind !== "ignore") this.armed = false;
     switch (intent.kind) {
       case "dismiss":
-        this.target.dismiss?.();
+        this.target.dismiss?.(said);
         break;
       case "ignore":
         break;
@@ -836,7 +851,10 @@ export class VoiceControl {
           // As typing does: the request is denied and the words go to the model.
           this.target.respond(pending, "deny", intent.text);
         } else {
-          if (this.target.busy()) this.target.interrupt();
+          if (this.target.busy()) {
+            if (this.target.correct?.(intent.text)) break;
+            this.target.interrupt();
+          }
           this.target.send(intent.text);
         }
         break;

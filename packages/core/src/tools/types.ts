@@ -72,6 +72,8 @@ export interface ToolServices {
   /** Scheduled jobs (Phase 5 §7.4): the store and where new jobs deliver. `running`: a gateway is running them. */
   jobs?: {
     store: JobStore;
+    /** Why a routine cannot be scheduled. Absent: routines are not available here. */
+    routineProblem?(name: string, values: Record<string, string>): string | undefined;
     defaults: {
       deliver: Delivery;
       cwd: string;

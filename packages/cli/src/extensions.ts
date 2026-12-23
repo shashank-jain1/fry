@@ -27,6 +27,7 @@ import {
 } from "@fry/core";
 import type { AuthStore } from "./auth.js";
 import type { FryConfig } from "./config.js";
+import { isOffline } from "./offline.js";
 import { McpLogins, mcpLoginsPath, McpPins } from "./mcp-logins.js";
 
 /**
@@ -140,6 +141,8 @@ export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
   const tools: AnyTool[] = [repoMapTool];
   if (skills.skills.length > 0) tools.push(createSkillTool(skills.skills));
   let mcp: McpManager | undefined;
+  // Where a server connects to is not seen from here.
+  if (isOffline()) for (const name of Object.keys(servers)) delete servers[name];
   if (Object.keys(servers).length > 0) {
     mcp = new McpManager(servers, { clientName: "fry", version: opts.version, cwd: opts.cwd, logins: new McpLogins(opts.configDir), ...(opts.onNotice ? { onNotice: opts.onNotice } : {}) });
     tools.push(...createMcpTools(mcp, new McpPins(opts.configDir)));

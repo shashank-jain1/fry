@@ -104,7 +104,7 @@ export const askUserTool: Tool<AskArgs> = {
       for (const q of questions.slice(0, 1)) service.assume({ question: q.question, assumed, options: q.options.map((o) => o.label) });
       return {
         content: `The user sees your assumption and can object at any time. Go on with: ${assumed}. Name it as an assumption in your final reply. It does not approve any action.`,
-        details: { assumed },
+        details: { assumed, question: questions[0]?.question ?? "", options: questions[0]?.options.map((o) => o.label) ?? [] },
       };
     }
     const enough = service.round();

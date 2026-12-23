@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventLog, Session } from "@fry/core";
-import type { Speaker } from "@fry/live";
+import { Routines, type Speaker } from "@fry/live";
 import { afterEach } from "vitest";
 import { ScriptedProvider, TEST_MODEL } from "../../core/test/helpers.js";
 import { type FakeApp, FakeHelper, mailApp } from "../../live/test/fake-helper.js";
@@ -49,7 +49,7 @@ const WAV = (() => {
 })();
 
 /** An assistant whose microphone, voice and model are played by the test. */
-export function setup(opts: { helper?: FakeHelper; speaker?: Partial<Speaker>; installed?: string[]; gemini?: { key: string; host: string }; config?: AssistantConfig; apps?: FakeApp[]; standby?: boolean } = {}) {
+export function setup(opts: { helper?: FakeHelper; speaker?: Partial<Speaker>; installed?: string[]; gemini?: { key: string; host: string }; config?: AssistantConfig; apps?: FakeApp[]; standby?: boolean; places?: { atWork: boolean; title: string } } = {}) {
   const dir = folder();
   const helper = opts.helper ?? new FakeHelper(opts.apps ?? [mailApp()]);
   helper.overlay = true;
@@ -70,10 +70,17 @@ export function setup(opts: { helper?: FakeHelper; speaker?: Partial<Speaker>; i
   const provider = new ScriptedProvider();
   const log = new EventLog(":memory:");
   const heard: string[] = [];
+  const abouts: string[] = [];
+  const resumed: string[] = [];
+  const sent: string[] = [];
+  let open: Session | undefined;
+  let letGoOf: ((s: Session) => Promise<void>) | undefined;
+  const routines = new Routines(join(dir, "routines"), join(dir, "live/ok.json"));
   const assistant = new Assistant({
     config: { followUpSeconds: 0.2, ...opts.config },
     dataDir: dir,
     learnedFile: join(dir, "learned.json"),
+    routines,
     apps: () => opts.installed ?? [],
     ...(opts.gemini ? { gemini: opts.gemini } : {}),
     timersFile: join(dir, "timers.json"),
@@ -83,9 +90,21 @@ export function setup(opts: { helper?: FakeHelper; speaker?: Partial<Speaker>; i
     speaker,
     system,
     standby: opts.standby ?? true,
-    openSession: async () => {
+    ...(opts.places
+      ? {
+          places: {
+            phone: (id: string) => void sent.push(id),
+            here: async () => ({ id: "ses_other", cwd: dir, ...opts.places! }),
+            watch: (_open: () => readonly Session[], letGo: (s: Session) => Promise<void>) => ((letGoOf = letGo), () => {}),
+          },
+        }
+      : {}),
+    openSession: async (about, resume) => {
+      abouts.push(about ?? "");
+      if (resume) resumed.push(resume.id);
       const session = Session.create({ log, provider, model: TEST_MODEL, cwd: dir, version: "test", snapshot: () => ({ cwd: dir }), instructions: false, mode: "ask", questions: "normal" });
-      return { session, dispose: async () => session.close() };
+      open = session;
+      return { session, dispose: async () => void (session.close(), open === session && (open = undefined)) };
     },
     notify: (_t, b) => void notes.push(b),
     log: () => {},
@@ -109,5 +128,5 @@ export function setup(opts: { helper?: FakeHelper; speaker?: Partial<Speaker>; i
   };
   /** What the light was told, in order. */
   const shown = () => helper.shellCalls.filter((c) => c.method === "Orb").map((c) => JSON.parse(c.args[0] as string) as { state: string; text?: string; esc?: boolean });
-  return { dir, helper, said, did, states, notes, provider, log, assistant, speech, heard, shown };
+  return { resumed, sent, session: () => open, takeAway: () => letGoOf!(open!), abouts, dir, helper, said, did, states, notes, provider, log, assistant, routines, speech, heard, shown };
 }

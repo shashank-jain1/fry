@@ -1,8 +1,8 @@
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { EventLog, matchOption, workText, type Question, Session, type SessionEvent, type SessionOptions } from "../src/index.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { changeCommand, EventLog, matchOption, workText, type Question, Session, type SessionEvent, type SessionOptions } from "../src/index.js";
 import { formQuestions } from "../src/mcp/form.js";
 import { ScriptedProvider, TEST_MODEL } from "./helpers.js";
 
@@ -100,6 +100,31 @@ describe("ask_user", () => {
     const heard = session.events().find((e) => e.type === "user.message" && e.steer);
     expect(heard?.type === "user.message" && heard.text).toMatch(/^About your assumption "I'll use SQLite" \(Which database\?\): Postgres\n\n<assumption-rejected>Files changed since you assumed it: db\.ts\./);
     expect(session.assumptions).toEqual([]);
+  });
+
+  it("lists what was assumed in the whole session, and reworks what followed from one of them", async () => {
+    const { session, provider } = setup({ mode: "full" });
+    const TABS = { question: "Tabs?", options: [{ label: "Tabs" }, { label: "Spaces" }] };
+    expect(changeCommand(session, "")).toContain("assumed nothing");
+    provider.queue(ask([DB], "I'll use SQLite"), { calls: [{ name: "write", args: { path: "db.ts", content: "sqlite" } }] }, ask([TABS], "Tabs"), { calls: [{ name: "bash", args: { command: "touch made" } }] }, { text: "done" });
+    await session.prompt("go");
+    provider.queue({ text: "hello" });
+    await session.prompt("an unrelated question");
+    const list = changeCommand(session, "")!;
+    expect(list).toContain("1. I'll use SQLite\n   Changed since: db.ts");
+    expect(list).toContain("2. Tabs\n   No files changed since; 1 command run");
+    expect(changeCommand(session, "1")).toContain("Which database? (SQLite, Postgres)");
+    provider.queue({ text: "switched" });
+    expect(changeCommand(session, "1 Postgres")).toBeUndefined();
+    await vi.waitFor(() => expect(session.busy).toBe(false));
+    const last = session.events().findLast((e) => e.type === "user.message");
+    const text = last?.type === "user.message" ? last.text : "";
+    expect(text).toContain('About your assumption "I\'ll use SQLite" (Which database?): Postgres');
+    expect(text).toContain("db.ts");
+    expect(text).toContain("`touch made`");
+    expect(text).toContain('perhaps because of it: "Tabs"');
+    // It no longer stands; the other one does.
+    expect(session.standing.map((a) => a.assumed)).toEqual(["Tabs"]);
   });
 
   it("matches what is said to an option", () => {

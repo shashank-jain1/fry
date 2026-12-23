@@ -3,7 +3,7 @@ import { accessSync, constants, existsSync, readdirSync } from "node:fs";
 import { createServer } from "node:net";
 import { availableParallelism } from "node:os";
 import { basename, delimiter, join } from "node:path";
-import { cleanTranscript, type SttConfig, type Transcriber } from "@fry/live";
+import { cleanTranscript, language, type SttConfig, type Transcriber } from "@fry/live";
 
 /**
  * Local speech to text with the model kept loaded (Phase 10 §4): whisper.cpp's server, on a
@@ -33,6 +33,9 @@ export function onPath(name: string, env: NodeJS.ProcessEnv = process.env): stri
   return undefined;
 }
 
+/** These know no other language, and English better. */
+const ENGLISH_ONLY = /\.en(?:[.-]|$)/;
+
 /** The whisper server and model on this computer: from live.voice.stt's command, or Fry's own folder. */
 export function findWhisper(stt: SttConfig | undefined, dataDir: string, env: NodeJS.ProcessEnv = process.env): { program?: string; model?: string } {
   const folder = join(dataDir, "whisper");
@@ -41,8 +44,8 @@ export function findWhisper(stt: SttConfig | undefined, dataDir: string, env: No
   const command = stt?.command ?? [];
   const at = command.findIndex((a) => a === "-m" || a === "--model");
   const named = /whisper/i.test(basename(command[0] ?? "")) && at > 0 ? command[at + 1] : undefined;
-  const mine = existsSync(folder) ? readdirSync(folder).filter((f) => /^ggml-.*\.bin$/.test(f)).sort()[0] : undefined;
-  const model = named && existsSync(named) ? named : mine ? join(folder, mine) : undefined;
+  const mine = existsSync(folder) ? readdirSync(folder).filter((f) => /^ggml-.*\.bin$/.test(f) && !(language() && ENGLISH_ONLY.test(f))).sort((a, b) => Number(ENGLISH_ONLY.test(b)) - Number(ENGLISH_ONLY.test(a)) || a.localeCompare(b))[0] : undefined;
+  const model = named && existsSync(named) && !(language() && ENGLISH_ONLY.test(named)) ? named : mine ? join(folder, mine) : undefined;
   return { ...(program ? { program } : {}), ...(model ? { model } : {}) };
 }
 

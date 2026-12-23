@@ -1,4 +1,4 @@
-import { DEFAULT_QUALITY, parseQuality, ProjectStore, QUALITY_NAMES, type QualitySettings, type SessionOptions } from "@fry/core";
+import { DEFAULT_QUALITY, parseQuality, ProjectStore, QUALITY_NAMES, type QualitySettings, type SessionOptions, TasteStore } from "@fry/core";
 import type { FryConfig } from "./config.js";
 
 /** The `quality` setting, or `--quality`: an object, a list of names, "all" or "none". Throws on a name that does not exist. */
@@ -13,6 +13,6 @@ export function qualityFrom(config: Pick<FryConfig, "quality">, flag?: string): 
 }
 
 /** What a session needs for Phase 12. */
-export function qualityOptions(quality: QualitySettings, where: { dataDir: string; cwd: string }): Pick<SessionOptions, "quality" | "project"> {
-  return { quality, project: new ProjectStore(where.dataDir, where.cwd) };
+export function qualityOptions(quality: QualitySettings, where: { dataDir: string; cwd: string; taste?: boolean }): Pick<SessionOptions, "quality" | "project" | "taste"> {
+  return { quality, project: new ProjectStore(where.dataDir, where.cwd), ...(where.taste === false ? {} : { taste: new TasteStore(where.dataDir, where.cwd) }) };
 }

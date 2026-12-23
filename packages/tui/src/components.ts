@@ -589,6 +589,8 @@ export interface StatusInfo {
   cacheHitRate: number;
   cost: number;
   session: string;
+  /** Nothing leaves this computer. */
+  offline?: boolean;
   /** /remote is on: "remote: 1 viewer". */
   remote?: string;
   /** Fry Live is on: "live · Firefox · 42 actions" (Phase 8 §12). */
@@ -634,7 +636,7 @@ export class StatusBar extends Cached {
     const remote = i.remote ? t.fg("link", i.remote) : "";
     // Live control is always shown while on, so the user knows Fry can act on the screen.
     const live = i.live ? t.fg(i.live.includes("paused") ? "warning" : "error", i.live, { bold: true }) : "";
-    const lead = [...(live ? [live] : []), ...(remote ? [remote] : [])];
+    const lead = [...(i.offline ? [t.fg("success", "offline")] : []), ...(live ? [live] : []), ...(remote ? [remote] : [])];
     const full = [...lead, ctx, cache, cost, t.fg("faint", i.session)].join(sep);
     const compact = [...lead, ctx, cost].join(sep);
     for (const right of [full, compact, ...(lead.length > 0 ? [[...lead, cost].join(sep)] : []), ...(live ? [live] : []), cost]) {

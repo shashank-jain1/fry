@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EventLog, JobStore, type ModelInfo, type ModelProvider, type Part, Session, type SessionOptions, type StreamEvent, type StreamRequest, builtinTools } from "@fry/core";
+import { describeJob, EventLog, JobStore, type ModelInfo, type ModelProvider, type Part, Session, type SessionOptions, type StreamEvent, type StreamRequest, builtinTools } from "@fry/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeHelper, mailApp } from "../../live/test/fake-helper.js";
 import { AccessStore, normaliseCode } from "../src/gateway/access.js";
@@ -9,6 +9,7 @@ import { Gateway } from "../src/gateway/core.js";
 import { Scheduler } from "../src/gateway/scheduler.js";
 import { TelegramAdapter } from "../src/gateway/telegram.js";
 import { MAX_BODY, sign, WebhookServer } from "../src/gateway/webhooks.js";
+import { offerToPhone, settle, takeOver, watchWanted } from "../src/handover.js";
 import { liveControl } from "../src/live-command.js";
 import { topLevel, type WorkerHost } from "../src/worker.js";
 import { type FakeTelegram, startFakeTelegram } from "./fixtures/fake-telegram.js";
@@ -65,7 +66,7 @@ afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
 });
 
-async function setup(opts: { approvalTimeoutMs?: number; live?: ConstructorParameters<typeof Gateway>[0]["live"] } = {}) {
+async function setup(opts: { approvalTimeoutMs?: number; live?: ConstructorParameters<typeof Gateway>[0]["live"]; routine?: ConstructorParameters<typeof Gateway>[0]["routine"] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fry-gw-"));
   const cwd = join(dir, "work");
   const { mkdirSync } = await import("node:fs");
@@ -126,6 +127,7 @@ async function setup(opts: { approvalTimeoutMs?: number; live?: ConstructorParam
     typingEveryMs: 1000,
     ...(opts.approvalTimeoutMs ? { approvalTimeoutMs: opts.approvalTimeoutMs } : {}),
     ...(opts.live ? { live: opts.live } : {}),
+    ...(opts.routine ? { routine: opts.routine } : {}),
   });
   await gateway.start();
   cleanups.push(() => gateway.stop());
@@ -142,6 +144,45 @@ async function pair(tg: FakeTelegram, access: AccessStore) {
 }
 
 const texts = (tg: FakeTelegram) => tg.sent.map((m) => m.text);
+
+describe("hand over (Phase 16)", () => {
+  it("takes a session from the terminal while it works, goes on with it, and gives it back", async () => {
+    const { tg, gateway, access, provider, log, cwd, dir, opened } = await setup();
+    await pair(tg, access);
+    // One process plays both places: the terminal's lease looks like that of another one while it is open.
+    const away = new Set<string>();
+    const leases = { leaseHolder: (id: string) => (away.has(id) ? { holder: "t", pid: 1, host: "h", heartbeatAt: Date.now() } : undefined) };
+    cleanups.push(gateway.watchHandover(leases));
+    const terminal = Session.create({ log, provider, model: MODEL, cwd, version: "test", instructions: false });
+    away.add(terminal.id);
+    cleanups.push(
+      watchWanted(dir, () => (away.has(terminal.id) ? [terminal] : []), async (s) => {
+        await settle(s);
+        s.close();
+        away.delete(s.id);
+      }),
+    );
+    provider.queue({ text: "slow", delayMs: 3000 }, { text: "Finished on the phone." });
+    void terminal.prompt("build it");
+    await new Promise((r) => setTimeout(r, 50));
+    offerToPhone(dir, terminal.id);
+    await tg.waitFor(() => texts(tg).some((x) => x.includes("It was at work, and goes on.")), 6000);
+    await tg.waitFor(() => texts(tg).some((x) => x.includes("Finished on the phone.")), 6000);
+    expect(opened.at(-1)!.req).toMatchObject({ resumeId: terminal.id, cwd, mode: "ask" });
+
+    // And back: whoever has it now is told, and the chat begins anew.
+    const chat = opened.at(-1)!.session;
+    away.add(chat.id);
+    const back = takeOver({ leaseHolder: (id) => (texts(tg).some((x) => x.includes("It goes on in the terminal")) ? undefined : leases.leaseHolder(id)) }, dir, chat.id, "terminal");
+    await expect(back).resolves.toBe(false);
+    await tg.waitFor(() => texts(tg).some((x) => x.includes("It goes on in the terminal now.")));
+    away.clear();
+    provider.queue({ text: "A new one." });
+    tg.userSays("hello again");
+    await tg.waitFor(() => texts(tg).some((x) => x.includes("A new one.")));
+    expect(opened.at(-1)!.session.id).not.toBe(terminal.id);
+  }, 20_000);
+});
 
 describe("gateway access", () => {
   it("gives a stranger a pairing code and nothing else, then talks once approved", async () => {
@@ -386,6 +427,29 @@ describe("scheduled runs", () => {
     await scheduler.idle();
     expect(provider.requests).toHaveLength(3);
     expect(jobs.get(loud.id)).toMatchObject({ lastStatus: "skipped", nextRun: Date.UTC(2026, 11, 18, 9, 0) });
+  });
+
+  it("does a routine without a model: risky steps are asked in the chat, and only a failure is told", async () => {
+    const answers: boolean[] = [];
+    const { tg, access, provider, jobs, gateway, cwd } = await setup({
+      routine: async ({ name, values, ask }) => {
+        answers.push(await ask(`Mail: "Send" to ${values.to}`));
+        return answers.at(-1) ? { ok: true, text: `${name}: all 3 steps done.` } : { ok: false, text: "The user said no." };
+      },
+    });
+    await pair(tg, access);
+    const chat = { platform: "telegram", chatId: "1001" };
+    const job = jobs.add({ when: "every friday at 5pm", routine: { name: "weekly", values: { to: "Mia" } }, deliver: chat, cwd, createdBy: "cli", timezone: "UTC" }, Date.UTC(2026, 11, 16));
+    expect(describeJob(job)).toContain("the routine weekly, no model");
+    const run = gateway.run(Gateway.jobTask(job, Date.now()));
+    await tg.waitFor(() => texts(tg).some((t) => t.includes('to Mia')));
+    const card = tg.sent.find((m) => m.text.includes("to Mia"))!;
+    tg.press(card.messageId, card.buttons![0]!.data, { id: 1001 });
+    expect(await run).toMatchObject({ status: "silent", cost: 0 });
+    // Nobody can answer on this computer: a no.
+    const local = await gateway.run(Gateway.jobTask({ ...job, deliver: "local" }, Date.now()));
+    expect([local.status, answers]).toEqual(["failed", [true, false]]);
+    expect(provider.requests).toHaveLength(0);
   });
 
   it("refuses approvals in a run that delivers to this computer", async () => {

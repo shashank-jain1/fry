@@ -34,6 +34,8 @@ export interface PermissionRules {
   allow?: string[];
   ask?: string[];
   deny?: string[];
+  /** Ask about each command that does more than read, whatever the mode and the allow rules say. */
+  commands?: "ask";
 }
 
 export interface PermissionInput {
@@ -109,6 +111,7 @@ export function checkPermission(input: PermissionInput, mode: PermissionMode, ru
   }
   const ask = matchRule(rules.ask, input, "restrict", home);
   if (ask) return { decision: "ask", by: "rule", rule: ask };
+  if (rules.commands === "ask" && input.kind === "exec" && !readOnlyShell) return { decision: "ask", by: "rule", rule: "commands" };
   const allow = matchRule(rules.allow, input, "allow", home);
   if (allow) return { decision: "allow", by: "rule", rule: allow };
 

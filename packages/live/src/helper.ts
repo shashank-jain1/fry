@@ -21,7 +21,8 @@ export interface HelperApi {
   /** A combination (`repeat` taps its last key that many times with the rest held), or text. */
   /** `app` must be in front first (macOS; the Linux helper cannot see to it). */
   keys(req: ({ combo: string; repeat?: number } | { text: string }) & { app?: string }): Promise<{ ok: boolean }>;
-  pointer(req: { x: number; y: number; button?: "left" | "right" | "middle"; double?: boolean; scroll?: number; app?: string }): Promise<{ ok: boolean }>;
+  /** `onScreen`: counted from the screen's corner, not from the last picture's. `drag`: hold the button and move to `toX`, `toY`. */
+  pointer(req: { x: number; y: number; button?: "left" | "right" | "middle"; double?: boolean; scroll?: number; app?: string; onScreen?: boolean; hover?: boolean; drag?: boolean; toX?: number; toY?: number }): Promise<{ ok: boolean }>;
   settle(app: string, quietMs?: number, maxMs?: number): Promise<{ settled: boolean; events: number; ms: number }>;
   /**
    * `paint`: screen rectangles painted out (blacked-out windows); `grid`: a labelled grid every
@@ -36,7 +37,7 @@ export interface HelperApi {
   bounds(req: Omit<ActRequest, "action">): Promise<{ bounds: Rect | null; window?: [number, number]; screen?: Rect; windowScreen?: Rect }>;
   /** Calls the overlay extension (§14.2). */
   shell(method: "Windows"): Promise<{ windows: ShellWindow[] }>;
-  shell(method: "Version" | "Activate" | "Show" | "Status" | "Ask" | "Answered" | "Hide" | "Clear" | "Orb" | "Marks" | "State", args?: unknown[]): Promise<{ result: unknown }>;
+  shell(method: "Version" | "Activate" | "Show" | "Status" | "Ask" | "Answered" | "Hide" | "Clear" | "Orb" | "Record" | "Marks" | "State", args?: unknown[]): Promise<{ result: unknown }>;
   /** Whether takeover can be noticed on this desktop. */
   takeover(): Promise<{ available: boolean }>;
   /** Start listening (§14.3): the default microphone, or `file:<wav>` played in real time. */
@@ -60,6 +61,8 @@ export interface HelperApi {
   watch(on: boolean): Promise<{ ok: boolean }>;
   stop(): Promise<void>;
   /** Events: "user-input", "input-ended", "screen-locked", "exit". */
+  /** Report what the user presses, while they show Fry how something is done. `keys`: shortcuts are seen here, too. */
+  record?(on: boolean): Promise<{ ok: boolean; keys: boolean }>;
   onEvent(listener: (event: HelperEvent) => void): () => void;
 }
 
@@ -119,6 +122,10 @@ export interface ActRequest {
 export type HelperEvent =
   | { event: "user-input"; idleMs: number }
   | { event: "input-ended" }
+  /** While recording: what the user pressed, from the element outwards. A password field has no name. */
+  | { event: "user-click"; app: string; window: string; button: "left" | "right" | "middle"; x: number; y: number; chain: { role: string; name: string; path?: number[]; password?: boolean }[]; problem?: string }
+  /** While recording: a shortcut, or a key that does something. What is typed is never reported. */
+  | { event: "user-key"; keys: string }
   | { event: "screen-locked" }
   | { event: "exit"; code: number | null; stderr: string }
   | { event: "shell-command"; command: string }
@@ -201,7 +208,7 @@ export function connectHelper(child: ChildProcess): Promise<HelperApi> {
       if (!p) return;
       pending.delete(msg.id);
       clearTimeout(p.timer);
-      if (msg.error !== undefined) p.reject(new HelperError(msg.error));
+      if (msg.error !== undefined) p.reject(new HelperError(msg.error || "The app did not accept that. Take another way: click it, or use a key."));
       else p.resolve(msg.result);
       return;
     }
@@ -260,6 +267,7 @@ export function connectHelper(child: ChildProcess): Promise<HelperApi> {
     startInput: (restoreToken) => call("start_input", restoreToken ? { restoreToken } : {}, 180_000),
     locked: () => call("locked"),
     watch: (on) => call("watch", { on }),
+    record: (on) => call("record", { on }),
     async stop() {
       if (exited) return;
       await call("stop", {}, 3000).catch(() => {});

@@ -20,8 +20,8 @@
 | 12. Better code | Built, not released; 12b later | [phase-12-better-code.md](phase-12-better-code.md) |
 | 13. Tools | Built, not released; 13b later | [phase-13-tools.md](phase-13-tools.md) |
 | 14. Subagents | Built, not released, off by default; 14b later | [phase-14-subagents.md](phase-14-subagents.md) |
-| 15. Fry Live 2 | Planned | [phase-15-live-2.md](phase-15-live-2.md) |
-| 16. What sets Fry apart | Planned | [phase-16-what-sets-fry-apart.md](phase-16-what-sets-fry-apart.md) |
+| 15. Fry Live 2 | Built with 15b, not released; measured on Linux only, never run on Mac or Windows | [phase-15-live-2.md](phase-15-live-2.md) |
+| 16. What sets Fry apart | Built with 16b, not released; hand over, offline and night shift tried on Linux only | [phase-16-what-sets-fry-apart.md](phase-16-what-sets-fry-apart.md) |
 
 [next.md](next.md) explains phases 11 to 16: why these, in which order, and what is yours to decide.
 

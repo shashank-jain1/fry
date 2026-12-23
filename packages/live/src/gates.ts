@@ -43,6 +43,15 @@ export function gateForText(text: string, el: Pick<Element, "role" | "name"> | u
   return undefined;
 }
 
+/** Why letting go of something there is gated, or undefined. */
+export function gateForDrop(target: { role?: string; name?: string; window?: string }, appName: string | undefined): string | undefined {
+  const name = `${target.name ?? ""}`;
+  if (/\b(trash|bin|recycle|wastebasket|deleted)\b/i.test(name)) return `dropping it on "${name}" — it deletes something`;
+  // A file dropped in a conversation is sent there by some apps.
+  if (appName && /messages|slack|discord|telegram|signal|teams|chat|whatsapp|mail/i.test(appName)) return `dropping it in ${appName} — it may send something`;
+  return undefined;
+}
+
 /** Why a key combination is gated where focus is, or undefined. */
 export function gateForKeys(combo: string, focus?: Pick<Element, "role" | "name" | "window">, appName = ""): string | undefined {
   const keys = combo.toLowerCase().replace(/\s+/g, "");

@@ -25,6 +25,8 @@ import {
   type ToolServices,
   TrustStore,
   DEFAULT_QUALITY,
+  changedBySession,
+  executableConfigFiles,
 } from "@fry/core";
 import { qualityFrom, qualityOptions } from "./quality.js";
 import type { AuthStore } from "./auth.js";
@@ -54,6 +56,8 @@ export interface WorkerHost {
 
 export interface OpenRequest {
   cwd: string;
+  /** `cwd` is Fry's own copy of this folder, and is trusted as far as this one is. */
+  trustAs?: string;
   /** Extra MCP servers, added to the folder's own. */
   mcpServers?: Record<string, McpServerConfig>;
   /** Model reference or alias; the host's default when absent. */
@@ -122,8 +126,9 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
   const trust = new TrustStore(opts.paths.config);
   let sandboxCheck: Promise<{ ok: boolean; reason?: string }> | undefined;
 
-  async function prepare(cwd: string, mcpServers: Record<string, McpServerConfig> | undefined) {
-    const trusted = trust.isTrusted(cwd);
+  async function prepare(cwd: string, mcpServers: Record<string, McpServerConfig> | undefined, trustAs?: string) {
+    // What a session wrote into the files that start programs waits for `fry trust` in a copy, too.
+    const trusted = trustAs ? trust.isTrusted(trustAs) && !executableConfigFiles(projectRoot(trustAs)).some((f) => changedBySession(opts.paths.config, f)) : trust.isTrusted(cwd);
     const { config, ignored } = withProjectSettings(loadConfig(opts.paths.config), cwd, trusted);
     if (ignored.length > 0) notice(`${cwd}: ignored from .fry/settings.json because the folder is not trusted: ${ignored.join(", ")}.`);
     let quality = DEFAULT_QUALITY;
@@ -176,7 +181,8 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       memory: new MemoryStore({ configDir: opts.paths.config, dataDir: opts.paths.data, cwd }),
       ...(ext.agents.length > 0 ? { agents: ext.agents } : {}),
       ...(ext.hooks ? { hooks: ext.hooks } : {}),
-      ...qualityOptions(quality, { dataDir: opts.paths.data, cwd }),
+      // In a copy of Fry's own nobody corrects anything.
+      ...qualityOptions(quality, { dataDir: opts.paths.data, cwd, ...(config.taste === false || trustAs ? { taste: false } : {}) }),
     };
     ext.mcp?.start();
     return { base, ext, trusted, config };
@@ -208,7 +214,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
     async open(request) {
       const model = resolveModel(request.model);
       if (!(await opts.provider.isConfigured(model))) throw new Error(`${model.provider}/${model.id} needs an API key for ${model.provider}.`);
-      const { base, ext, trusted, config } = await prepare(request.cwd, request.mcpServers);
+      const { base, ext, trusted, config } = await prepare(request.cwd, request.mcpServers, request.trustAs);
       const { memory: _memory, ...withoutMemory } = base;
       const options: SessionOptions = {
         ...(request.memory === "none" ? withoutMemory : base),

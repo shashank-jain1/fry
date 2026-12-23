@@ -52,6 +52,8 @@ export interface AgentBridgeHost {
   steered?(id: string): void;
   /** What a subagent that Fry ran for this call used, once it is done. */
   callUsage?(callId: string): Usage | undefined;
+  /** What Fry keeps of its own tool, called by the agent, for the receipt. */
+  callRecord?(callId: string): { name: string; details: Record<string, unknown> } | undefined;
 }
 
 /** ACP tool kind → the Fry kind its permission is judged as. */
@@ -243,7 +245,7 @@ export class AgentBridge {
    * Answer a side question in a conversation of its own, without tools. The running one cannot
    * take it: whatever is said there becomes part of the work.
    */
-  async aside(question: string, signal: AbortSignal): Promise<{ answer: string; usage: Usage }> {
+  async aside(question: string, signal: AbortSignal, bare = false): Promise<{ answer: string; usage: Usage }> {
     const model = this.host.model();
     const { agentId, model: own } = agentParts(model);
     const spec = this.backends.get(agentId);
@@ -270,7 +272,7 @@ export class AgentBridge {
       },
     });
     try {
-      const account = this.briefing(true);
+      const account = bare ? "" : this.briefing(true);
       const result = await backend.prompt([{ type: "text", text: account ? `${account}\n\n${question}` : question }], signal);
       if (result.stopReason === "error") throw new Error(result.error ?? `${spec.name} could not answer.`);
       return { answer: answer.trim(), usage: result.usage ?? ZERO_USAGE };
@@ -435,7 +437,8 @@ export class AgentBridge {
     if (!state || !turn.unlogged.delete(callId)) return;
     const content = state.content?.map((c) => (c.type === "text" ? { type: "text" as const, text: this.host.redact(c.text) } : c));
     const usage = this.host.callUsage?.(callId);
-    this.host.record({ type: "agent.tool", ...state, ...(content ? { content } : {}), ...(usage ? { usage } : {}) });
+    const fry = this.host.callRecord?.(callId);
+    this.host.record({ type: "agent.tool", ...state, ...(content ? { content } : {}), ...(usage ? { usage } : {}), ...(fry ? { fry } : {}) });
   }
 
   private flushTools(turn: TurnState): void {

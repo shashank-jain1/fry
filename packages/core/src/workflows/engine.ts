@@ -74,7 +74,9 @@ export interface WorkflowHost {
 }
 
 export interface LiveHost {
-  start(apps: string[] | "all", session: Session): Promise<() => Promise<void>>;
+  start?(apps: string[] | "all", session: Session): Promise<() => Promise<void>>;
+  /** Do one of the user's routines, without a model (Phase 15 §7). `ask`: before each risky step. */
+  routine?(run: { name: string; values: Record<string, string>; ask(why: string): Promise<boolean>; signal?: AbortSignal }): Promise<{ ok: boolean; text: string }>;
 }
 
 /** A script workflow (§8.6), loaded by loadScriptWorkflow. */
@@ -582,6 +584,8 @@ class Runner {
         if (out.isError) throw new StepFailure(path, `${step.tool} returned an error: ${firstLine(out.content)}`, out.content);
         return { output: out.content, ok: true };
       }
+      case "routine":
+        return this.routineStep(path, step.routine, renderDeep(step.values, this.scope(ctx)) as Record<string, unknown>);
       case "parallel": {
         const settled = await Promise.all(step.steps.map((s) => this.runStep(s, child(), `${path}.${s.id}`).then((r) => ({ r }), (e: unknown) => ({ e }))));
         const results = this.settle(settled);
@@ -871,10 +875,23 @@ class Runner {
     return out.length > 0 ? out : [this.host.defaultModel];
   }
 
+  private async routineStep(path: string, name: string, given: Record<string, unknown>): Promise<BodyResult> {
+    const run = this.host.live?.routine;
+    if (!run) throw new StepFailure(path, "routines are not available here: run the workflow from Fry's terminal (/workflow), or on a schedule");
+    const values = Object.fromEntries(Object.entries(given).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]));
+    const told = Object.entries(values).map(([k, v]) => `${k}: ${v}`).join(", ");
+    // A workflow file cannot give itself the screen, not even for something the user saved.
+    const start = await this.approve(path, { tool: GATE_TOOL, title: `Do your routine ${name} on the screen${told ? ` (${told})` : ""}?`, suggestedRule: GATE_TOOL, gate: "live control" });
+    if (start.decision === "deny") throw new StepFailure(path, start.feedback ? `the routine was not allowed: ${start.feedback}` : "the routine was not allowed");
+    const out = await run({ name, values, ask: async (why) => (await this.approve(path, { tool: GATE_TOOL, title: `${name}: ${why}`, suggestedRule: GATE_TOOL, gate: "a step of your routine" })).decision !== "deny", signal: this.controller.signal });
+    if (!out.ok) throw new StepFailure(path, out.text);
+    return { output: out.text, ok: true };
+  }
+
   private async agentStep(path: string, f: AgentFields & { worktree?: boolean; cwd?: string; live?: { apps: string[] | "all" } }, prompt: string): Promise<BodyResult> {
     const host = this.host;
     if (f.live) {
-      if (!host.live) throw new StepFailure(path, "live control is not available here: run the workflow from Fry's terminal (/workflow) or the GUI");
+      if (!host.live?.start) throw new StepFailure(path, "live control is not available here: run the workflow from Fry's terminal (/workflow) or the GUI");
       // A workflow file cannot give itself the screen: the user agrees each time, as at a gate.
       const apps = f.live.apps === "all" ? "all apps" : f.live.apps.join(", ");
       const answer = await this.approve(path, { tool: GATE_TOOL, title: `Let step ${path} see and use ${apps} on the screen?`, suggestedRule: GATE_TOOL, gate: "live control" });
@@ -964,7 +981,7 @@ class Runner {
     let finished = false;
     let endLive: (() => Promise<void>) | undefined;
     try {
-      if (f.live && host.live) {
+      if (f.live && host.live?.start) {
         try {
           endLive = await host.live.start(f.live.apps, child);
         } catch (error) {

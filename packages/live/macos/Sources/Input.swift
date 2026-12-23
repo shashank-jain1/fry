@@ -173,10 +173,39 @@ final class Input {
     }
   }
 
+  /// Hold the button and move in steps: a drag begins only after some way.
+  func drag(from start: CGPoint, to end: CGPoint) throws {
+    func send(_ type: CGEventType, _ at: CGPoint) throws {
+      let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: .left)
+      e?.flags = []
+      try post(e)
+    }
+    try send(.mouseMoved, start)
+    pause(0.05)
+    try send(.leftMouseDown, start)
+    var held = true
+    // Whatever happens, the button is let go.
+    defer { if held { try? send(.leftMouseUp, end) } }
+    pause(0.12)
+    let steps = max(12, min(40, Int(max(abs(end.x - start.x), abs(end.y - start.y)) / 15)))
+    for i in 1...steps {
+      let k = CGFloat(i) / CGFloat(steps)
+      try send(.leftMouseDragged, CGPoint(x: start.x + (end.x - start.x) * k, y: start.y + (end.y - start.y) * k))
+      pause(0.012)
+    }
+    pause(0.2)
+    try send(.leftMouseDragged, end)
+    pause(0.05)
+    try send(.leftMouseUp, end)
+    held = false
+  }
+
   /// A click or scroll at a place in the last frame.
   func pointer(_ p: JSON) throws -> JSON {
     guard let x = p.double("x"), let y = p.double("y") else { throw Fail("Name the place to click.") }
-    let point = CGPoint(x: x + frameOrigin.x, y: y + frameOrigin.y)
+    // Elements say where they are on the screen; places in a picture count from its corner.
+    let origin = p.bool("onScreen") == true ? CGPoint.zero : CGPoint(x: frameOrigin.x, y: frameOrigin.y)
+    let point = CGPoint(x: x + origin.x, y: y + origin.y)
     let app = try front(p.string("app"))
     if let app {
       guard let hit = elementAt(point, app) else { throw Fail("macOS could not say what is at that point, so Fry did not click.") }
@@ -184,6 +213,15 @@ final class Input {
       if owner != app.pid { throw Fail("\(NSRunningApplication(processIdentifier: owner)?.localizedName ?? "Another app") is at that point, not \(app.name), so Fry did not click.") }
     }
     if let button = p.string("button") { try click(at: point, button: button, double: p.bool("double") ?? false) }
+    if p.bool("drag") == true, let toX = p.double("toX"), let toY = p.double("toY") {
+      let end = CGPoint(x: toX + origin.x, y: toY + origin.y)
+      if let app {
+        guard let hit = elementAt(end, app), pid(of: hit) == app.pid else { throw Fail("\(app.name) is not what is at the place to drop it, so Fry did not drag.") }
+      }
+      try drag(from: point, to: end)
+    } else if p.bool("hover") == true {
+      try post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
+    }
     if let lines = p.int("scroll"), lines != 0 {
       try post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
       let e = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 1, wheel1: Int32(clamping: -lines), wheel2: 0, wheel3: 0)
@@ -211,6 +249,9 @@ final class Takeover {
   private var lastSent = 0.0
   private var moved: CGFloat = 0
   private var movedAt = 0.0
+  /// The user shows Fry how something is done: say what they press.
+  private var showing = false
+  private let shownQueue = DispatchQueue(label: "shown")
   private let lock = NSLock()
 
   var available: Bool { tap != nil }
@@ -220,6 +261,12 @@ final class Takeover {
     watching = on
     lastSent = 0
     moved = 0
+    lock.unlock()
+  }
+
+  func record(_ on: Bool) {
+    lock.lock()
+    showing = on
     lock.unlock()
   }
 
@@ -253,6 +300,10 @@ final class Takeover {
     if event.getIntegerValueField(.eventSourceUserData) == MARK { return }
     lock.lock()
     defer { lock.unlock() }
+    if showing {
+      show(type, event)
+      return
+    }
     guard watching else { return }
     let t = now()
     if type == .mouseMoved {
@@ -266,6 +317,65 @@ final class Takeover {
     lastSent = t
     send(["event": "user-input", "idleMs": 0])
   }
+
+  private func show(_ type: CGEventType, _ event: CGEvent) {
+    switch type {
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+      let at = event.location
+      let button = type == .leftMouseDown ? "left" : type == .rightMouseDown ? "right" : "middle"
+      shownQueue.async { pressed(at, button) }
+    case .keyDown:
+      // What is typed is never looked at: only shortcuts, and the few keys that do something.
+      guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0, let combo = shortcut(event) else { return }
+      shownQueue.async { send(["event": "user-key", "keys": combo]) }
+    default: return
+    }
+  }
+}
+
+/// A key event as a combination, when it is one that does something rather than writes.
+private func shortcut(_ event: CGEvent) -> String? {
+  let keys: [Int: String] = [kVK_Return: "return", kVK_ANSI_KeypadEnter: "return", kVK_Escape: "escape", kVK_ForwardDelete: "forwarddelete", kVK_F1: "f1", kVK_F2: "f2", kVK_F3: "f3", kVK_F4: "f4", kVK_F5: "f5", kVK_F6: "f6", kVK_F7: "f7", kVK_F8: "f8", kVK_F9: "f9", kVK_F10: "f10", kVK_F11: "f11", kVK_F12: "f12"]
+  let withModifier: [Int: String] = [kVK_LeftArrow: "left", kVK_RightArrow: "right", kVK_UpArrow: "up", kVK_DownArrow: "down", kVK_Delete: "delete", kVK_Space: "space", kVK_Home: "home", kVK_End: "end", kVK_Tab: "tab"]
+  let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+  let command = event.flags.contains(.maskCommand), control = event.flags.contains(.maskControl)
+  var key = keys[code]
+  if key == nil, command || control {
+    key = withModifier[code]
+    if key == nil, let typed = NSEvent(cgEvent: event)?.charactersIgnoringModifiers?.lowercased(), typed.count == 1, let c = typed.unicodeScalars.first, c.value > 32, c.value < 127 { key = typed == "+" ? "plus" : typed }
+  }
+  // Going to another app is seen by where the next step is.
+  guard let key, !(command && key == "tab") else { return nil }
+  let held = [(control, "ctrl"), (event.flags.contains(.maskAlternate), "option"), (event.flags.contains(.maskShift), "shift"), (command, "cmd")].filter { $0.0 }.map { $0.1 }
+  return (held + [key]).joined(separator: "+")
+}
+
+/// Say what the user pressed: the element at that place, and what it is in.
+private func pressed(_ point: CGPoint, _ button: String) {
+  if onMain({ overlay.interactive(at: point) }) { return }
+  var out: AXUIElement?
+  guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &out) == .success, let hit = out else { return }
+  let owner = pid(of: hit)
+  if owner == ownPid { return }
+  var chain: [JSON] = []
+  var window = ""
+  var next: AXUIElement? = hit
+  for _ in 0..<24 {
+    guard let element = next, let a = try? Attributes(element) else { break }
+    let node = Node(element, [], a)
+    if node.axRole == "AXApplication" { break }
+    if node.axRole == "AXWindow" {
+      window = node.name
+      break
+    }
+    let password = node.role == "password text"
+    var one: JSON = ["role": node.role, "name": password ? "" : node.name]
+    if password { one["password"] = true }
+    chain.append(one)
+    next = isElement(attribute(element, kAXParentAttribute))
+  }
+  let name = NSRunningApplication(processIdentifier: owner)?.localizedName ?? ""
+  send(["event": "user-click", "app": name, "window": window, "button": button, "x": Double(point.x), "y": Double(point.y), "chain": chain])
 }
 
 let takeover = Takeover()

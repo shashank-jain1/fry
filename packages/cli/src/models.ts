@@ -19,6 +19,7 @@ import {
 } from "@fry/providers";
 import type { AuthStore } from "./auth.js";
 import type { FryConfig } from "./config.js";
+import { isOffline, localProviders } from "./offline.js";
 
 export interface BuildProviderOptions {
   version: string;
@@ -43,9 +44,13 @@ export interface BuiltProvider {
   resolve: (ref: string) => ModelInfo | undefined;
   /** Models for the roles that are set and resolve. */
   roles: Partial<Record<(typeof ROLES)[number], ModelInfo>>;
+  /** Offline: the model servers on this computer, with their addresses. */
+  here?: Record<string, string>;
   /** Problems found in config (bad provider entries, unknown role models), for notices. */
   notices: string[];
 }
+
+const onlyHere = (m: ModelInfo | undefined, here: Record<string, CustomProviderConfig>): ModelInfo | undefined => (m && (m.provider === "demo" || here[m.provider]) ? m : undefined);
 
 /**
  * Build the model provider from config: pi-ai's catalog, custom endpoints (config
@@ -54,7 +59,7 @@ export interface BuiltProvider {
  */
 export async function buildProvider(config: FryConfig, opts: BuildProviderOptions): Promise<BuiltProvider> {
   const notices: string[] = [];
-  const custom: Record<string, CustomProviderConfig> = { ...loadCatalog(opts.dataDir) };
+  let custom: Record<string, CustomProviderConfig> = { ...loadCatalog(opts.dataDir) };
   const configured = config.providers ?? {};
   if (opts.ollama ?? config.ollama !== false) {
     if (!configured.ollama) {
@@ -68,19 +73,23 @@ export async function buildProvider(config: FryConfig, opts: BuildProviderOption
     else custom[id] = entry;
   }
 
+  if (isOffline()) custom = localProviders(custom);
+
   const pi = new PiProvider({
     version: opts.version,
     keys: (p) => opts.auth.pool(p).map((k) => ({ label: k.label, key: k.key })),
     customProviders: custom,
     ...(opts.fetch ? { fetch: opts.fetch } : {}),
   });
+  // Offline, a model somewhere else is no model at all.
+  const known = isOffline() ? Object.assign(Object.create(pi) as PiProvider, { resolveModel: (ref: string) => onlyHere(pi.resolveModel(ref), custom), listModels: () => pi.listModels().filter((x) => onlyHere(x, custom)) }) : pi;
   const resolve = createModelResolver({
-    provider: pi,
+    provider: known,
     ...(config.roles ? { roles: config.roles } : {}),
     ...(config.aliases ? { aliases: config.aliases } : {}),
     ...(opts.agents ? { agents: opts.agents } : {}),
   });
-  const provider = new FallbackProvider(pi, { chains: config.fallback ?? {}, resolve, ...(opts.agents ? { agents: opts.agents } : {}) });
+  const provider = new FallbackProvider(known, { chains: config.fallback ?? {}, resolve, ...(opts.agents ? { agents: opts.agents } : {}) });
 
   const roles: BuiltProvider["roles"] = {};
   for (const role of ROLES) {
@@ -94,7 +103,7 @@ export async function buildProvider(config: FryConfig, opts: BuildProviderOption
     if (key !== "*" && !resolve(key)) notices.push(`Fallback chain for unknown model "${key}" is ignored.`);
     for (const ref of chain) if (!resolve(ref)) notices.push(`Fallback model "${ref}" is not a known model and is skipped.`);
   }
-  return { provider, pi, resolve, roles, notices };
+  return { provider, pi: known, resolve, roles, notices, ...(isOffline() ? { here: Object.fromEntries(Object.entries(custom).map(([id, p]) => [id, p.baseUrl])) } : {}) };
 }
 
 // ── fry models ────────────────────────────────────────────────

@@ -275,7 +275,7 @@ steps:
     const has = (re: RegExp) => expect(problems.some((p) => re.test(p)), `${re} in\n${problems.join("\n")}`).toBe(true);
     has(/^steps\[1\]\.id: "a" is used by an earlier step/);
     has(/^steps\[2\]\.loop\.max: must be a whole number from 1 to 50/);
-    has(/^steps\[2\]\.loop\.steps\[0\]: needs exactly one of prompt, run, parallel, foreach, loop, gate, workflow, council, arena, architect \(found prompt, run\)/);
+    has(/^steps\[2\]\.loop\.steps\[0\]: needs exactly one of prompt, run, parallel, foreach, loop, gate, workflow, routine, council, arena, architect \(found prompt, run\)/);
     has(/^steps\[3\]\.id: is required/);
     has(/^steps\[4\]\.mode: must be one of/);
     has(/^steps\[4\]\.prompt: Bad expression/);
@@ -689,6 +689,35 @@ steps:
       expect(result.status).toBe(status);
       expect(run.pendingApprovals()).toHaveLength(0);
     }
+  });
+
+  it("does one of the user's routines, asked about at the start and at its risky steps (Phase 15 §7)", async () => {
+    const def = parseWorkflow(`name: r\ninputs: { who: string }\nsteps:\n  - id: tell\n    routine: weekly\n    with: { to: "{{ inputs.who }}" }\n`, "/w/r.yaml");
+    expect(() => parseWorkflow("name: r\nsteps:\n  - id: a\n    routine: ../x\n", "/w/r.yaml")).toThrow(/routine/);
+    for (const deny of [undefined, "Do your", "weekly:"]) {
+      const did: string[] = [];
+      const { host } = setup(() => ({ text: "x" }), {
+        live: {
+          async routine({ name, values, ask }) {
+            did.push(`${name} ${JSON.stringify(values)}`);
+            return (await ask("Mail: Send")) ? { ok: true, text: "all 2 steps done" } : { ok: false, text: "The user said no." };
+          },
+        },
+      });
+      const run = startWorkflow(def, host, { inputs: { who: "Mia" } });
+      const asked: string[] = [];
+      run.subscribe((e) => {
+        if (e.type !== "permission.requested") return;
+        asked.push(e.request.title);
+        run.respond(e.request.callId, { decision: deny && e.request.title.startsWith(deny) ? "deny" : "allow-once" });
+      });
+      const result = await run.done;
+      expect(result.status).toBe(deny ? "failed" : "done");
+      expect(asked).toEqual(["Do your routine weekly on the screen (to: Mia)?", ...(deny === "Do your" ? [] : ["weekly: Mail: Send"])]);
+      expect(did).toEqual(deny === "Do your" ? [] : ['weekly {"to":"Mia"}']);
+    }
+    const none = setup(() => ({ text: "x" }));
+    expect(await startWorkflow(def, none.host, { inputs: { who: "Mia" } }).done).toMatchObject({ status: "failed", error: expect.stringMatching(/routines are not available here/) });
   });
 
   it("gives a live: step the screen only after the user agrees, and takes it back after (Phase 8 §14.5)", async () => {

@@ -10,6 +10,7 @@ export const CRON_USAGE = `fry cron add "<when>" "<prompt>"   Schedule a prompt,
     --to telegram:<chat>|local   where the result goes (default: your Telegram chat when paired, else this computer)
     --name <name> --cwd <folder> --model <model> --mode plan|ask|auto-edit|auto|full --budget <usd>
     --workflow <name> [-i key=value …]   run a workflow instead of a prompt
+    --routine <name> [-i key=value …]    do one of your routines on the screen, without a model
     --loud                       always deliver, even a "[SILENT]" (nothing to report) reply
 fry cron brief "<when>"            The daily brief, e.g. fry cron brief "every day at 8am"
 fry cron list                      Jobs and their next runs
@@ -25,6 +26,8 @@ export interface CronCommandContext {
   ownerChat?: Delivery;
   /** Whether a gateway is running to run jobs. */
   gatewayRunning: boolean;
+  /** Why a routine cannot be scheduled. */
+  routineProblem?(name: string, values: Record<string, string>): string | undefined;
   /** Runs a job now; absent: `run` is not offered. */
   runNow?(job: Job): Promise<{ status: string; text: string }>;
   now?: () => number;
@@ -38,6 +41,7 @@ export interface CronFlags {
   mode?: string;
   budget?: string;
   workflow?: string;
+  routine?: string;
   loud?: boolean;
   input?: string[];
 }
@@ -57,15 +61,20 @@ export async function cronCommand(args: readonly string[], flags: CronFlags, ctx
         const brief = sub === "brief";
         const [when, ...promptWords] = rest;
         const prompt = promptWords.join(" ").trim();
-        if (!when || (!brief && !prompt && !flags.workflow)) return fail(CRON_USAGE, 2);
+        if (!when || (!brief && !prompt && !flags.workflow && !flags.routine)) return fail(CRON_USAGE, 2);
         if (flags.mode && !PERMISSION_MODES.includes(flags.mode as PermissionMode)) return fail(`--mode must be one of: ${PERMISSION_MODES.join(", ")}`, 2);
         const budget = flags.budget !== undefined ? Number(flags.budget) : undefined;
         if (budget !== undefined && !(budget > 0)) return fail("--budget is a number of US dollars, such as 0.5.", 2);
-        const inputs: Record<string, unknown> = {};
+        const inputs: Record<string, string> = {};
         for (const pair of flags.input ?? []) {
           const eq = pair.indexOf("=");
           if (eq <= 0) return fail(`Inputs are key=value; "${pair}" is not.`, 2);
           inputs[pair.slice(0, eq)] = pair.slice(eq + 1);
+        }
+        if (flags.routine) {
+          if (prompt || flags.workflow) return fail("--routine runs in place of a prompt or a workflow.", 2);
+          const problem = ctx.routineProblem ? ctx.routineProblem(flags.routine, inputs) : "Routines are not available here.";
+          if (problem) return fail(problem);
         }
         const deliver = parseDelivery(flags.to, ctx.ownerChat ?? "local");
         const job = jobs.add(
@@ -73,6 +82,7 @@ export async function cronCommand(args: readonly string[], flags: CronFlags, ctx
             when,
             ...(prompt ? { prompt } : {}),
             ...(flags.workflow ? { workflow: { name: flags.workflow, inputs } } : {}),
+            ...(flags.routine ? { routine: { name: flags.routine, values: inputs } } : {}),
             ...(brief ? { kind: "brief" as const } : {}),
             ...(flags.name ? { name: flags.name } : {}),
             deliver,

@@ -93,12 +93,32 @@ static class Input {
     Send(list);
   }
 
+  public static void Hover(int x, int y) { Send(new List<INPUT> { MoveTo(x, y) }); }
+
+  /// Hold the button and move in steps: a drag begins only after some way.
+  public static void Drag(int x, int y, int toX, int toY) {
+    Send(new List<INPUT> { MoveTo(x, y) });
+    Thread.Sleep(50);
+    Send(new List<INPUT> { Mouse(0x0002, 0, 0, 0) });
+    try {
+      Thread.Sleep(120);
+      int steps = Math.Max(12, Math.Min(40, Math.Max(Math.Abs(toX - x), Math.Abs(toY - y)) / 15));
+      for (int i = 1; i <= steps; i++) {
+        Send(new List<INPUT> { MoveTo(x + (toX - x) * i / steps, y + (toY - y) * i / steps) });
+        Thread.Sleep(12);
+      }
+      Thread.Sleep(200);
+    } finally { Send(new List<INPUT> { Mouse(0x0004, 0, 0, 0) }); }
+  }
+
   public static void Wheel(int x, int y, int lines) { Send(new List<INPUT> { MoveTo(x, y), Mouse(0x0800, 0, 0, -120 * lines) }); }
 
   // ── the user's own keys and mouse ─────────────────────────────────
 
   static Native.HookProc keyHook, mouseHook;
   static volatile bool watching;
+  /// The user shows Fry how something is done: say what they press.
+  static volatile bool showing;
   static double lastSent;
   static POINT lastAt;
   static bool haveAt;
@@ -107,7 +127,13 @@ static class Input {
   public static bool StartWatching() {
     if (keyHook != null) return true;
     keyHook = delegate(int code, IntPtr w, IntPtr l) {
-      if (code >= 0 && watching) {
+      if (code >= 0 && showing) {
+        var s = (KBDLL)Marshal.PtrToStructure(l, typeof(KBDLL));
+        if ((uint)s.extra.ToInt64() != MINE && (s.flags & 0x80) == 0) {
+          string keysHeld = Shortcut((int)s.vk);
+          if (keysHeld != null) shown.Add(delegate { Wire.Event("user-key", "keys", keysHeld); });
+        }
+      } else if (code >= 0 && watching) {
         var k = (KBDLL)Marshal.PtrToStructure(l, typeof(KBDLL));
         // Letting go of a key is not starting to use it.
         if ((uint)k.extra.ToInt64() != MINE && (k.flags & 0x80) == 0) Noticed();
@@ -115,7 +141,11 @@ static class Input {
       return Native.CallNextHookEx(IntPtr.Zero, code, w, l);
     };
     mouseHook = delegate(int code, IntPtr w, IntPtr l) {
-      if (code >= 0 && watching) {
+      if (code >= 0 && showing) {
+        var s = (MSLL)Marshal.PtrToStructure(l, typeof(MSLL));
+        string button = (int)w == 0x0201 ? "left" : (int)w == 0x0204 ? "right" : (int)w == 0x0207 ? "middle" : null;
+        if (button != null && (uint)s.extra.ToInt64() != MINE) { int px = s.pt.X, py = s.pt.Y; shown.Add(delegate { Pressed(px, py, button); }); }
+      } else if (code >= 0 && watching) {
         var m = (MSLL)Marshal.PtrToStructure(l, typeof(MSLL));
         if ((uint)m.extra.ToInt64() == MINE) { lastAt = m.pt; haveAt = true; }
         else if ((int)w == 0x0200) {
@@ -128,6 +158,65 @@ static class Input {
     };
     IntPtr me = Native.GetModuleHandle(null);
     return Native.SetWindowsHookEx(13, keyHook, me, 0) != IntPtr.Zero && Native.SetWindowsHookEx(14, mouseHook, me, 0) != IntPtr.Zero;
+  }
+
+  /// What was pressed is looked up away from the hook, which must answer at once, one after another.
+  static readonly System.Collections.Concurrent.BlockingCollection<Action> shown = new System.Collections.Concurrent.BlockingCollection<Action>();
+  static Thread looker;
+
+  public static void Record(bool on) {
+    if (on && looker == null) {
+      looker = new Thread(delegate() { foreach (var one in shown.GetConsumingEnumerable()) try { one(); } catch (Exception) { } }) { IsBackground = true };
+      looker.Start();
+    }
+    showing = on;
+  }
+
+  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+
+  /// A key as a combination, when it is one that does something rather than writes. What is typed is never looked at.
+  static string Shortcut(int vk) {
+    bool ctrl = GetAsyncKeyState(0x11) < 0, alt = GetAsyncKeyState(0x12) < 0, shift = GetAsyncKeyState(0x10) < 0, win = GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0;
+    // The two together are AltGr, which writes.
+    if (ctrl && alt) return null;
+    string key = null;
+    if (vk == 0x0D) key = "return";
+    else if (vk == 0x1B) key = "escape";
+    else if (vk == 0x2E) key = "delete";
+    else if (vk >= 0x70 && vk <= 0x7B) key = "f" + (vk - 0x6F);
+    else if (ctrl || alt) {
+      if (vk >= 0x30 && vk <= 0x5A) key = ((char)vk).ToString().ToLowerInvariant();
+      else if (vk == 0x25) key = "left"; else if (vk == 0x26) key = "up"; else if (vk == 0x27) key = "right"; else if (vk == 0x28) key = "down";
+      else if (vk == 0x24) key = "home"; else if (vk == 0x23) key = "end"; else if (vk == 0x20) key = "space"; else if (vk == 0xBB) key = "plus"; else if (vk == 0xBD) key = "minus";
+    }
+    // Going to another app is seen by where the next step is.
+    if (key == null || win) return null;
+    return (ctrl ? "ctrl+" : "") + (alt ? "alt+" : "") + (shift ? "shift+" : "") + key;
+  }
+
+  /// Say what the user pressed: the element at that place, and what it is in.
+  static void Pressed(int x, int y, string button) {
+    IntPtr top = Native.GetAncestor(Native.WindowFromPoint(new POINT { X = x, Y = y }), 2);
+    int pid = Native.Pid(top);
+    var app = Apps.Running().FirstOrDefault(a => a.Windows.Any(v => v.Handle == top)) ?? Apps.Running().FirstOrDefault(a => a.Windows.Any(v => v.Pid == pid));
+    if (app == null) return;
+    var own = app.Windows.FirstOrDefault(v => v.Handle == top);
+    var chain = new List<Json>();
+    var e = System.Windows.Automation.AutomationElement.FromPoint(new System.Windows.Point(x, y));
+    var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
+    for (int i = 0; e != null && i < 24; i++) {
+      var c = e.Current;
+      if (c.ControlType == System.Windows.Automation.ControlType.Window && c.NativeWindowHandle == top.ToInt32()) break;
+      object o;
+      bool toggles = e.TryGetCurrentPattern(System.Windows.Automation.TogglePattern.Pattern, out o);
+      bool editable = e.TryGetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern, out o) && !((System.Windows.Automation.ValuePattern)o).Current.IsReadOnly;
+      string role = Uia.Role(c.ControlType, c.ClassName ?? "", c.IsPassword, toggles, editable);
+      var one = new Json { { "role", role }, { "name", c.IsPassword ? "" : Uia.Live(e, role != "panel") } };
+      if (c.IsPassword) one["password"] = true;
+      chain.Add(one);
+      e = walker.GetParent(e);
+    }
+    Wire.Event("user-click", "app", app.Name, "window", own == null ? "" : own.Title, "button", button, "x", x, "y", y, "chain", chain);
   }
 
   public static void Watch(bool on) { watching = on; haveAt = false; }
