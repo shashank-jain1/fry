@@ -59,7 +59,9 @@ Add rules to `~/.config/fry/config.json` (or a project's `.fry/settings.json`, s
 }
 ```
 
-A rule is a tool name, optionally with a pattern: `bash(<command glob>)`, `read(<path glob>)`, `edit(...)`, `write(...)`, `web_fetch(<domain>)`, `mcp__<server>__<tool>`. **Deny beats ask, ask beats allow, and allow beats the mode.**
+A rule is a tool name, optionally with a pattern: `bash(<command glob>)`, `read(<path glob>)`, `edit(...)`, `write(...)`, `web_fetch(<domain>)`, `web_search`, `page(<host:port>)`, `mcp__<server>__<tool>`. **Deny beats ask, ask beats allow, and allow beats the mode.**
+
+`page` opens your project's files and servers Fry started without asking. Another server on this computer, or a website, is asked about once in a session. `web_search` and `web_fetch` ask in every mode but `full`.
 
 ## Hard floors
 

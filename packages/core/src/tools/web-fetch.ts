@@ -33,6 +33,15 @@ const TIMEOUT_MS = 10_000;
 const MAX_BYTES = 2 * 1024 * 1024;
 const OUTPUT_LIMIT = 20_000;
 const MAX_REDIRECTS = 5;
+/** Answers that often change on a second try. */
+const BUSY = new Set([429, 502, 503, 504]);
+const RETRY_MS = 700;
+
+/** Wait before the second try; false when there is no time left for one. */
+async function pause(signal: AbortSignal): Promise<boolean> {
+  await new Promise((r) => setTimeout(r, RETRY_MS));
+  return !signal.aborted;
+}
 
 const BLOCKED = new BlockList();
 for (const [net, prefix] of [
@@ -194,14 +203,21 @@ export function createWebFetchTool(opts: WebFetchOptions = {}): Tool<Args> {
         try {
           // Node skips the lookup for an IP literal, so check those here.
           if (isIP(hostOf(url))) await vet(hostOf(url));
-          result = await fetchOnce(url, signal);
+          result = await fetchOnce(url, signal).then(
+            // Once more after a moment: most of these are over by then.
+            async (r) => (BUSY.has(r.res.statusCode ?? 0) && (await pause(signal)) ? fetchOnce(url, signal).catch(() => r) : r),
+            async (error: unknown) => {
+              if (error instanceof ToolError || (error as { cause?: unknown }).cause instanceof ToolError || signal.aborted || !(await pause(signal))) throw error;
+              return fetchOnce(url, signal);
+            },
+          );
         } catch (error) {
           if (error instanceof ToolError) throw error;
           if (ctx.signal.aborted) throw new ToolError("Interrupted.");
-          if (signal.aborted) throw new ToolError(`Timed out after ${Math.round(timeoutMs / 1000)} s fetching ${url.href}.`);
+          if (signal.aborted) throw new ToolError(`Timed out after ${Math.round(timeoutMs / 1000)} s fetching ${url.href}.`, undefined, "try-later");
           const cause = (error as { cause?: unknown }).cause;
           if (cause instanceof ToolError) throw cause;
-          throw new ToolError(`Could not fetch ${url.href}: ${error instanceof Error ? error.message : String(error)}`);
+          throw new ToolError(`Could not fetch ${url.href}: ${error instanceof Error ? error.message : String(error)}. Fry tried twice.`, undefined, "try-later");
         }
         const status = result.res.statusCode ?? 0;
         const location = result.res.headers.location;

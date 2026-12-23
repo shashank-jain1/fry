@@ -87,8 +87,8 @@ export class FileTracker {
     const mtime = mtimeOf(path);
     if (mtime === undefined) return; // a new file needs no prior read
     const seen = this.seen.get(path);
-    if (seen === undefined) throw new ToolError(`Read ${shown} before changing it.`);
-    if (seen !== mtime) throw new ToolError(`${shown} has changed since you read it. Read it again before changing it.`);
+    if (seen === undefined) throw new ToolError(`Read ${shown} before changing it.`, undefined, "changed");
+    if (seen !== mtime) throw new ToolError(`${shown} has changed since you read it. Read it again before changing it.`, undefined, "changed");
   }
 }
 

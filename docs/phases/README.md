@@ -18,7 +18,7 @@
 | Hey Fry 2 (quiet, interruptible, Gemini Live, learning) | Built, released in 0.4.0; Gemini Live not tried with a real key yet | [hey-fry-2.md](hey-fry-2.md) |
 | 11. Working together | Built, released in 0.3.0; tested with real Claude; 11b items listed | [phase-11-working-together.md](phase-11-working-together.md) |
 | 12. Better code | Built, not released; 12b later | [phase-12-better-code.md](phase-12-better-code.md) |
-| 13. Tools | Planned | [phase-13-tools.md](phase-13-tools.md) |
+| 13. Tools | Built, not released; 13b later | [phase-13-tools.md](phase-13-tools.md) |
 | 14. Subagents | Planned | [phase-14-subagents.md](phase-14-subagents.md) |
 | 15. Fry Live 2 | Planned | [phase-15-live-2.md](phase-15-live-2.md) |
 | 16. What sets Fry apart | Planned | [phase-16-what-sets-fry-apart.md](phase-16-what-sets-fry-apart.md) |

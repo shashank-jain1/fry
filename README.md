@@ -74,7 +74,7 @@ Inside a session: `/help`, `/model`, `/effort`, `/mode`, `/todos`, `/new`, `/ses
 
 ## Tools and permissions
 
-Fry's tools are `read` (text, PDFs and notebooks), `write`, `edit`, `grep`, `glob`, `bash`, `todo`, `repo_map`, `web_fetch`, `task` (subagents, including the built-in `oracle` and `librarian`), `session_search`, and, when configured, `skill`, `mcp_search` and `mcp_call`. Search uses a bundled copy of ripgrep, so nothing extra needs installing (set `FRY_RG` to use another binary). Calls that only read run in parallel; edits to different files run together; shell commands run one at a time.
+Fry's tools are `read` (text, PDFs and notebooks), `write`, `edit` (up to 30 edits in one call), `grep`, `glob`, `bash`, `job` (servers and watchers in the background), `todo`, `repo_map`, `web_fetch`, `page` (tries the web page it builds, in an installed Chrome, Edge or Chromium with an empty profile), `task` (subagents, including the built-in `oracle` and `librarian`), `session_search`, and, when configured, `web_search`, `skill`, `mcp_search` and `mcp_call`. Search uses a bundled copy of ripgrep, so nothing extra needs installing (set `FRY_RG` to use another binary). Calls that only read run in parallel; edits to different files run together; shell commands run one at a time.
 
 | Mode | Reads | Edits | Commands |
 |---|---|---|---|
@@ -110,7 +110,7 @@ Fry reads the same files as Claude Code, so existing setups work unchanged. `fry
 | Commands | `.fry/commands/*.md`, `.claude/commands/*.md` | `/name args`; `$ARGUMENTS` and `$1`… are filled in |
 | Agents | `.fry/agents/*.md`, `.claude/agents/*.md` | The model can hand work to them; each has its own prompt, tools and model |
 | Hooks | `hooks` in `.claude/settings.json`, `.fry/settings.json`, `~/.config/fry/config.json` | Shell commands around tool calls, prompts and stops, with Claude Code's JSON and exit-code contract |
-| MCP servers | `.mcp.json`, `mcpServers` in `~/.config/fry/config.json` | stdio and HTTP servers; their tools cost almost no prompt space until the model searches for them |
+| MCP servers | `.mcp.json`, `mcpServers` in `~/.config/fry/config.json` | stdio and HTTP servers, with sign-in in the browser (`fry mcp login <server>`); their tools cost almost no prompt space until the model searches for them |
 | Workflows | `.fry/workflows/*.yaml` (or `.mjs` scripts) | Steps with their own agent, model, tools and budget; loops, parallel steps, gates; resumable |
 
 Hooks, project MCP servers and script workflows run code, so a project's own copies load only after `fry trust`. Skills, commands and agents load anywhere, because they can only ask the model to do things, and every action still goes through the permission check.

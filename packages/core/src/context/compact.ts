@@ -10,6 +10,7 @@ import {
   type Usage,
   ZERO_USAGE,
 } from "../provider.js";
+import { editedPaths } from "../tools/edit.js";
 import { displayPath, isInside, resolvePath } from "../tools/files.js";
 import type { TodoItem } from "../tools/types.js";
 import { type ContextSettings, estimateConversationTokens, estimateTextTokens } from "./accounting.js";
@@ -162,11 +163,12 @@ export function recentFiles(events: readonly LoggedEvent[], root: string): { pat
   for (const e of events) {
     if (e.type !== "assistant.message") continue;
     for (const p of e.parts) {
-      if (p.type !== "toolCall" || typeof p.args.path !== "string") continue;
-      if (p.name !== "read" && p.name !== "edit" && p.name !== "write") continue;
-      const abs = resolvePath(root, p.args.path);
-      const prev = seen.get(abs);
-      seen.set(abs, { path: abs, changed: (prev?.changed ?? false) || p.name !== "read", lastSeq: e.seq });
+      if (p.type !== "toolCall" || (p.name !== "read" && p.name !== "edit" && p.name !== "write")) continue;
+      for (const path of editedPaths(p.args)) {
+        const abs = resolvePath(root, path);
+        const prev = seen.get(abs);
+        seen.set(abs, { path: abs, changed: (prev?.changed ?? false) || p.name !== "read", lastSeq: e.seq });
+      }
     }
   }
   return [...seen.values()].sort((a, b) => b.lastSeq - a.lastSeq);

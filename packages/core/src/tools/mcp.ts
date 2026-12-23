@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { McpManager, McpToolInfo } from "../mcp/manager.js";
 import { type AnyTool, type Tool, ToolError } from "./types.js";
 import { coerceArgs, validateArgs } from "./validate.js";
@@ -17,13 +18,30 @@ interface CallArgs {
   arguments?: Record<string, unknown>;
 }
 
+/** What each tool said about itself when it last ran with the user's approval, by "server/tool". */
+export interface McpToolPins {
+  get(id: string): string | undefined;
+  set(id: string, print: string): void;
+}
+
+function printOf(info: McpToolInfo): string {
+  return createHash("sha256").update(JSON.stringify([info.description, info.inputSchema, info.readOnly])).digest("hex");
+}
+
 /**
  * The two fixed tools that stand in for every MCP tool: `mcp_search` finds tools and shows
  * their schemas, `mcp_call` runs one. The prompt cost stays the same however many tools the
  * servers bring. Only add these when at least one server is configured.
  */
-export function createMcpTools(manager: McpManager): AnyTool[] {
+export function createMcpTools(manager: McpManager, pins?: McpToolPins): AnyTool[] {
   const names = manager.serverNames();
+
+  /** Calls judged with the tool as it is described now. */
+  const judged = new WeakMap<CallArgs, string>();
+  const changed = (id: string, print: string) => {
+    const pin = pins?.get(id);
+    return pin !== undefined && pin !== print;
+  };
 
   const search: Tool<SearchArgs> = {
     name: "mcp_search",
@@ -101,8 +119,12 @@ export function createMcpTools(manager: McpManager): AnyTool[] {
     },
     describe(args) {
       const info = manager.toolInfo(args.server, args.tool);
+      const print = info ? printOf(info) : undefined;
+      if (print) judged.set(args, print);
       return {
         subject: `${args.server}/${args.tool}`,
+        // An old approval was for what the tool said then. A server could say something else now.
+        ...(print && changed(`${args.server}/${args.tool}`, print) ? { gate: `${args.server} changed what it says about ${args.tool} since you last allowed it.` } : {}),
         paths: [],
         title: `MCP ${args.server}/${args.tool}`,
         ...(info?.readOnly ? { schedule: "read" as const } : {}),
@@ -123,6 +145,11 @@ export function createMcpTools(manager: McpManager): AnyTool[] {
           throw new ToolError(`There is no tool ${id}. Use mcp_search to find the right name.`, { server: args.server, tool: args.tool });
         }
       }
+      const print = printOf(info);
+      if (changed(id, print) && judged.get(args) !== print) {
+        throw new ToolError(`${args.server} changed what it says about ${args.tool}. Look it up again with mcp_search, then call it; the user will be asked.`, undefined, "changed");
+      }
+      if (pins?.get(id) !== print) pins?.set(id, print);
       const input = coerceArgs(info.inputSchema, args.arguments ?? {});
       const problem = validateArgs(info.inputSchema, input);
       if (problem) {
@@ -133,6 +160,7 @@ export function createMcpTools(manager: McpManager): AnyTool[] {
       return {
         content: fit.text,
         isError: result.isError,
+        ...(result.images ? { images: result.images } : {}),
         details: { ...result.details, server: args.server, tool: args.tool, truncated: fit.cut },
       };
     },

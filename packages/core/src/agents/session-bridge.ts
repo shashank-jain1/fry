@@ -7,7 +7,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AgentToolState, LoggedEvent, LoggedEventData, PermissionRequest, TransientEvent, TurnEndReason } from "../events.js";
-import { checkPermission, AGENT_TOOL, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "../permissions.js";
+import { checkPermission, AGENT_TOOL, SEARCH_TOOL, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "../permissions.js";
 import { type ModelInfo, modelRef, type Part, type StopReason, type Usage, ZERO_USAGE } from "../provider.js";
 import { visibleEvents } from "../context/view.js";
 import { renderMemory } from "../instructions.js";
@@ -469,23 +469,30 @@ export class AgentBridge {
     const kind = fryKindOf(request.kind);
     const subject = `${agentId}:${request.kind}`;
     const paths = (request.locations ?? []).map((l) => resolvePath(this.host.cwd, l.path));
-    const input: PermissionInput = {
-      tool: AGENT_TOOL,
-      kind,
-      subject,
-      paths,
-      root: this.host.cwd,
-      ...(request.kind === "execute" && request.detail ? { command: request.detail } : {}),
-    };
+    // With Fry as the harness, claude's search stands in for Fry's own and is judged as that.
+    const search = this.harness ? request.search : undefined;
+    const input: PermissionInput =
+      search !== undefined
+        ? { tool: SEARCH_TOOL, kind: "read", subject: search, paths: [], root: this.host.cwd }
+        : {
+            tool: AGENT_TOOL,
+            kind,
+            subject,
+            paths,
+            root: this.host.cwd,
+            ...(request.kind === "execute" && request.detail ? { command: request.detail } : {}),
+          };
     const verdict = checkPermission(input, this.host.mode(), this.host.rules());
     let decision: BridgeDecision;
-    if (verdict.decision === "ask") {
+    if (search !== undefined && this.host.redact(search) !== search) {
+      decision = { allow: false, by: "mode", reason: "The query contains a secret Fry keeps." };
+    } else if (verdict.decision === "ask") {
       const pending: PermissionRequest = {
         callId: request.callId,
-        tool: AGENT_TOOL,
-        title: `[${name}] ${request.title}`,
+        tool: input.tool,
+        title: search !== undefined ? `Search the web: ${search}` : `[${name}] ${request.title}`,
         ...(request.detail ? { detail: request.detail } : {}),
-        suggestedRule: suggestRule(AGENT_TOOL, kind, subject),
+        suggestedRule: search !== undefined ? SEARCH_TOOL : suggestRule(AGENT_TOOL, kind, subject),
         agent: { id: agentId, options: request.options },
       };
       decision = await this.host.ask(pending, input, signal);

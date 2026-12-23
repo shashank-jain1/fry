@@ -9,6 +9,7 @@ import { shortId } from "../ids.js";
 import { FallbackProvider } from "../models/fallback.js";
 import { agentModel } from "../models/resolve.js";
 import type { EventLog } from "../log.js";
+import { displayPath } from "../tools/files.js";
 import { checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule } from "../permissions.js";
 import { type ModelInfo, modelRef, type Usage } from "../provider.js";
 import { type ApprovalResponse, narrowerMode, Session, type SessionOptions } from "../session.js";
@@ -783,7 +784,7 @@ class Runner {
         tool: tool.name,
         title: `[${path}] ${action.title}${state === this.state ? "" : ` (in ${state.root})`}`,
         ...(detail ? { detail } : {}),
-        suggestedRule: suggestRule(tool.name, tool.kind, action.subject),
+        suggestedRule: suggestRule(tool.name, tool.kind, action.subject, action.paths.map((p) => displayPath(input.root, p))),
       });
       if (answer.decision === "deny") throw new StepFailure(path, answer.feedback ? `the user declined: ${answer.feedback}` : "the user declined this call");
     }

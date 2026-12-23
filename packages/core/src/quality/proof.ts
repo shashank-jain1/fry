@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { diffLines } from "../tools/diff.js";
+import { nativePath, onWindows } from "../windows.js";
 import { type CheckKind, checkOutcomes, isCodeFile, isTestFile } from "./checks.js";
 import type { ProjectFacts } from "./project.js";
 
 const real = (path: string): string => {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     return path;
   }
@@ -162,15 +163,16 @@ export class Evidence {
   }
 
   /** A check of Fry's own, judged by what it found, not by its exit code. */
-  checked(kind: CheckKind, command: string, ok: boolean, mark: Mark): void {
-    this.ran.push({ check: { kind, command, ok, by: "fry" }, part: false, scope: "", mark });
+  checked(kind: CheckKind, command: string, ok: boolean, mark: Mark, by: ProofCheck["by"] = "fry"): void {
+    this.ran.push({ check: { kind, command, ok, by }, part: false, scope: "", mark });
   }
 
   /** The folder a check ran in, within the project; "" is all of it. Undefined when it is somewhere else. */
   private scope(said: string | undefined): string | undefined {
     if (!said || /^\$\{?PWD\b|^\$\(git rev-parse/.test(said)) return "";
     if (/^[~$]/.test(said)) return undefined;
-    const rel = relative(real(this.root), real(resolve(this.root, said))).split(sep).join("/");
+    const root = real(this.root);
+    const rel = relative(root, real(resolve(root, onWindows ? nativePath(said) : said))).split(sep).join("/");
     // A folder above holds the project too.
     if (/^(\.\.\/?)+$/.test(rel)) return "";
     return rel.startsWith("../") || isAbsolute(rel) ? undefined : rel;

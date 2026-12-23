@@ -3,7 +3,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import * as acp from "@agentclientprotocol/sdk";
-import { type LoggedEvent, type McpServerConfig, PERMISSION_MODES, type PermissionMode, type PermissionRequest, type QuestionAnswer, type QuestionRequest, type SessionEvent, type TodoItem, type TurnEndReason } from "@fry/core";
+import { editedPaths, type LoggedEvent, type McpServerConfig, PERMISSION_MODES, type PermissionMode, type PermissionRequest, type QuestionAnswer, type QuestionRequest, type SessionEvent, type TodoItem, type TurnEndReason } from "@fry/core";
 import { protectStdout, type WorkerHost, type WorkerSession } from "./worker.js";
 
 /**
@@ -35,7 +35,7 @@ interface ToolState {
   name: string;
   args: Record<string, unknown>;
   /** Full file text before an edit or write, for an exact diff. `null`: the file did not exist. */
-  before?: { path: string; text: string | null };
+  before?: { path: string; text: string | null }[];
   announced: boolean;
   running: boolean;
 }
@@ -228,8 +228,7 @@ function buildAgent(host: WorkerHost): { app: acp.AgentApp; closeAll(): Promise<
         break;
       case "tool.started": {
         const state: ToolState = { name: event.call.name, args: event.call.args, announced: false, running: false };
-        const path = filePath(entry.cwd, state.args);
-        if ((state.name === "write" || state.name === "edit") && path) state.before = { path, text: readSmall(path) };
+        if (state.name === "write" || state.name === "edit") state.before = editedPaths(state.args).map((p) => filePath(entry.cwd, { path: p })!).map((path) => ({ path, text: readSmall(path) }));
         entry.tools.set(event.call.id, state);
         announce(entry, event.call.id, state);
         break;
@@ -476,7 +475,8 @@ export function toolKind(name: string): acp.ToolKind {
 
 export function toolTitle(name: string, args: Record<string, unknown>): string {
   const str = (v: unknown) => (typeof v === "string" ? v : "");
-  const path = str(args.path);
+  const files = name === "edit" ? editedPaths(args) : [];
+  const path = files.length > 1 ? `${files.length} files: ${files.join(", ")}` : (files[0] ?? str(args.path));
   switch (name) {
     case "bash":
       return firstLine(str(args.command)).slice(0, 120) || "Run a command";
@@ -504,6 +504,7 @@ export function toolTitle(name: string, args: Record<string, unknown>): string {
 }
 
 function toolLocations(cwd: string, state: ToolState): acp.ToolCallLocation[] {
+  if (state.name === "edit") return editedPaths(state.args).map((path) => ({ path: filePath(cwd, { path })! }));
   const path = filePath(cwd, state.args);
   if (!path) return [];
   const offset = state.name === "read" && typeof state.args.offset === "number" ? state.args.offset : undefined;
@@ -533,15 +534,16 @@ function textContent(text: string): acp.ToolCallContent {
 /** What a finished call shows: a diff for edits and writes, else its output. */
 function resultContent(cwd: string, state: ToolState, result: { content: string; details?: Record<string, unknown>; isError: boolean }): acp.ToolCallContent[] {
   if (!result.isError && (state.name === "write" || state.name === "edit")) {
-    const path = state.before?.path ?? filePath(cwd, state.args);
-    if (path) {
-      const after = state.before ? readSmall(path) : null;
-      if (state.before && after !== null && (state.before.text !== null || result.details?.created === true)) {
-        return [{ type: "diff", path, oldText: state.before.text, newText: after }];
-      }
-      const fromHunks = diffFromDetails(result.details);
-      if (fromHunks) return [{ type: "diff", path, ...fromHunks }];
-    }
+    const each = Array.isArray(result.details?.files) ? (result.details.files as Record<string, unknown>[]) : [result.details];
+    const diffs = editedPaths(state.args).flatMap((p, i): acp.ToolCallContent[] => {
+      const path = filePath(cwd, { path: p })!;
+      const before = state.before?.find((b) => b.path === path);
+      const after = before ? readSmall(path) : null;
+      if (before && after !== null && (before.text !== null || result.details?.created === true)) return before.text === after ? [] : [{ type: "diff", path, oldText: before.text, newText: after }];
+      const fromHunks = diffFromDetails(each[i]);
+      return fromHunks ? [{ type: "diff", path, ...fromHunks }] : [];
+    });
+    if (diffs.length > 0) return diffs;
   }
   if (state.name === "todo" && !result.isError) return [];
   return result.content ? [textContent(clip(result.content))] : [];

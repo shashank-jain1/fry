@@ -96,6 +96,20 @@ async function turn(prompt) {
     text(answer.behavior);
     return result();
   }
+  if (prompt === "many edits") {
+    toolUse("tu8", "mcp__fry__edit", { changes: [{ path: "a.js", old_string: "1", new_string: "2" }, { path: "b.js", old_string: "3", new_string: "4" }] });
+    toolResult("tu8", "Made 2 edits in 2 files (+2 −2).");
+    text("Done.");
+    return result();
+  }
+  if (prompt.startsWith("search ")) {
+    const input = { query: prompt.slice(7) };
+    toolUse("tu9", "WebSearch", input);
+    const answer = await ask("WebSearch", input, "tu9");
+    toolResult("tu9", answer.behavior === "allow" ? "found" : "denied", answer.behavior !== "allow");
+    text(answer.behavior);
+    return result();
+  }
   if (prompt === "todo") {
     toolUse("tu3", "TodoWrite", { todos: [{ content: "one", status: "in_progress" }, { content: "two", status: "pending" }] });
     toolResult("tu3", "ok");

@@ -8,10 +8,12 @@ import type { AgentToolState, LoggedEvent, LoggedEventData, PermissionRequest, S
 import { type InstructionFile, loadInstructions } from "./instructions.js";
 import type { MemoryStore } from "./memory/store.js";
 import { type EventLog, SessionBusyError } from "./log.js";
-import { AGENT_TOOL, checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, suggestRule, UNRESTRICTED } from "./permissions.js";
+import { AGENT_TOOL, checkPermission, type PermissionInput, type PermissionMode, type PermissionRules, SEARCH_TOOL, suggestRule, UNRESTRICTED } from "./permissions.js";
 import { flaggedBecause, Guardian, GUARDIAN_MAX_BLOCKS, type GuardianContext } from "./guardian.js";
 import { type AskService, type Assumption, type QuestionAnswer, type QuestionRequest, questionTools } from "./tools/ask-user.js";
+import { changedPaths, editedPaths, singleEdits } from "./tools/edit.js";
 import { displayPath, isInside, realPath } from "./tools/files.js";
+import { closePage } from "./tools/page.js";
 import { formQuestions } from "./mcp/form.js";
 import { createExecBackend } from "./exec/index.js";
 import type { ExecConfig } from "./exec/types.js";
@@ -42,6 +44,7 @@ import { cacheIsCold, planPrune } from "./context/prune.js";
 import { type StepStat, stepStats } from "./context/stats.js";
 import { asideText, withUnfinishedCalls } from "./aside.js";
 import { activeCompaction, conversationFor, eventsFor, prunedCalls, visibleEvents } from "./context/view.js";
+import { DEFAULT_ALLOW_DOMAINS } from "./sandbox/policy.js";
 import { SandboxRuntime } from "./sandbox/runtime.js";
 import type { SandboxConfig } from "./sandbox/policy.js";
 import { Redactor } from "./tools/redact.js";
@@ -118,6 +121,8 @@ export interface SessionOptions {
   jobPollMs?: number;
   /** OS sandbox for shell commands. Off when absent or `enabled: false`; never used in full mode. */
   sandbox?: SandboxConfig;
+  /** Let claude, used as a model, search the web itself when Fry has no search service. */
+  agentSearch?: boolean;
   /** Files the sandbox must never expose, such as Fry's key file. */
   secretFiles?: string[];
   /** ACP agent backends: a turn goes to one when the model's provider is "agent" (Phase 4 §5.3). */
@@ -331,6 +336,12 @@ export class Session {
     this.quality = opts.subagent ? { ...quality, proof: false, sendBack: false, review: false, format: false, profile: "off" } : quality;
     this.keeper = this.createKeeper();
     this.state.services = {
+      holdsSecret: (text) => this.redactor.redact(text) !== text,
+      page: {
+        allowDomains: this.sandboxDomains(),
+        open: () => this.permissionMode === "full" || this.permissionMode === UNRESTRICTED,
+        mayRead: (path) => checkPermission({ tool: "read", kind: "read", subject: displayPath(this.opts.cwd, path), paths: [path], root: this.opts.cwd }, this.permissionMode, this.effectiveRules()).decision === "allow",
+      },
       ...opts.services,
       ...(opts.memory ? { memory: opts.memory } : {}),
       searchSessions: (q) => this.searchSessions(q),
@@ -358,7 +369,7 @@ export class Session {
       this.state.sandbox = {
         active: () => this.sandboxActive(),
         tmpDir: runtime.tmpDir,
-        prepare: (script, cwd, env) => runtime.prepare(script, cwd, this.permissionMode === "plan", env),
+        prepare: (script, cwd, env, reach) => runtime.prepare(script, cwd, this.permissionMode === "plan", env, reach),
         blockedNote: () => runtime.blockedNote(),
       };
     }
@@ -367,6 +378,11 @@ export class Session {
       this.jobTimer = setInterval(() => this.checkJobs(), poll);
       this.jobTimer.unref();
     }
+  }
+
+  /** The hosts commands may reach without asking, also where there is no sandbox to hold them to it. */
+  private sandboxDomains(): string[] {
+    return this.opts.sandbox?.network === "off" ? [] : [...DEFAULT_ALLOW_DOMAINS, ...(this.opts.sandbox?.allowDomains ?? [])];
   }
 
   /** Shell commands run sandboxed: a sandbox is configured and the mode is not full. */
@@ -939,7 +955,7 @@ export class Session {
     const changed = new Set<string>();
     for (const e of this.events()) {
       if (e.seq <= a.seq) continue;
-      if (e.type === "tool.result" && !e.isError && (e.name === "edit" || e.name === "write") && typeof e.details?.path === "string") changed.add(e.details.path);
+      if (e.type === "tool.result" && !e.isError && (e.name === "edit" || e.name === "write")) for (const p of changedPaths(e.details)) changed.add(p);
       if (e.type === "agent.tool") for (const c of e.content ?? []) if (c.type === "diff") changed.add(displayPath(this.opts.cwd, c.path));
     }
     void this.prompt(`About your assumption "${a.assumed}" (${a.question}): ${text.trim()}\n\n<assumption-rejected>${changed.size > 0 ? `Files changed since you assumed it: ${[...changed].join(", ")}. Correct what depends on it.` : "No files were changed since you assumed it."}</assumption-rejected>`);
@@ -1236,10 +1252,13 @@ export class Session {
             },
           }
         : {}),
-      markGood: () => {
-        this.checkpointChain = this.checkpointChain.then(async () => {
-          this.goodCheckpoint = (await this.checkpoint("checks passed")) ?? this.goodCheckpoint;
+      markGood: (still) => {
+        const saved = this.checkpointChain.then(async () => {
+          const id = await this.checkpoint("checks passed");
+          if (id && (await still())) this.goodCheckpoint = id;
         });
+        this.checkpointChain = saved.catch(() => {});
+        return saved;
       },
       ...(store
         ? {
@@ -1299,6 +1318,11 @@ export class Session {
       if (d?.background && typeof d.jobId === "string") this.keeper.commandMoved(callId, d.jobId);
       if (d?.background || d?.interrupted) return undefined;
       return this.keeper.command(callId, String(args.command ?? ""), out.content, typeof d?.exitCode === "number" ? d.exitCode : null, signal);
+    }
+    if (name === "page" && out.details) {
+      const d = out.details as { url?: string; ok?: boolean; local?: boolean; proves?: boolean };
+      if (d.local && d.proves) this.keeper.page(callId, `page ${d.url ?? ""}`, d.ok === true);
+      return undefined;
     }
     if (!out.isError && (name === "read" || name === "grep" || name === "glob" || name === "web_fetch")) this.keeper.looked(`${name}:${stableJson(args)}`, name === "read" ? paths[0] : undefined);
     return undefined;
@@ -1503,7 +1527,7 @@ export class Session {
   private startCall(call: ToolCallPart, scheduler: Scheduler, signal: AbortSignal, quiet = false): Promise<CallOutcome> {
     // An agent's call already has its own card: `quiet` draws no second one.
     if (!quiet) this.emit({ type: "tool.started", sessionId: this.id, call, ts: Date.now() });
-    const fail = (content: string): Promise<CallOutcome> => Promise.resolve({ content, isError: true, durationMs: 0 });
+    const fail = (content: string): Promise<CallOutcome> => Promise.resolve({ content, details: { failure: "fix-arguments" }, isError: true, durationMs: 0 });
 
     const tool = this.toolsByName.get(call.name);
     if (!tool) return fail(`There is no tool called "${call.name}". Available tools: ${this.toolNames.join(", ")}.`);
@@ -1549,7 +1573,7 @@ export class Session {
     const gate: Promise<Decision> =
       checked.decision === "deny" || !this.hooks.has("PreToolUse")
         ? fromVerdict(checked)
-        : this.hooks.run("PreToolUse", this.hookPayload({ tool: { name: tool.name, args } }), signal).then((hook): Promise<Decision> => {
+        : this.beforeToolHooks(tool.name, args, signal).then((hook): Promise<Decision> => {
             this.hookMessages("PreToolUse", hook);
             if (hook.stop !== undefined) this.hookStop = hook.stop;
             if (hook.decision === "deny") return Promise.resolve({ allow: false, by: "hook", reason: hook.reason ? `A hook blocked this call: ${hook.reason}` : "A hook blocked this call." });
@@ -1565,7 +1589,7 @@ export class Session {
         if (decision.interrupted || signal.aborted) {
           return { content: "Interrupted by the user before this ran.", isError: true, durationMs: 0, decision };
         }
-        if (!decision.allow) return { content: denialText(decision), isError: true, durationMs: 0, decision };
+        if (!decision.allow) return { content: denialText(decision), details: { failure: "refused" }, isError: true, durationMs: 0, decision };
         let changed = "";
         if (decision.command && tool.name === "bash" && decision.command !== args.command) {
           args = { ...args, command: decision.command };
@@ -1579,6 +1603,7 @@ export class Session {
         this.runningCalls.set(call.id, { title: action.title, since: Date.now() });
         try {
           if (tool.name === "edit" || tool.name === "write") await this.keeper.beforeChange(action.paths);
+          else if (tool.name === "page") await this.keeper.pageOpens(call.id);
           else if (tool.name === "bash") await this.keeper.commandStarts(call.id, String(args.command ?? ""));
           const out = await tool.execute(args, {
             state: this.state,
@@ -1600,7 +1625,7 @@ export class Session {
           const message = error instanceof ToolError ? error.message : `${tool.name} failed: ${error instanceof Error ? error.message : String(error)}`;
           return {
             content: this.redactor.redact(message),
-            ...(error instanceof ToolError && error.details ? { details: error.details } : {}),
+            ...(error instanceof ToolError && (error.details || error.kind) ? { details: { ...error.details, ...(error.kind ? { failure: error.kind } : {}) } } : {}),
             isError: true,
             durationMs: Math.round(performance.now() - t0),
             decision,
@@ -1625,14 +1650,35 @@ export class Session {
     return messages.map((m) => (m.role === "tool" && this.images.has(m.callId) ? { ...m, images: this.images.get(m.callId)! } : m));
   }
 
+  /**
+   * PreToolUse hooks. One that guards files by name knows only calls with one file, so it sees an
+   * edit of several places as that many edits; the strictest answer holds for all of them.
+   */
+  private async beforeToolHooks(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<HookOutcome> {
+    const calls = name === "edit" ? singleEdits(args) : [args];
+    const all: HookOutcome[] = [];
+    for (const one of calls) {
+      const out = await this.hooks.run("PreToolUse", this.hookPayload({ tool: { name, args: one } }), signal);
+      if (out.decision === "deny" || out.stop !== undefined) return out;
+      all.push(out);
+    }
+    // "allow" counts only when every one of them was allowed.
+    return all.find((o) => o.decision === "ask") ?? all.find((o) => o.decision !== "allow") ?? all[0]!;
+  }
+
   /** PostToolUse hooks: their feedback is appended to the result, so the log holds what the model saw. */
   private async postToolHooks(name: string, args: Record<string, unknown>, out: ToolOutput, signal: AbortSignal): Promise<string | undefined> {
     if (!this.hooks.has("PostToolUse")) return undefined;
     const result = { content: out.content, isError: out.isError ?? false, ...(out.details ? { details: out.details } : {}) };
-    const hook = await this.hooks.run("PostToolUse", this.hookPayload({ tool: { name, args, result } }), signal);
-    this.hookMessages("PostToolUse", hook);
-    if (hook.stop !== undefined) this.hookStop = hook.stop;
-    const notes = [hook.block, hook.context].filter((t): t is string => Boolean(t?.trim()));
+    // A formatter wants each file once.
+    const calls = name === "edit" ? [...new Map(singleEdits(args).map((a) => [a.path, a])).values()] : [args];
+    const notes: string[] = [];
+    for (const one of calls) {
+      const hook = await this.hooks.run("PostToolUse", this.hookPayload({ tool: { name, args: one, result } }), signal);
+      this.hookMessages("PostToolUse", hook);
+      if (hook.stop !== undefined) this.hookStop = hook.stop;
+      notes.push(...[hook.block, hook.context].filter((t): t is string => Boolean(t?.trim())));
+    }
     return notes.length > 0 ? notes.map((t) => `[hook] ${t.trim()}`).join("\n") : undefined;
   }
 
@@ -1739,7 +1785,7 @@ export class Session {
       tool: tool.name,
       title: action.title,
       ...(detail ? { detail } : {}),
-      suggestedRule: suggestRule(tool.name, tool.kind, action.subject),
+      suggestedRule: suggestRule(tool.name, tool.kind, action.subject, action.paths.map((p) => displayPath(this.opts.cwd, p))),
       ...(note ? { review: note } : {}),
       ...(action.gate ? { gate: action.gate } : {}),
       undo: this.undoText(tool, action),
@@ -2335,14 +2381,14 @@ export class Session {
     const unsubscribe = child.subscribe((event) => {
       if (event.type === "tool.started") {
         const a = event.call.args;
-        const what = typeof a.path === "string" ? a.path : typeof a.command === "string" ? a.command : typeof a.pattern === "string" ? a.pattern : "";
+        const what = editedPaths(a).length > 0 ? editedPaths(a).join(", ") : typeof a.command === "string" ? a.command : typeof a.pattern === "string" ? a.pattern : "";
         ctx.progress(`${event.call.name} ${what}`.trim().slice(0, 120) + "\n");
         // What it changes and runs counts as this session's work.
-        if ((event.call.name === "edit" || event.call.name === "write") && typeof a.path === "string") this.keeper.noteBefore([resolvePathIn(this.opts.cwd, a.path)]);
+        if (event.call.name === "edit" || event.call.name === "write") this.keeper.noteBefore(editedPaths(a).map((p) => resolvePathIn(this.opts.cwd, p)));
         if (event.call.name === "bash" && typeof a.command === "string") void this.keeper.commandStarts(event.call.id, a.command);
       } else if (event.type === "tool.result") {
         const d = event.details;
-        if ((event.name === "edit" || event.name === "write") && !event.isError && typeof d?.path === "string") this.keeper.noteChange([resolvePathIn(this.opts.cwd, d.path)]);
+        if ((event.name === "edit" || event.name === "write") && !event.isError) this.keeper.noteChange(changedPaths(d).map((p) => resolvePathIn(this.opts.cwd, p)));
         if (event.name === "bash" && typeof d?.command === "string" && !d.background) void this.keeper.command(event.callId, d.command, event.content, typeof d.exitCode === "number" ? d.exitCode : null);
       } else if (event.type === "permission.requested") {
         const request = { ...event.request, title: `[${label} agent] ${event.request.title}` };
@@ -2387,6 +2433,8 @@ export class Session {
       }
       this.record({ type: "job.finished", jobId: job.id, command: job.command, exitCode: job.exitCode, tail: this.redactor.redact(tail) });
       void this.keeper.command(job.id, job.command, tail, job.exitCode);
+      // It ended while the model looked at it: nothing new to say.
+      if (job.told) continue;
       // Idle: start a turn so "run it and tell me" works without waiting. Busy: the note goes with the next step.
       if (!this.busy && this.events().some((e) => e.type === "user.message")) {
         void this.prompt(`[Background job ${job.id} finished. Its output is above.]`);
@@ -2511,9 +2559,13 @@ export class Session {
   /** What subagents started by an agent's calls used, until the call is logged. */
   private readonly agentCallUsage = new Map<string, Usage>();
 
-  /** The tools an agent backend is given: all of Fry's when Fry is its harness, else only the attached ones. */
+  /** The tools an agent backend is given: all of Fry's when Fry is its harness, else the attached ones and those it has nothing like. */
   private servedTools(): AnyTool[] {
     if (this.harnessed()) return this.tools;
+    return [...this.baseTools.filter((t) => t.offer === "agents"), ...this.attachedTools()];
+  }
+
+  private attachedTools(): AnyTool[] {
     return [...this.attached.values()].flatMap((g) => g.tools);
   }
 
@@ -2523,9 +2575,10 @@ export class Session {
     const names = this.servedTools().map((t) => t.name);
     if (names.length === 0) return undefined;
     if (!agentTakesTools(spec)) {
-      if (!this.warnedAgentTools) {
+      const missed = this.attachedTools().map((t) => t.name);
+      if (!this.warnedAgentTools && missed.length > 0) {
         this.warnedAgentTools = true;
-        this.record({ type: "notice", level: "warning", text: `${spec.name} cannot use Fry's own tools (${names.join(", ")}), so it does not see them. Use Claude Code or one of Fry's models.` });
+        this.record({ type: "notice", level: "warning", text: `${spec.name} cannot use Fry's own tools (${missed.join(", ")}), so it does not see them. Use Claude Code or one of Fry's models.` });
       }
       return undefined;
     }
@@ -2543,7 +2596,7 @@ export class Session {
     }
     const prompt = groups.flatMap((g) => (g.prompt ? [g.prompt.trim()] : [])).join("\n\n");
     const attached = prompt ? { attached: prompt } : {};
-    if (spec.harness === "fry") return { url: server.url, token: server.token, names, prompt: this.systemText, replace: true, ...attached };
+    if (spec.harness === "fry") return { url: server.url, token: server.token, names, prompt: this.systemText, replace: true, ...(this.opts.agentSearch && !names.includes(SEARCH_TOOL) ? { search: true } : {}), ...attached };
     return { url: server.url, token: server.token, names, ...(prompt ? { prompt } : {}), ...attached };
   }
 
@@ -2617,6 +2670,7 @@ export class Session {
     this.stopWork();
     if (this.jobTimer) clearInterval(this.jobTimer);
     void this.sandbox?.stop();
+    closePage(this.state);
     void this.state.exec?.close();
     this.precompute?.controller.abort();
     for (const job of this.state.jobs.values()) {
@@ -2633,7 +2687,9 @@ function denialText(d: Decision): string {
       ? `The user declined this call and said: "${d.feedback}"`
       : "The user declined this call. Do not retry it; ask what they would like instead, or take a different approach.";
   }
-  return d.reason ?? "This call is not allowed.";
+  // A hook may say itself what to do instead.
+  if (d.by === "hook" && d.reason) return d.reason;
+  return `${d.reason ?? "This call is not allowed."} Do not look for another way to do the same thing; if the task needs it, say so to the user.`;
 }
 
 /** Hook text added to a user message; the TUI hides it, the model reads it. */

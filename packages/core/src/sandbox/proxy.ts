@@ -19,6 +19,17 @@ export interface ProxyOptions {
   lookup?: (host: string) => Promise<string[]>;
   /** Default 15 s. */
   connectTimeoutMs?: number;
+  /** Reaches this machine's own names (localhost, 127.0.0.1) instead of the list. Undefined: nothing answers there. */
+  local?: (port: number) => Promise<Duplex | undefined>;
+  /** Answers plain requests to this host itself. */
+  own?: { host: string; serve: (url: URL, res: ServerResponse) => void };
+  /** While true, any host may be reached. */
+  open?: () => boolean;
+}
+
+/** A name or address that means this machine. */
+export function isLoopback(host: string): boolean {
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "::ffff:127.0.0.1" || (isIP(host) === 4 && host.startsWith("127."));
 }
 
 export interface BlockedHost {
@@ -28,7 +39,7 @@ export interface BlockedHost {
   reason: "not-allowed" | "port" | "private-address";
 }
 
-type Decision = { ok: true; addresses: string[] } | { ok: false; status: number; message: string };
+type Decision = { ok: true; addresses: string[]; local?: boolean } | { ok: false; status: number; message: string };
 
 /**
  * A forward proxy on a Unix socket that lets sandboxed commands reach the hosts on a list and nothing
@@ -68,6 +79,37 @@ export class AllowlistProxy {
     if (this.server) throw new Error("The proxy is already running.");
     mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
     removeSocket(socketPath);
+    const server = this.create();
+    await new Promise<void>((done, fail) => {
+      server.once("error", fail);
+      server.listen(socketPath, () => {
+        server.off("error", fail);
+        done();
+      });
+    });
+    server.on("error", () => {}); // a late listener error must not take the process down
+    chmodSync(socketPath, 0o600);
+    this.server = server;
+    this.path = socketPath;
+  }
+
+  /** For a program that takes no socket (a browser): listen on this machine's own address, on a free port. */
+  async startOnPort(): Promise<number> {
+    if (this.server) throw new Error("The proxy is already running.");
+    const server = this.create();
+    await new Promise<void>((done, fail) => {
+      server.once("error", fail);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", fail);
+        done();
+      });
+    });
+    server.on("error", () => {});
+    this.server = server;
+    return (server.address() as { port: number }).port;
+  }
+
+  private create(): Server {
     const server = createServer();
     server.requestTimeout = 0; // long downloads are fine
     server.on("connection", (socket) => this.track(socket));
@@ -81,17 +123,7 @@ export class AllowlistProxy {
       if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
       else socket.destroy();
     });
-    await new Promise<void>((done, fail) => {
-      server.once("error", fail);
-      server.listen(socketPath, () => {
-        server.off("error", fail);
-        done();
-      });
-    });
-    server.on("error", () => {}); // a late listener error must not take the process down
-    chmodSync(socketPath, 0o600);
-    this.server = server;
-    this.path = socketPath;
+    return server;
   }
 
   async stop(): Promise<void> {
@@ -119,15 +151,20 @@ export class AllowlistProxy {
     }
     const host = normalizeHost(url.hostname);
     const port = url.port ? Number(url.port) : 80;
+    if (this.options.own && host === this.options.own.host) {
+      req.resume();
+      this.options.own.serve(url, res);
+      return;
+    }
     const decision = await this.decide(host, port);
     if (!decision.ok) {
       req.resume();
       respond(res, decision.status, decision.message);
       return;
     }
-    let upstream: Socket;
+    let upstream: Duplex;
     try {
-      upstream = await this.open(decision.addresses, port);
+      upstream = await this.reach(decision, port);
     } catch (error) {
       req.resume();
       respond(res, 502, `Fry sandbox proxy: could not reach ${host}:${port}: ${(error as Error).message}`);
@@ -141,12 +178,14 @@ export class AllowlistProxy {
     for (const name of HOP_BY_HOP) delete headers[name];
     const forward = httpRequest({
       // With createConnection and no agent, the request uses exactly this socket.
-      createConnection: () => upstream,
+      createConnection: () => upstream as Socket,
       method: req.method,
       path: `${url.pathname}${url.search}`,
       headers: { ...headers, host: url.host, connection: "close" },
       setHost: false,
     });
+    // A connection into a job is handed over paused, and the client does not start it by itself.
+    forward.on("socket", () => upstream.resume());
     forward.on("response", (answer) => {
       const answerHeaders = { ...answer.headers };
       for (const name of HOP_BY_HOP) delete answerHeaders[name];
@@ -180,9 +219,9 @@ export class AllowlistProxy {
       refuse(client, decision.status, decision.message);
       return;
     }
-    let upstream: Socket;
+    let upstream: Duplex;
     try {
-      upstream = await this.open(decision.addresses, port);
+      upstream = await this.reach(decision, port);
     } catch (error) {
       refuse(client, 502, `Fry sandbox proxy: could not reach ${host}:${port}: ${(error as Error).message}`);
       return;
@@ -204,7 +243,9 @@ export class AllowlistProxy {
   /** Allowlist first; only an allowed name is looked up, and only public addresses are kept. */
   private async decide(host: string, port: number): Promise<Decision> {
     const { allowDomains, allowPrivate = [] } = this.options;
-    if (!domainAllowed(host, allowDomains, port)) {
+    if (this.options.local && isLoopback(host)) return { ok: true, addresses: [], local: true };
+    const open = this.options.open?.() === true;
+    if (!open && !domainAllowed(host, allowDomains, port)) {
       if (domainAllowed(host, allowDomains)) {
         this.note(`${host}:${port}`, "port");
         return {
@@ -233,7 +274,7 @@ export class AllowlistProxy {
     }
     // The connection goes to an address checked here, never to a second lookup of the name.
     const named = isIP(host) !== 0 || host === "localhost" || host.endsWith(".localhost");
-    const usable = named || domainAllowed(host, allowPrivate) ? addresses : addresses.filter((a) => !isPrivateAddress(a));
+    const usable = open || named || domainAllowed(host, allowPrivate) ? addresses : addresses.filter((a) => !isPrivateAddress(a));
     if (usable.length === 0) {
       this.note(host, "private-address");
       return {
@@ -249,6 +290,15 @@ export class AllowlistProxy {
     const entry = this.refused.get(host);
     if (entry) entry.count++;
     else if (this.refused.size < MAX_REMEMBERED) this.refused.set(host, { host, count: 1, reason });
+  }
+
+  private async reach(to: { addresses: string[]; local?: boolean }, port: number): Promise<Duplex> {
+    if (!to.local) return this.open(to.addresses, port);
+    const socket = await this.options.local!(port);
+    if (!socket) throw new Error("nothing answers there");
+    socket.on("error", () => socket.destroy());
+    this.track(socket);
+    return socket;
   }
 
   /** Connect to the first address that answers. */

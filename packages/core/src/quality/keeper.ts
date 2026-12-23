@@ -34,8 +34,8 @@ export interface KeeperHost {
   hasOracle(): boolean;
   /** Ask the user how to go on; undefined when nobody can answer. */
   askUser?(question: string, options: string[], signal: AbortSignal): Promise<string | undefined>;
-  /** Remember the files as they are now, as a good state. */
-  markGood(what: string): void;
+  /** Remember the files as they are now, as a good state, if `still` says afterwards that nothing moved meanwhile. */
+  markGood(still: () => Promise<boolean>): Promise<void>;
   /** Put these files back to the last good state, and no others; says what happened. */
   backToGood?(paths: readonly string[]): Promise<string | undefined>;
 }
@@ -144,6 +144,21 @@ export class WorkKeeper {
     await mark.catch(() => {});
   }
 
+  /** The page being built is about to be tried. */
+  async pageOpens(id: string): Promise<void> {
+    if (!this.on || !this.evidence.codeTouched) return;
+    const mark = this.evidence.mark();
+    this.marks.set(id, mark);
+    await mark.catch(() => {});
+  }
+
+  /** It was tried: a run of the code, which says less than its tests do. */
+  page(id: string, what: string, ok: boolean): void {
+    const started = this.marks.get(id);
+    this.marks.delete(id);
+    void started?.then((mark) => this.evidence.checked("run", what, ok, mark, "model"), () => {});
+  }
+
   /** It goes on in the background, and will end under another name. */
   commandMoved(id: string, to: string): void {
     const mark = this.marks.get(id);
@@ -159,7 +174,11 @@ export class WorkKeeper {
     const mark = await started?.catch(() => undefined);
     const checks = mark ? this.evidence.command(command, output, exitCode, "model", mark, await this.evidence.mark().catch(() => mark)) : [];
     const passed = checks.some((c) => c.ok && c.kind !== "run" && c.kind !== "syntax") && checks.every((c) => c.ok !== false);
-    if (passed && (await this.evidence.standing(checks))) this.host.markGood(command);
+    if (passed && (await this.evidence.standing(checks))) {
+      const saved = this.host.markGood(() => this.evidence.standing(checks)).catch(() => {});
+      // The next step may change the files: where the user can be offered this state, it is saved first.
+      if (this.host.settings.stuck) await saved;
+    }
     // It may have changed files the checks looked at.
     this.lookAgain();
     if (!this.host.settings.stuck || !signal) return undefined;

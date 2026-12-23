@@ -12,6 +12,7 @@ const FULL_RESULT_LIMIT = 30_000;
 
 export const sessionSearchTool: Tool<Args> = {
   name: "session_search",
+  offer: "agents",
   kind: "meta",
   description:
     "Search session history. By default: this session's full history, including earlier sessions it continues: messages, tool calls and complete tool output, even parts cleared or summarised to save context. Give query (case-insensitive text) to find matches, or call_id to get one tool result in full. scope \"all\" searches every earlier session, by words (stemmed, best match first) — use it when the user refers to something from another conversation. session (an id from those results) returns that session's transcript.",

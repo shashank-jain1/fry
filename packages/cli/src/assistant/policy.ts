@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { commandSegments, isReadOnlyCommand, isReadOnlySegment, parseCommand, type PermissionRequest } from "@fry/core";
+import { commandSegments, editedPaths, isReadOnlyCommand, isReadOnlySegment, parseCommand, type PermissionRequest } from "@fry/core";
 
 /**
  * What the assistant asks about before it acts; the user picks it in `fry hey setup` (Phase 10 §6).
@@ -43,7 +43,7 @@ export function mayGoAhead(request: PermissionRequest, args: Record<string, unkn
     case "write":
       return typeof args?.path === "string" && newOrdinaryFile(args.path, opts.cwd, home);
     case "edit":
-      return ask === "risky" && typeof args?.path === "string" && ownFile(args.path, opts.cwd, home);
+      return ask === "risky" && editedPaths(args ?? {}).length > 0 && editedPaths(args ?? {}).every((p) => ownFile(p, opts.cwd, home));
     case "bash":
       return typeof args?.command === "string" && (ask === "risky" ? ordinaryCommand(args.command, opts.cwd, home) : isReadOnlyCommand(args.command) && ordinaryWords(args.command));
     case "web_fetch":

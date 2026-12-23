@@ -157,6 +157,7 @@ function toolBody(item: Extract<Item, { kind: "tool" }>, opts: CardOptions): Nod
     return null;
   }
   const diff = obj(d.diff);
+  if (Array.isArray(d.files)) return h("div", { class: "card-body" }, ...d.files.map((f) => h("div", { class: "file-diff" }, h("div", { class: "file-name", text: str(obj(f)?.path) }), diffView((obj(f)?.diff ?? { hunks: [] }) as never))));
   if (diff) return h("div", { class: "card-body" }, diffView(diff as never), result.isError ? h("div", { class: "card-error", text: result.content.slice(0, 2000) }) : null);
   if (name === "bash") {
     const output = shellOutput(result.content);

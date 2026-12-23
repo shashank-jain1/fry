@@ -31,7 +31,10 @@ import {
   type SessionEvent,
   type SessionOptions,
   splitFileBlocks,
+  Redactor,
 } from "../src/index.js";
+import { askUserTool } from "../src/tools/ask-user.js";
+import { builtinTools, toolSchemas } from "../src/tools/registry.js";
 import { ScriptedProvider } from "./helpers.js";
 // @ts-expect-error: a plain .mjs fixture without type declarations
 import { fixtureAgent } from "./fixtures/acp-agent.mjs";
@@ -1025,6 +1028,34 @@ describe("Fry's tools for an agent", () => {
     ran.length = 0;
   });
 
+  it("lets claude as a model search only when Fry cannot, as Fry's own search, and shows every file of an edit", async () => {
+    const run = async (prompt: string, tools: AnyTool[], over: Partial<SessionOptions> = {}) => {
+      const args = join(mkdtempSync(join(tmpdir(), "fry-args-")), "args.json");
+      const { spec } = claudeHost({ FAKE_CLAUDE_ARGS: args });
+      const host = createAcpHost({ agents: () => [{ ...spec, args: [FAKE], harness: "fry" }], cancelGraceMs: 500 });
+      const cwd = mkdtempSync(join(tmpdir(), "fry-search-"));
+      const session = Session.create({ log: new EventLog(":memory:"), provider: new ScriptedProvider(), model: { provider: "agent", id: "claude", name: "Claude", contextWindow: 200_000, maxOutput: 8000 } as SessionOptions["model"], cwd, version: "test", mode: "ask", instructions: false, snapshot: () => ({ cwd }), spillRoot: join(cwd, "spill"), redactor: new Redactor({}, ["sk-verysecret-123456"]), agentBackends: host, agentSearch: true, tools, jobPollMs: 0, ...over });
+      const asked: string[] = [];
+      session.subscribe((e) => {
+        if (e.type !== "permission.requested") return;
+        asked.push(`${e.request.title} | ${e.request.suggestedRule}`);
+        session.respond(e.request.callId, { decision: "allow-once" });
+      });
+      await session.prompt(prompt);
+      const events = session.events();
+      session.close();
+      const flags = JSON.parse(readFileSync(args, "utf8")) as string[];
+      return { asked, own: flags[flags.indexOf("--tools") + 1], tool: events.findLast((e) => e.type === "agent.tool") as unknown as { title: string; status: string; content?: { path: string }[] } };
+    };
+    const free = await run("search node streams", builtinTools());
+    expect(free).toMatchObject({ own: "WebSearch", asked: ["Search the web: node streams | web_search"], tool: { status: "completed" } });
+    expect(await run("search what is sk-verysecret-123456", builtinTools(), { mode: "full" })).toMatchObject({ asked: [], tool: { status: "failed" } });
+    expect((await run("many edits", builtinTools({ search: { kind: "searxng", url: "http://127.0.0.1:1" } }))).own).toBe("");
+    expect((await run("many edits", builtinTools(), { agentSearch: false })).own).toBe("");
+    const many = await run("many edits", builtinTools());
+    expect(many.tool).toMatchObject({ title: "2 files: a.js, b.js", content: [{ path: "a.js" }, { path: "b.js" }] });
+  });
+
   it("serves tools over MCP only with the token, never to a browser page", async () => {
     const server = await startToolServer({ list: () => [{ name: "t", description: "d", parameters: { properties: {} } }], call: async (_n, a, id) => ({ content: `ok ${JSON.stringify(a)} ${id}`, isError: false }) });
     try {
@@ -1070,18 +1101,22 @@ describe("Fry's tools for an agent", () => {
     const { session, seen } = agentSession(host, { model: agentModel(spec), mode: "full" });
     expect(session.attachedToolsReach()).toBe(true);
     await session.prompt("hello");
-    // No tools yet: claude starts without Fry's server.
-    expect(JSON.parse(readFileSync(argsFile, "utf8"))).not.toContain("--mcp-config");
+    // Of Fry's own tools, only those claude has nothing like.
+    const toolList = () => {
+      const args = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
+      return args[args.indexOf("--tools") + 1];
+    };
+    expect(toolList()).toBe("Read,Bash,mcp__fry__session_search");
 
     session.attachTools("live", [liveAct], "Live control is on.");
     await session.prompt('fry live_act {"app":"gedit"}');
     const args = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
     // Started again on the same conversation, with the tools and their prompt.
     expect(args).toEqual(expect.arrayContaining(["--mcp-config", "--append-system-prompt", "Live control is on.", "--resume"]));
-    expect(args[args.indexOf("--tools") + 1]).toBe("Read,Bash,mcp__fry__live_act");
+    expect(args[args.indexOf("--tools") + 1]).toBe("Read,Bash,mcp__fry__session_search,mcp__fry__live_act");
     const log = readFileSync(logFile, "utf8");
     expect(log).toContain("fry-permission:allow");
-    expect(log).toContain("fry-tools:live_act");
+    expect(log).toContain("live_act");
     expect(ran).toEqual([{ app: "gedit" }]);
     expect(replies(session).at(-1)).toBe("tool said: did gedit (+1 image)");
     // Full mode runs it without asking, and no second Fry card is drawn.
@@ -1103,7 +1138,15 @@ describe("Fry's tools for an agent", () => {
     // Detached: the next turn starts claude without them.
     session.detachTools("live");
     await session.prompt("bye");
-    expect(JSON.parse(readFileSync(argsFile, "utf8"))).not.toContain("--mcp-config");
+    expect(toolList()).toBe("Read,Bash,mcp__fry__session_search");
+  });
+
+  it("offers an agent few tools, and none it has itself", () => {
+    const offered = [...builtinTools({ memory: true, schedule: true }), askUserTool].filter((t) => t.offer === "agents");
+    expect(offered.map((t) => t.name).sort()).toEqual(["ask_user", "memory", "schedule", "session_search"]);
+    // Each costs the agent on every step: at most eight, and about 1,500 tokens together.
+    expect(offered.length).toBeLessThanOrEqual(8);
+    expect(Math.ceil(JSON.stringify(toolSchemas(offered)).length / 4)).toBeLessThan(1500);
   });
 
   describe("Claude as a model under Fry's own prompt and tools", () => {

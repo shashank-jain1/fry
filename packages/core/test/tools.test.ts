@@ -342,7 +342,7 @@ describe("bash", () => {
     const { state } = setup();
     const out = await bashTool.execute({ command: "echo started; sleep 0.3; echo finished", background: true }, context(state));
     const details = out.details as { jobId: string; logPath: string };
-    expect(out.content).toMatch(/^Started background job job1 \(pid \d+\)\. Output goes to .+\. Read it with read or tail/);
+    expect(out.content).toMatch(/^Started background job job1 \(pid \d+\)\. Use job to wait for text in its output/);
     expect(state.jobs.get("job1")?.logPath).toBe(details.logPath);
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline && !readFileSync(details.logPath, "utf8").includes("finished")) {
@@ -386,12 +386,12 @@ describe("todo", () => {
 });
 
 describe("registry", () => {
-  it("lists the nine tools sorted by name, with compact schemas", () => {
+  it("lists the tools sorted by name, with compact schemas", () => {
     const tools = builtinTools();
-    expect(tools.map((t) => t.name)).toEqual(["bash", "edit", "glob", "grep", "read", "session_search", "task", "todo", "web_fetch", "write"]);
+    expect(tools.map((t) => t.name)).toEqual(["bash", "edit", "glob", "grep", "job", "read", "session_search", "task", "todo", "web_fetch", "write"]);
     const schemas = toolSchemas(tools);
     expect(Object.keys(schemas[0]!)).toEqual(["name", "description", "parameters"]);
-    // About four characters per token: keep all nine well under 2,500 tokens.
+    // About four characters per token: keep all of them well under 2,500 tokens.
     const size = JSON.stringify(schemas).length;
     expect(size).toBeLessThan(10_000);
   });

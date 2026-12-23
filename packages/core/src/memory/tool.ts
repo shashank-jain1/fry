@@ -16,6 +16,7 @@ interface Args {
  */
 export const memoryTool: Tool<Args> = {
   name: "memory",
+  offer: "agents",
   kind: "meta",
   description: [
     "Remember things across sessions. The <memory> block shows what was saved before this session started; changes you make now apply from the next session.",

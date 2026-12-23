@@ -1,6 +1,6 @@
 # Phase 13 — Tools
 
-**Status:** plan, 22 Dec 2026.
+**Status:** built 23 Dec 2026, not released. `run_code` and `apply_patch` are left for 13b (§16). Results in §14.
 
 **Goal:** the model has the few tools that matter, each cheap and hard to misuse, and they work the same with every model and agent.
 
@@ -121,11 +121,11 @@ Each tool error gets a kind, in the text and for Fry's own counting:
 
 ## 12. Done when
 
-- [ ] The same request ("remember this", "every morning at 8", "ask me which") works with Claude Code and with Fry's own loop.
-- [ ] A change over eight files takes one edit call.
-- [ ] Fry starts a dev server, waits for it, opens the page, finds a broken button and shows it fixed.
-- [ ] Tokens per solved task fall by 10% or more, with the same success.
-- [ ] Built-in tools and system prompt together stay under 3,000 tokens. The test for this exists (`loop.test.ts`) and must keep passing.
+- [x] The same request works with Claude Code and with Fry's own loop. "Remember this" and "every morning at 8" were tried with Claude Code itself; "ask me which" is tested with a stand-in for claude only.
+- [x] A change over eight files takes one edit call. Tried: nine files, one call.
+- [x] Fry starts a dev server, waits for it, opens the page, finds a broken button and shows it fixed. Tried with `haiku`.
+- [ ] Tokens per solved task fall by 10% or more, with the same success. **Not measured**: the change is too small to see on the tasks there are (§14).
+- [x] Built-in tools and system prompt together stay under 3,000 tokens: 2,351. With `memory`, `schedule` and `page` as well, which `fry` uses, it is about 3,300; the test covers the built-in ones.
 
 ## 13. Risks
 
@@ -135,3 +135,63 @@ Each tool error gets a kind, in the text and for Fry's own counting:
 | `page` used on real sites with your data | Empty profile, local by default |
 | Text on a page gives orders | Marked as untrusted, as now; gates do not depend on the model |
 | A smaller limit hides the important line | Failures are kept first; the file is always there |
+
+## 14. Results
+
+Tried on 23 Dec 2026 on Linux, with `agent/claude/haiku`, each once. One run shows that it can work, not how often it does.
+
+| Request | What happened | Time, cost |
+|---|---|---|
+| "Start this shop's dev server, check the discount and Pay, fix what is broken and prove it on the page" | Server as a job, waited for it, opened the page, saw a wrong total and `item is not defined`, fixed two files, saw "Paid 18.00". Nothing was asked. The line under the reply: *checked: a run of it* | 29 s, $0.005 |
+| "Rename getUser everywhere" in nine files | One edit call that worked. Each time a first one was refused: once for both forms of arguments (now accepted), once for files not read yet | 12-13 s, $0.003-0.004 |
+| "Newest Node.js LTS?" | Claude's own search, allowed as `web_search` | 9 s, $0.014 |
+| "Remember that I prefer tabs, and every morning at 8 …" with Claude Code as itself | `memory` and `schedule` over Fry's tool server | 6 s, $0.004 |
+
+The first try of the shop failed, and changed the design: the tool had an option `outside` for servers Fry did not start, the model set it for its own server, and Fry asked. Fry now works it out itself (§15).
+
+**From earlier runs (5,359 calls of an agent):**
+
+- The same output twice in a conversation came up in 2 calls. "Say it once" (§7) is **not built**.
+- Nearly all results are small: nine in ten are under 4,000 characters. So a lower general limit cannot be judged on these tasks, and 30,000 stays.
+- What was built: when output must be cut, lines that say what failed are kept from the middle, not only the start and the end.
+
+**Not tried:** Brave and a real SearXNG (stand-ins only), a real hosted MCP server with sign-in (a stand-in with the whole OAuth exchange), `page` on macOS and Windows, with Edge or with Chromium.
+
+## 15. How it is built
+
+**`edit`** takes a list, or one edit beside a list, which counts as its first. Everything is matched before anything is written. Rules are applied to each file, and the strictest answer wins. Hooks that know only one file see one call for each.
+
+**`job`** lists, reads, waits for a text, and stops. A job whose end the model has seen does not start a new turn.
+
+**Failures** carry a kind in the log: wrong arguments, changed since, refused, try later, needs the user.
+
+**`page`** (`packages/core/src/page/`)
+
+- An installed Chrome, Edge, Chromium or Brave, without a window, with an empty profile that is removed afterwards. `FRY_BROWSER` names another. Without one, the tool is not listed.
+- Fry talks to it over a pipe. No debugging port is opened, which other programs could use.
+- Everything the page loads goes through a proxy of Fry's. It lets through: Fry's own jobs, local ports you allowed, the hosts commands may reach, and common places for fonts and libraries. A page cannot reach another server on your computer.
+- On Linux each command has a network of its own, so a server Fry starts cannot be reached from outside. The job answers on a socket in the private temp folder and passes a connection to the port asked for.
+- **Whose server is it?** With a sandbox: one that answers through that socket is Fry's. If none does but another program answers on that port, Fry says so, and the same call again asks you. Without a sandbox (macOS, Windows): one that a job of Fry's announced in its output.
+- Files of the project are served from the project's folder under a name that cannot be guessed. Files your rules keep from being read are not served.
+- A click on something that is covered fails, as it would for a person, and says what lies over it.
+- As evidence it counts as a run, never as tests, and only with an expectation or an error. A look alone proves nothing.
+
+**`web_search`** uses your SearXNG address (`search.searxng`) or a Brave key (`fry auth set brave`). With neither, and Claude as the model, claude keeps its own search, which goes through the same permission. It asks in every mode but full. A query with a key Fry knows is not sent.
+
+**MCP**
+
+- `fry mcp login <server>`, `logout`, `list`. Nothing opens by itself: a server that wants a sign-in says so in one line.
+- A login is kept for the server's address in `mcp-auth.json`, readable only by you, not in the system's key store: the API keys are kept the same way, and one place is easier to look after. It is renewed without you and never goes to another address.
+- Pictures: up to four in a result, 3 MB each.
+- What a tool says about itself is remembered when it runs. If it changes, the next call asks, whatever your rules say.
+
+**Fixed on the way, from Phase 12:** the snapshot of a good state ran in the background and could hold the next, broken edit. It failed on GitHub's macOS and Windows machines.
+
+## 16. Left for later (13b)
+
+- `run_code` (§6): needs its own security review first.
+- `apply_patch` (§4): needs an OpenAI key to test.
+- The search of other model providers (§3): needs their keys.
+- The picture of a page in the reply, for you to see (§5). Today only the model gets it.
+- `page` when commands run in Docker or on another computer.
+- MCP servers that want a client you registered yourself.

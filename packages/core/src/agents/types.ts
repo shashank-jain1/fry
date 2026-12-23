@@ -77,6 +77,8 @@ export interface AgentPermissionRequest {
   locations?: { path: string; line?: number }[];
   /** Command text or diff to show the user. */
   detail?: string;
+  /** What a web search looks for. */
+  search?: string;
 }
 
 /** What Fry provides to a running agent. */
@@ -147,6 +149,8 @@ export interface AgentToolsOffer {
   prompt?: string;
   /** These are all the tools, and `prompt` is the whole system prompt: the agent's own are switched off. */
   replace?: boolean;
+  /** With `replace`: the agent may keep its own web search, since Fry has none set up. */
+  search?: boolean;
   /**
    * The part of the prompt that belongs to tools attached later (live control). An agent may keep
    * the system prompt a conversation began with, so a resumed one is told this in a message too.

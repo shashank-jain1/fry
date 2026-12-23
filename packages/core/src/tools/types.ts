@@ -47,7 +47,8 @@ export interface ShellSandbox {
   /** The sandbox's private temp folder, mounted at /tmp and at this same path inside. */
   readonly tmpDir: string;
   /** Wrap a script for spawning; throws when the sandbox cannot start. */
-  prepare(script: string, cwd: string, env: NodeJS.ProcessEnv): Promise<{ file: string; args: string[]; env: Record<string, string> }>;
+  /** `reach`: a socket path in `tmpDir` through which the page tool can get to its ports. */
+  prepare(script: string, cwd: string, env: NodeJS.ProcessEnv, reach?: string): Promise<{ file: string; args: string[]; env: Record<string, string> }>;
   /** Hosts the proxy refused since the last call, as a note ("" when none). */
   blockedNote(): string;
 }
@@ -82,6 +83,10 @@ export interface ToolServices {
   };
   /** A short transcript of one session: user and assistant messages. */
   transcript?(sessionId: string): { title: string | null; cwd: string; createdAt: number; text: string } | undefined;
+  /** What the page tool may load beside this machine's own servers: hosts, any host at all, and which project files. */
+  page?: { allowDomains: readonly string[]; open(): boolean; mayRead(path: string): boolean };
+  /** Whether a text holds one of the secrets Fry keeps out of logs. */
+  holdsSecret?(text: string): boolean;
   /** Questions to the user (Phase 11 §3). Absent when nobody can answer. */
   ask?: import("./ask-user.js").AskService;
   runSubagent?(request: SubagentRequest, ctx: ToolContext): Promise<SubagentResult>;
@@ -133,6 +138,12 @@ export interface BackgroundJob {
   pid: number | undefined;
   exitCode: number | null | undefined;
   kill(): void;
+  /** How far into the log file the model has looked, in bytes. */
+  seenTo?: number;
+  /** A socket that leads to the ports of a sandboxed job (see page/reach.ts). */
+  reach?: string;
+  /** The model was told how it ended. */
+  told?: boolean;
 }
 
 export interface TodoItem {
@@ -188,6 +199,11 @@ export interface Tool<A = Record<string, unknown>> {
   /** JSON Schema of the arguments. */
   parameters: Record<string, unknown>;
   kind: ToolKind;
+  /**
+   * "agents": also given to an agent that works with its own tools (Claude Code as itself), because
+   * it has nothing like it. Not for what every agent has: reading, editing, a shell (Phase 13 §2).
+   */
+  offer?: "agents";
   /** Describe a call before it runs. Arguments are already validated. */
   describe(args: A, state: ToolSessionState): ToolAction;
   /** A preview for the approval prompt, such as the diff an edit would make. */
@@ -195,11 +211,22 @@ export interface Tool<A = Record<string, unknown>> {
   execute(args: A, ctx: ToolContext): Promise<ToolOutput>;
 }
 
+/**
+ * What kind of failure it was (Phase 13 §8), kept in the log beside the message:
+ * - fix-arguments: the call was wrong; send it again, right
+ * - changed: the file or screen is not what the model last saw
+ * - refused: the user, a rule or the sandbox said no
+ * - try-later: network or a busy server; Fry has already tried twice
+ * - needs-user: only the user can go on (sign in, plug in)
+ */
+export type ToolFailure = "fix-arguments" | "changed" | "refused" | "try-later" | "needs-user";
+
 /** A failure the model should see as a plain message, not a stack trace. */
 export class ToolError extends Error {
   constructor(
     message: string,
     readonly details?: Record<string, unknown>,
+    readonly kind?: ToolFailure,
   ) {
     super(message);
     this.name = "ToolError";

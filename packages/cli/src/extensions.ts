@@ -22,8 +22,12 @@ import {
   parseMcpServers,
   repoMapTool,
   type ShadowedDefinition,
+  type SearchService,
   type SkillInfo,
 } from "@fry/core";
+import type { AuthStore } from "./auth.js";
+import type { FryConfig } from "./config.js";
+import { McpLogins, mcpLoginsPath, McpPins } from "./mcp-logins.js";
 
 /**
  * Everything Phase 3 adds to a session, loaded once at startup: skills, commands, custom
@@ -58,6 +62,19 @@ export interface ExtensionOptions {
   onNotice?: (text: string) => void;
   /** Servers supplied by whoever started Fry (an ACP client's session/new), added to the configured ones. */
   extraMcpServers?: Record<string, McpServerConfig>;
+}
+
+/** Fry's tools for the web: a browser for pages it builds, and the search service the user set up. */
+export function webTools(config: FryConfig, auth: AuthStore, env: NodeJS.ProcessEnv = process.env): { page: true; search?: SearchService } {
+  const url = config.search?.searxng?.trim();
+  const key = env.BRAVE_API_KEY || auth.get("brave");
+  const search: SearchService | undefined = url && /^https?:\/\//i.test(url) ? { kind: "searxng", url } : key ? { kind: "brave", key } : undefined;
+  return { page: true, ...(search ? { search } : {}) };
+}
+
+/** Files with keys and settings that no command may read. */
+export function secretFiles(configDir: string, authPath: string): string[] {
+  return [authPath, mcpLoginsPath(configDir), join(configDir, "config.json"), join(configDir, "trusted.json")];
 }
 
 export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
@@ -124,8 +141,8 @@ export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
   if (skills.skills.length > 0) tools.push(createSkillTool(skills.skills));
   let mcp: McpManager | undefined;
   if (Object.keys(servers).length > 0) {
-    mcp = new McpManager(servers, { clientName: "fry", version: opts.version, cwd: opts.cwd, ...(opts.onNotice ? { onNotice: opts.onNotice } : {}) });
-    tools.push(...createMcpTools(mcp));
+    mcp = new McpManager(servers, { clientName: "fry", version: opts.version, cwd: opts.cwd, logins: new McpLogins(opts.configDir), ...(opts.onNotice ? { onNotice: opts.onNotice } : {}) });
+    tools.push(...createMcpTools(mcp, new McpPins(opts.configDir)));
   }
   return {
     skills: skills.skills,

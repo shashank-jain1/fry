@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CwdMarkerFilter, cwdScript, type ExecBackend, type ExecLaunch } from "../exec/types.js";
 import { gitBash, killTree as killGroup, NO_BASH, onWindows, ownGroup } from "../windows.js";
+import { fitOutput } from "./condense.js";
 import { type BackgroundJob, type ShellSandbox, type Tool, type ToolContext, ToolError, type ToolOutput } from "./types.js";
 
 interface Args {
@@ -30,7 +31,7 @@ export const bashTool: Tool<Args> = {
   name: "bash",
   kind: "exec",
   description:
-    "Run a bash command. The working directory persists between calls. stdout and stderr are merged. Timeout 120 s by default, 600 max. Use background for servers and watchers; you get a job id and a log file. Prefer read, grep, glob and edit to cat, grep, find and sed. Commands run in a sandbox: writes outside the workspace and network hosts off the allowlist fail. Set unsandboxed only when that blocks the task; the user is always asked.",
+    "Run a bash command. The working directory persists between calls. stdout and stderr are merged. Timeout 120 s by default, 600 max. Use background for servers and watchers, then the job tool. Prefer read, grep, glob and edit to cat, grep, find and sed. Commands run in a sandbox: writes outside the workspace and network hosts off the allowlist fail. Set unsandboxed only when that blocks the task; the user is always asked.",
   parameters: {
     type: "object",
     properties: {
@@ -67,7 +68,7 @@ export const bashTool: Tool<Args> = {
 };
 
 /** How to start bash: directly, or wrapped by the sandbox. Throws a ToolError when the sandbox cannot start. */
-async function launcher(script: string, cwd: string, sandbox: ShellSandbox | undefined): Promise<{ file: string; args: string[]; env: NodeJS.ProcessEnv }> {
+async function launcher(script: string, cwd: string, sandbox: ShellSandbox | undefined, reach?: string): Promise<{ file: string; args: string[]; env: NodeJS.ProcessEnv }> {
   const env = { ...process.env, ...SHELL_ENV };
   if (!sandbox) {
     const file = onWindows ? gitBash() : "bash";
@@ -75,7 +76,7 @@ async function launcher(script: string, cwd: string, sandbox: ShellSandbox | und
     return { file, args: ["-c", script], env };
   }
   try {
-    return await sandbox.prepare(script, cwd, env);
+    return await sandbox.prepare(script, cwd, env, reach);
   } catch (error) {
     throw new ToolError(`${(error as Error).message} If the command cannot work in the sandbox, retry with unsandboxed: true and the user will be asked.`);
   }
@@ -175,7 +176,7 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
     });
     state.jobs.set(id, job);
     return {
-      content: `The user sent a message, so this command was moved to the background as ${id}. It is still running. Output so far and from now on is in ${logPath}; read it with read. You will be told when it ends.`,
+      content: `The user sent a message, so this command was moved to the background as ${id}. It is still running. Use job to read its output, wait for it or stop it; you will be told when it ends. Output: ${logPath}`,
       details: { ...base, exitCode: null, interrupted: false, background: true, jobId: id, logPath },
     };
   }
@@ -194,7 +195,7 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   else if (exit.code !== 0) notes.push(`[exit code ${exit.code}]`);
 
   const output = cleanOutput(capture.text()) || "(no output)";
-  const fit = state.spill.fit(output, OUTPUT_LIMIT, `bash-${ctx.callId}`);
+  const fit = fitOutput(state.spill, output, OUTPUT_LIMIT, `bash-${ctx.callId}`);
   const content = notes.length > 0 ? `${fit.text}\n\n${notes.join("\n")}` : fit.text;
   return {
     content,
@@ -217,7 +218,8 @@ async function startBackground(command: string, cwd: string, ctx: ToolContext, s
   const id = nextJobId(state.jobs);
   // The log lives in the session's spill folder, named by call id so it never overwrites another.
   const logPath = state.spill.save("", `job-${ctx.callId}`);
-  const launch = await launcher(command, cwd, sandbox);
+  const reach = sandbox ? join(sandbox.tmpDir, `in-${id}.sock`) : undefined;
+  const launch = await launcher(command, cwd, sandbox, reach);
   const fd = openSync(logPath, LOG_FLAG);
   let child: ChildProcess;
   try {
@@ -240,6 +242,7 @@ async function startBackground(command: string, cwd: string, ctx: ToolContext, s
     logPath,
     pid,
     exitCode: undefined,
+    ...(reach ? { reach } : {}),
     kill() {
       killGroup(pid, "SIGTERM");
       setTimeout(() => killGroup(pid, "SIGKILL"), KILL_GRACE_MS).unref();
@@ -254,8 +257,8 @@ async function startBackground(command: string, cwd: string, ctx: ToolContext, s
   state.jobs.set(id, job);
   return {
     content: sandbox
-      ? `Started background job ${id} in its own sandbox. Output goes to ${logPath}; read it with read. You will be told when it ends. Later commands cannot signal it or reach its ports; it stops when the session ends.`
-      : `Started background job ${id} (pid ${pid}). Output goes to ${logPath}. Read it with read or tail; stop it with ${onWindows ? `taskkill //pid ${pid} //t //f` : `kill -- -${pid}`}.`,
+      ? `Started background job ${id} in its own sandbox. Use job to wait for text in its output, read it or stop it; you will be told when it ends. Later commands cannot signal it or reach its ports; the page tool can. Output: ${logPath}`
+      : `Started background job ${id} (pid ${pid}). Use job to wait for text in its output, read it or stop it; you will be told when it ends. Output: ${logPath}`,
     details: { command, exitCode: null, timedOut: false, interrupted: false, cwd, background: true, jobId: id, logPath },
   };
 }
@@ -363,7 +366,7 @@ async function runForegroundExec(args: Args, cwd: string, ctx: ToolContext, note
   else if (exit.code !== 0) notes.push(`[exit code ${exit.code}]`);
 
   const output = cleanOutput(capture.text()) || "(no output)";
-  const fit = state.spill.fit(output, OUTPUT_LIMIT, `bash-${ctx.callId}`);
+  const fit = fitOutput(state.spill, output, OUTPUT_LIMIT, `bash-${ctx.callId}`);
   const content = notes.length > 0 ? `${fit.text}\n\n${notes.join("\n")}` : fit.text;
   return {
     content,
@@ -409,7 +412,7 @@ async function startBackgroundExec(command: string, cwd: string, ctx: ToolContex
     void launch.done();
   });
   state.jobs.set(id, job);
-  const text = `Started background job ${id} in ${exec.describe()}. Output goes to ${logPath}; read it with read. You will be told when it ends; it stops when the session ends.`;
+  const text = `Started background job ${id} in ${exec.describe()}. Use job to wait for text in its output, read it or stop it; you will be told when it ends. Output: ${logPath}`;
   return {
     content: notes.length > 0 ? `${text}\n\n${notes.join("\n")}` : text,
     details: { command, exitCode: null, timedOut: false, interrupted: false, cwd, background: true, jobId: id, logPath, backend: exec.kind },
@@ -489,7 +492,7 @@ export function stripAnsi(text: string): string {
 }
 
 /** What the model sees: no escapes, and only the final state of lines redrawn with \r (progress bars). */
-function cleanOutput(text: string): string {
+export function cleanOutput(text: string): string {
   return stripAnsi(text)
     .split("\n")
     .map((line) => {

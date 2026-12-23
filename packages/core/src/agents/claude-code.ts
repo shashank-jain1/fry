@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { launchable } from "../launch.js";
 import { killTree } from "../windows.js";
 import { addUsage, type Usage } from "../provider.js";
+import { editedPaths, singleEdits } from "../tools/edit.js";
 import { TOOL_SERVER_NAME } from "./tool-server.js";
 import type { AgentBackendSession, AgentOpenOptions, AgentPermissionOption, AgentPromptBlock, AgentSpec, AgentStopReason, AgentToolsOffer, AgentUpdate } from "./types.js";
 
@@ -97,7 +98,7 @@ export function claudeToolArgs(offer: AgentToolsOffer, extra: readonly string[])
     const list = own.indexOf("--tools");
     if (list >= 0) own.splice(list, 2);
     return {
-      args: ["--mcp-config", file, "--strict-mcp-config", "--system-prompt-file", prompt, "--tools", "", "--setting-sources", "", "--disable-slash-commands"],
+      args: ["--mcp-config", file, "--strict-mcp-config", "--system-prompt-file", prompt, "--tools", offer.search ? "WebSearch" : "", "--setting-sources", "", "--disable-slash-commands"],
       extra: own,
       cleanup,
     };
@@ -117,7 +118,7 @@ export function claudeToolArgs(offer: AgentToolsOffer, extra: readonly string[])
 const HARNESS_ENV = { ENABLE_TOOL_SEARCH: "false", MAX_MCP_OUTPUT_TOKENS: "60000", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" };
 
 /** Fry's tools that do what one of claude's does: their cards then look and count the same. */
-const SAME_AS: Record<string, string> = { read: "Read", edit: "Edit", write: "Write", bash: "Bash", grep: "Grep", glob: "Glob", web_fetch: "WebFetch", todo: "TodoWrite", task: "Task" };
+const SAME_AS: Record<string, string> = { read: "Read", edit: "Edit", write: "Write", bash: "Bash", grep: "Grep", glob: "Glob", web_fetch: "WebFetch", web_search: "WebSearch", todo: "TodoWrite", task: "Task" };
 
 /** The name a call's card goes by. */
 function cardName(name: string): string {
@@ -138,7 +139,13 @@ type Json = Record<string, unknown>;
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 
 function toolPath(input: Json): string | undefined {
-  return str(input.file_path) ?? str(input.notebook_path) ?? str(input.path);
+  return str(input.file_path) ?? str(input.notebook_path) ?? (Array.isArray(input.changes) ? editedPaths(input)[0] : str(input.path));
+}
+
+/** The files a call is about. */
+function toolPlaces(name: string, input: Json): { path: string }[] {
+  const path = toolPath(input);
+  return name === "Edit" && Array.isArray(input.changes) ? editedPaths(input).map((p) => ({ path: p })) : path ? [{ path }] : [];
 }
 
 /** A path inside the folder, relative to it; others stay absolute. */
@@ -148,6 +155,12 @@ function shortPath(cwd: string, path: string): string {
   return rel && !rel.startsWith("..") && !isAbsolute(rel) && !rel.startsWith(`..${sep}`) ? rel : path;
 }
 
+/** The first of the page tool's actions: "click Pay". */
+function firstStep(list: unknown): string | undefined {
+  const [verb, what] = Object.entries((Array.isArray(list) ? (list[0] as Json | undefined) : undefined) ?? {})[0] ?? [];
+  return verb && str(what) ? `${verb} ${str(what)}` : undefined;
+}
+
 /**
  * A tool card's title. The card already shows the kind (read, edit…), so a file tool's title
  * is just the file; for the approval panel `withName` keeps the tool's name in front.
@@ -155,11 +168,13 @@ function shortPath(cwd: string, path: string): string {
 function toolTitle(name: string, input: Json, cwd: string, withName = false, description?: string): string {
   if (name.startsWith(FRY_TOOL_PREFIX)) {
     const short = name.slice(FRY_TOOL_PREFIX.length);
-    const what = str(input.app) ?? str(input.query) ?? str(input.name) ?? str(input.action);
+    const what = str(input.app) ?? str(input.query) ?? str(input.name) ?? str(input.open) ?? str(input.action) ?? firstStep(input.do);
     return what ? `${short} ${what}` : short;
   }
   const path = toolPath(input);
   if (name === "Bash") return str(input.description) ?? str(input.command) ?? "Bash";
+  const files = name === "Edit" ? editedPaths(input) : [];
+  if (files.length > 1) return `${withName ? `${name} ` : ""}${files.length} files: ${files.map((f) => shortPath(cwd, f)).join(", ")}`;
   if (path) return withName ? `${name} ${shortPath(cwd, path)}` : shortPath(cwd, path);
   if (str(input.pattern)) return `${name} ${str(input.pattern)}`;
   if (str(input.url)) return `${name} ${str(input.url)}`;
@@ -169,6 +184,10 @@ function toolTitle(name: string, input: Json, cwd: string, withName = false, des
 
 function toolContent(name: string, input: Json): ({ type: "diff"; path: string; oldText?: string; newText: string } | { type: "text"; text: string })[] | undefined {
   const path = toolPath(input);
+  // Fry's own edit can hold many.
+  if (name === "Edit" && Array.isArray(input.changes) && input.changes.length > 0) {
+    return singleEdits(input).flatMap((e) => (str(e.path) && typeof e.new_string === "string" ? [{ type: "diff" as const, path: str(e.path)!, ...(typeof e.old_string === "string" ? { oldText: e.old_string } : {}), newText: e.new_string }] : []));
+  }
   if (name === "Edit" && path && typeof input.new_string === "string") {
     return [{ type: "diff", path, ...(typeof input.old_string === "string" ? { oldText: input.old_string } : {}), newText: input.new_string }];
   }
@@ -321,7 +340,7 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
       send({ type: "control_response", response: { subtype: "success", request_id: id, response: { behavior: "allow", updatedInput: input } } });
       return;
     }
-    const path = toolPath(input);
+    const places = toolPlaces(name, input);
     const kind = claudeToolKind(name);
     const content = toolContent(name, input);
     const detail = name === "Bash" ? str(input.command) : content?.[0]?.type === "diff" ? undefined : str(request.description);
@@ -331,8 +350,9 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
         callId: str(request.tool_use_id) ?? id,
         title: toolTitle(str(request.display_name) ?? name, input, options.cwd, true, str(request.description)),
         kind,
+        ...(name === "WebSearch" && str(input.query) ? { search: [str(input.query), ...(Array.isArray(input.allowed_domains) ? input.allowed_domains.map((d) => `site:${String(d)}`) : [])].join(" ") } : {}),
         options: PERMISSION_OPTIONS,
-        ...(path ? { locations: [{ path }] } : {}),
+        ...(places.length > 0 ? { locations: places } : {}),
         ...(detail ? { detail } : {}),
       });
     } catch {
@@ -411,9 +431,9 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
             tools.set(str(block.id) ?? "", { name, title: "", kind: "hidden" });
             continue;
           }
-          const path = toolPath(input);
+          const places = toolPlaces(name, input);
           const content = toolContent(name, input);
-          const state = { name, title: toolTitle(name, input, options.cwd), kind: claudeToolKind(name), ...(name === "Bash" && str(input.command) ? { command: str(input.command)! } : {}), ...(path ? { locations: [{ path }] } : {}), ...(content ? { content } : {}) };
+          const state = { name, title: toolTitle(name, input, options.cwd), kind: claudeToolKind(name), ...(name === "Bash" && str(input.command) ? { command: str(input.command)! } : {}), ...(places.length > 0 ? { locations: places } : {}), ...(content ? { content } : {}) };
           const callId = str(block.id) ?? `tool-${tools.size + 1}`;
           tools.set(callId, state);
           emit({ type: "tool", callId, status: "in_progress", title: state.title, kind: state.kind, ...(state.command ? { command: state.command } : {}), ...(state.locations ? { locations: state.locations } : {}), ...(state.content ? { content: state.content } : {}) });

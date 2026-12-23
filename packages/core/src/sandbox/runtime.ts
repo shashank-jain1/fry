@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { sandboxAvailable, wrapCommand } from "./bwrap.js";
 import { linkedGitDir, resolvePolicy, type SandboxConfig, type SandboxPolicy } from "./policy.js";
+import { reachScript } from "../page/reach.js";
 import { AllowlistProxy, type BlockedHost, formatBlocked } from "./proxy.js";
 
 /** Environment variables that never enter the sandbox: model keys an allowed host could carry away. */
@@ -71,7 +72,7 @@ export class SandboxRuntime {
    * Wrap a script for spawning. Throws with a reason the model can relay when the sandbox
    * cannot start: commands never fall back to running unsandboxed.
    */
-  async prepare(script: string, cwd: string, readOnlyWorkspace: boolean, env: NodeJS.ProcessEnv): Promise<PreparedCommand> {
+  async prepare(script: string, cwd: string, readOnlyWorkspace: boolean, env: NodeJS.ProcessEnv, reach?: string): Promise<PreparedCommand> {
     const policy = this.policy(readOnlyWorkspace);
     const available = await sandboxAvailable({ network: policy.network });
     if (!available.ok) throw new Error(`The sandbox cannot start, so the command was not run. ${available.reason}`);
@@ -89,7 +90,7 @@ export class SandboxRuntime {
       npm_config_store_dir: join(cache, "pnpm-store"),
       GOMODCACHE: join(cache, "go-mod"),
     });
-    const wrapped = wrapCommand(policy, script, {
+    const wrapped = wrapCommand(policy, `${reach ? reachScript(reach) : ""}${script}`, {
       cwd,
       env: clean,
       ...(this.proxy?.socketPath ? { proxySocket: this.proxy.socketPath } : {}),

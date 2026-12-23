@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { commandSegments, effectiveCommands, hardFloorReason, isReadOnlyCommand, isReadOnlySegment, parseCommand } from "./commands.js";
-import { isInside } from "./tools/files.js";
+import { displayPath, isInside } from "./tools/files.js";
 import { nativePath, onWindows } from "./windows.js";
 import type { ToolKind } from "./tools/types.js";
 
@@ -11,6 +11,11 @@ const MCP_TOOL = "mcp_call";
 export const AGENT_TOOL = "agent";
 /** The web_fetch tool (Phase 4 §9): permission kind "fetch", subject `domain:<host>`, so `web_fetch(domain:docs.python.org)`. */
 export const FETCH_TOOL = "web_fetch";
+/** A web search (Phase 13 §3), Fry's own or the one claude does for Fry: the subject is the query. */
+export const SEARCH_TOOL = "web_search";
+
+/** The page tool (Phase 13 §5): subject "own" for the project's files and servers Fry started, else the site, so `page(localhost:3000)`. */
+export const PAGE_TOOL = "page";
 
 export type PermissionMode = "plan" | "ask" | "auto-edit" | "auto" | "full" | "unrestricted";
 /**
@@ -66,6 +71,14 @@ export interface Verdict {
  */
 export function checkPermission(input: PermissionInput, mode: PermissionMode, rules: PermissionRules, home = homedir()): Verdict {
   if (mode === UNRESTRICTED) return { decision: "allow", by: "mode" };
+  if ((input.tool === "edit" || input.tool === "write") && input.paths.length > 1) {
+    // A change to several files is judged file by file, and the strictest answer holds for all:
+    // a rule that allows one of them says nothing about the others.
+    const each = input.paths.map((path) => checkPermission({ ...input, paths: [path], subject: displayPath(input.root, path) }, mode, rules, home));
+    const asks = each.filter((v) => v.decision === "ask");
+    // The guardian may answer for all of them only when it may answer for each.
+    return each.find((v) => v.decision === "deny") ?? asks.find((v) => !v.reviewable) ?? asks[0] ?? each.find((v) => v.by === "rule") ?? each[0]!;
+  }
   const floor = floorReason(input, home);
   if (floor) return { decision: "deny", by: "floor", reason: `Blocked: ${floor}. This is never allowed.` };
 
@@ -101,7 +114,7 @@ export function checkPermission(input: PermissionInput, mode: PermissionMode, ru
 
   // Fetching a new domain is asked in every mode but full, plan included.
   const decision =
-    input.tool === FETCH_TOOL ? (mode === "full" ? "allow" : "ask") : readsOutside && mode !== "full" ? "ask" : modeDefault(input.kind, mode, outside, readOnlyShell, input.sandboxed === true && !mcp);
+    input.tool === FETCH_TOOL || input.tool === SEARCH_TOOL || (input.tool === PAGE_TOOL && input.subject !== "own") ? (mode === "full" ? "allow" : "ask") : readsOutside && mode !== "full" ? "ask" : modeDefault(input.kind, mode, outside, readOnlyShell, input.sandboxed === true && !mcp);
   return { decision, by: "mode", ...(decision === "ask" && mode === "auto" ? { reviewable: true } : {}) };
 }
 
@@ -314,9 +327,17 @@ const RUNS_ANY_COMMAND = new Set([
 const INTERPRETERS = new Set(["python", "python2", "python3", "node", "perl", "ruby", "php", "deno", "bun", "lua", "osascript"]);
 
 /** The rule that "allow for this session" adds for a call. */
-export function suggestRule(tool: string, kind: ToolKind, subject: string): string {
+export function suggestRule(tool: string, kind: ToolKind, subject: string, files: readonly string[] = []): string {
+  if (kind === "write" && files.length > 1) {
+    // Several files: their common folder, or else the first of them only.
+    const folders = files.map((f) => f.split("/").slice(0, -1));
+    const shared = folders[0]!.filter((part, i) => folders.every((other) => other[i] === part && other.slice(0, i).join("/") === folders[0]!.slice(0, i).join("/")));
+    return shared.join("/") === "" ? `edit(${files[0]!})` : `edit(${shared.join("/")}/**)`;
+  }
   if (tool === MCP_TOOL) return `mcp(${subject})`;
   if (tool === AGENT_TOOL) return `agent(${subject})`;
+  // A rule for one query would cover nothing.
+  if (tool === SEARCH_TOOL) return SEARCH_TOOL;
   if (kind === "exec") {
     const whole = subject.trim();
     // Anything a prefix rule would cover too broadly gets the exact command instead.

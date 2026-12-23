@@ -9,6 +9,8 @@ export const KEY_PROVIDERS: Record<string, string> = {
   openrouter: "OPENROUTER_API_KEY",
   /** Speech to text for Fry Live's voice only (Phase 8 §14.3). */
   groq: "GROQ_API_KEY",
+  /** Web search only (Phase 13 §3). */
+  brave: "BRAVE_API_KEY",
 };
 
 /** One saved key. Only the label and the last four characters are ever shown. */

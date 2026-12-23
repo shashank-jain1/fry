@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   admitsFailure,
   admitsUnchecked,
@@ -33,9 +33,12 @@ import {
   StuckWatch,
   weakening,
 } from "../src/index.js";
+import { bashPath } from "../src/windows.js";
 import { ScriptedProvider, TEST_MODEL } from "./helpers.js";
 
 const temp = () => mkdtempSync(join(tmpdir(), "fry-quality-"));
+/** A folder as a command line has it: in Git Bash a bare backslash is lost. */
+const posix = (path: string) => path.replaceAll("\\", "/");
 const kinds = (c: string) => checksIn(c).map((k) => k.kind);
 
 describe("what counts as a check", () => {
@@ -226,9 +229,10 @@ describe("the record of evidence", () => {
     await run(e, "node --test b.test.js", "ℹ pass 9\nℹ fail 0", 0);
     await run(e, "cd web && npm test", "ℹ pass 9\nℹ fail 0", 0);
     expect((await e.proof(facts)).verdict).toBe("failed");
-    await run(e, `cd ${dir} && npm test`, PASS, 0);
+    await run(e, `cd ${posix(dir)} && npm test`, PASS, 0);
     expect((await e.proof(facts)).verdict).toBe("checked");
   });
+
 
   it("knows which code was checked when the line itself changes code", async () => {
     const dir = project();
@@ -254,18 +258,18 @@ describe("the record of evidence", () => {
   });
 
   it("does not count what was run on a copy somewhere else", async () => {
-    const copy = temp();
+    const copy = posix(temp());
     const after = async (command: (dir: string) => string) => {
       const dir = project();
       const e = new Evidence(dir);
       edit(e, dir, "a.js", "x\n");
       await run(e, "npm test", PASS, 0);
-      await run(e, command(dir), "ℹ pass 3\nℹ fail 1", 1);
+      await run(e, command(posix(dir)), "ℹ pass 3\nℹ fail 1", 1);
       return (await e.proof(facts)).verdict;
     };
     for (const c of [`cd ${copy} && npm test`, `S=${copy}/m; mkdir -p $S && cd $S && npm test`, 'cd "$SOMEWHERE" && npm test', "cd ~/old && npm test", `cd ${copy} && cd sub && npm test`]) expect(await after(() => c), c).toBe("checked");
     // Here, below or above is the project itself.
-    const own = [(d: string) => `cd ${d} && npm test`, (d: string) => `D=${d}; cd "$D" && npm test`, () => "cd .. && npm test", () => "cd web && npm test", () => 'cd "$(git rev-parse --show-toplevel)" && npm test'];
+    const own = [(d: string) => `cd ${d} && npm test`, (d: string) => `cd ${bashPath(d)} && npm test`, (d: string) => `D=${d}; cd "$D" && npm test`, () => "cd .. && npm test", () => "cd web && npm test", () => 'cd "$(git rev-parse --show-toplevel)" && npm test'];
     for (const c of own) expect(await after(c), c("…")).toBe("failed");
   });
 
@@ -623,6 +627,26 @@ describe("in a session", () => {
     expect(readFileSync(join(cwd, "add.js"), "utf8")).toContain("a + b");
     // What the user wrote meanwhile is not Fry's to take back.
     expect(readFileSync(join(cwd, "notes.md"), "utf8")).toBe("mine\n");
+  }, 30_000);
+
+  it("does not take what came after a check for the good state, however slow the snapshot", async () => {
+    const { snapshot } = Checkpoints.prototype;
+    const slow = vi.spyOn(Checkpoints.prototype, "snapshot").mockImplementation(async function (this: Checkpoints, label) {
+      if (label === "checks passed") await new Promise((r) => setTimeout(r, 400));
+      return snapshot.call(this, label);
+    });
+    try {
+      const { session, provider, cwd } = open({ stuck: true }, { questions: "normal" }, true);
+      const fail = (n: number) => ({ calls: [{ name: "bash", args: { command: `echo try ${n}; echo 'Error: no such port' >&2; exit 1` } }] });
+      session.subscribe((e) => {
+        if (e.type === "question.asked") session.answer(e.request.id, [{ choices: [e.request.questions[0]!.options.findIndex((o) => o.label.startsWith("Go back"))] }]);
+      });
+      provider.queue({ calls: [read] }, { calls: [fix] }, { calls: [run] }, { calls: [{ name: "edit", args: { path: "add.js", old_string: "a + b", new_string: "a * b" } }] }, fail(1), fail(2), fail(3), fail(4), fail(5), fail(6), { text: "I went back." });
+      await session.prompt("fix add");
+      expect(readFileSync(join(cwd, "add.js"), "utf8")).toContain("a + b");
+    } finally {
+      slow.mockRestore();
+    }
   }, 30_000);
 
   it("has a large change looked at by somebody who saw only the request and the diff", async () => {

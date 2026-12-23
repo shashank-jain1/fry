@@ -68,6 +68,7 @@ const MAX_OPTIONS = 4;
 
 export const askUserTool: Tool<AskArgs> = {
   name: "ask_user",
+  offer: "agents",
   kind: "meta",
   description:
     "Ask the user 1 to 3 questions with 2 to 4 options each, the recommended option first. Use it only when the answer changes what you build and the code cannot tell you; otherwise choose sensibly and go on. The user can also answer in their own words, or leave it to you. If a wrong guess is easy to correct, pass assume with what you will do: you go on at once, the question stays on screen, and the user speaks up if they disagree. Never use assume for something that cannot be undone. An answer is not permission: actions that need approval are still asked about.",

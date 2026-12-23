@@ -787,6 +787,15 @@ details > summary:hover {
   gap: 6px;
 }
 
+.file-diff + .file-diff {
+  margin-top: 8px;
+}
+.file-name {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px;
+  opacity: 0.8;
+  margin-bottom: 2px;
+}
 .card-body > details > summary {
   font-size: 12.5px;
 }

@@ -521,9 +521,14 @@ export function toolTitle(name: string, args: Record<string, unknown>): string {
   switch (name) {
     case "bash":
       return s("command");
+    case "edit":
+      if (Array.isArray(args.changes)) {
+        const files = [...new Set(args.changes.map((c) => str((c as { path?: unknown } | null)?.path) || s("path")).filter(Boolean))];
+        return files.length > 1 ? `${files.length} files: ${files.join(", ")}` : (files[0] ?? "");
+      }
+      return s("path") || s("file_path");
     case "read":
     case "write":
-    case "edit":
       return s("path") || s("file_path");
     case "grep":
       return `${s("pattern")}${s("path") ? ` in ${s("path")}` : ""}`;

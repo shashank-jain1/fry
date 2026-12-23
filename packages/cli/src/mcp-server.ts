@@ -3,7 +3,7 @@ import type { Readable, Writable } from "node:stream";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { type CallToolResult, CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { GATE_TOOL, loadWorkflow, narrowerMode, PERMISSION_MODES, type PermissionMode, shortId, startWorkflow } from "@fry/core";
+import { changedPaths, GATE_TOOL, loadWorkflow, narrowerMode, PERMISSION_MODES, type PermissionMode, shortId, startWorkflow } from "@fry/core";
 import { toolTitle } from "./acp-server.js";
 import { workflowHost } from "./workflows.js";
 import { protectStdout, type WorkerHost } from "./worker.js";
@@ -172,7 +172,7 @@ async function fryRun(host: WorkerHost, serverMode: PermissionMode, args: Record
         }
         break;
       case "tool.result":
-        if (!event.isError && (event.name === "write" || event.name === "edit") && typeof event.details?.path === "string") changed.add(event.details.path);
+        if (!event.isError && (event.name === "write" || event.name === "edit")) for (const p of changedPaths(event.details)) changed.add(p);
         break;
       case "assistant.message": {
         const text = event.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim();

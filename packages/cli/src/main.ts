@@ -65,7 +65,9 @@ import { buildProvider, modelsCommand } from "./models.js";
 import { runMcpServer } from "./mcp-server.js";
 import { createWorkerHost, type WorkerHost } from "./worker.js";
 import { loadConfig, updateUserConfig, withProjectSettings } from "./config.js";
-import { extensionsReport, loadExtensions, projectRoot } from "./extensions.js";
+import { extensionsReport, loadExtensions, projectRoot, secretFiles, webTools } from "./extensions.js";
+import { mcpCommand, McpLogins } from "./mcp-logins.js";
+import { systemControl } from "./assistant/system.js";
 import { type WorkflowContext, workflowCommand, workflowLauncher } from "./workflows.js";
 import { desktopNotifier, watchForNotifications } from "./notify.js";
 import { createServeHost, guiCommand, runServe, stopServe } from "./serve/command.js";
@@ -114,6 +116,7 @@ Usage
   fry live stats [session]  How live control went: batches, actions a minute, gates, takeovers (--all)
   fry acp                   Run Fry as an ACP agent on stdio, for Zed, JetBrains or another manager
   fry mcp [--mode plan]     Run Fry as an MCP server on stdio (fry_run, fry_sessions, fry_workflow)
+  fry mcp login <server>    Sign in to an MCP server in the browser (list, logout <server>)
   fry trust [path]          Trust a folder: its .fry/settings.json may then allow tools and set the mode
   fry untrust [path]        Stop trusting a folder
   fry trust list            List trusted folders
@@ -257,6 +260,11 @@ async function main(): Promise<number> {
     print(extensionsReport(ext));
     await ext.mcp?.close();
     return 0;
+  }
+  if (command === "mcp" && ["login", "logout", "list"].includes(rest[0] ?? "")) {
+    const code = await mcpCommand(rest, { mcp: ext.mcp, untrusted: ext.untrusted.filter((u) => u.startsWith("MCP")), open: (page) => systemControl().openUrl(page), print: (l) => void print(l) });
+    await ext.mcp?.close();
+    return code;
   }
   if (command === "agents") return await agentsCommand(rest, { config, dataDir: paths.data, print: (l) => void print(l), style: new Theme() });
   if (command === "shortcuts") return shortcutsCommand([...rest, ...(values.login ? ["--login"] : [])], thisComputer((l) => void print(l), process.platform === "win32" ? await windowsHelper({ onBuild: () => print("Building Fry's driver for this computer (once)…") }) : undefined));
@@ -602,7 +610,7 @@ async function main(): Promise<number> {
       version: FRY_VERSION,
       configDir: paths.config,
       spillRoot: join(paths.data, "spill"),
-      redactor: new Redactor(process.env, auth.values()),
+      redactor: new Redactor(process.env, [...auth.values(), ...new McpLogins(paths.config).secrets()]),
       ...(effort ? { effort } : {}),
       ...(mode ? { mode } : {}),
       ...(config.permissions ? { rules: config.permissions } : {}),
@@ -616,8 +624,9 @@ async function main(): Promise<number> {
       ...(built.roles.reviewer ? { reviewerModel: built.roles.reviewer } : {}),
       agentBackends: agentHost,
       ...(checkpoints ? { checkpoints } : {}),
-      ...(sandbox ? { sandbox, secretFiles: [auth.path, join(paths.config, "config.json"), join(paths.config, "trusted.json")] } : {}),
-      tools: builtinTools({ agents, extra: ext.tools, memory: true, schedule: true }),
+      ...(sandbox ? { sandbox, secretFiles: secretFiles(paths.config, auth.path) } : {}),
+      agentSearch: true,
+      tools: builtinTools({ agents, extra: ext.tools, memory: true, schedule: true, ...webTools(config, auth) }),
       memory: new MemoryStore({ configDir: paths.config, dataDir: paths.data, cwd }),
       services: {
         jobs: {

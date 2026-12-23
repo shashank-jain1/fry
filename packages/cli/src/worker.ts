@@ -29,7 +29,8 @@ import {
 import { qualityFrom, qualityOptions } from "./quality.js";
 import type { AuthStore } from "./auth.js";
 import { loadConfig, withProjectSettings } from "./config.js";
-import { extensionsReport, loadExtensions, projectRoot } from "./extensions.js";
+import { extensionsReport, loadExtensions, projectRoot, secretFiles, webTools } from "./extensions.js";
+import { McpLogins } from "./mcp-logins.js";
 import type { WorkflowContext } from "./workflows.js";
 
 /**
@@ -153,7 +154,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       version: opts.version,
       configDir: opts.paths.config,
       spillRoot: join(opts.paths.data, "spill"),
-      redactor: new Redactor(process.env, opts.auth.values()),
+      redactor: new Redactor(process.env, [...opts.auth.values(), ...new McpLogins(opts.paths.config).secrets()]),
       ...(effort ? { effort } : {}),
       ...(mode ? { mode } : {}),
       ...(config.permissions ? { rules: config.permissions } : {}),
@@ -167,8 +168,9 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       ...(opts.reviewerModel ? { reviewerModel: opts.reviewerModel } : {}),
       ...(opts.agentBackends ? { agentBackends: opts.agentBackends } : {}),
       ...(checkpoints ? { checkpoints } : {}),
-      ...(sandbox ? { sandbox, secretFiles: [opts.auth.path, join(opts.paths.config, "config.json"), join(opts.paths.config, "trusted.json")] } : {}),
-      tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: true }),
+      ...(sandbox ? { sandbox, secretFiles: secretFiles(opts.paths.config, opts.auth.path) } : {}),
+      agentSearch: true,
+      tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: true, ...webTools(config, opts.auth) }),
       memory: new MemoryStore({ configDir: opts.paths.config, dataDir: opts.paths.data, cwd }),
       ...(ext.agents.length > 0 ? { agents: ext.agents } : {}),
       ...(ext.hooks ? { hooks: ext.hooks } : {}),
@@ -214,7 +216,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
         ...(request.services ? { services: request.services } : {}),
         ...(request.budget ? { budget: request.budget } : {}),
         ...(request.questions && config.questions !== "never" ? { questions: config.questions ?? "normal" } : {}),
-        ...(request.services?.jobs || request.memory === "none" ? { tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: request.memory !== "none", ...(request.services?.jobs ? { schedule: true } : {}) }) } : {}),
+        ...(request.services?.jobs || request.memory === "none" ? { tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: request.memory !== "none", ...webTools(config, opts.auth), ...(request.services?.jobs ? { schedule: true } : {}) }) } : {}),
       };
       let session: Session;
       try {

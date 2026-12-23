@@ -106,6 +106,12 @@ function isDiffLine(v: unknown): v is DiffLine {
   return !!o && (o.kind === "add" || o.kind === "del" || o.kind === "context") && typeof o.text === "string";
 }
 
+/** The files an edit is about: from its result, or as asked for. */
+function files(args: Record<string, unknown>, details: Record<string, unknown>): string[] {
+  const list = Array.isArray(details.files) ? details.files : Array.isArray(args.changes) ? args.changes : [args];
+  return [...new Set(list.map((c) => str(obj(c)?.path) ?? str(args.path)).filter((p): p is string => Boolean(p)))];
+}
+
 /** A coloured diff with line numbers, at most `max` lines, then a count of the rest. */
 export function renderDiff(t: Theme, diff: Record<string, unknown>, max = DIFF_LINES): string[] {
   const hunks = Array.isArray(diff.hunks) ? diff.hunks.filter((h): h is unknown[] => Array.isArray(h)) : [];
@@ -321,7 +327,9 @@ export class ToolCardView implements Component {
           const replacements = num(d.replacements);
           if (replacements !== undefined && replacements > 1) meta.push(`${replacements} replacements`);
         }
-        return { main: path(a.path) || path(d.path), meta };
+        const many = files(a, d);
+        if (many.length > 1) return { main: `${many.length} files`, meta };
+        return { main: path(many[0]) || path(d.path), meta };
       }
       case "bash": {
         if (d.background === true || (!r && a.background === true)) meta.push("background");
@@ -389,6 +397,12 @@ export class ToolCardView implements Component {
     }
     if (this.name === "edit" || this.name === "write") {
       const diff = obj(d.diff);
+      if (Array.isArray(d.files)) {
+        // Each file's change under its name, all of them within the room one change gets.
+        const list = d.files.map(obj).filter((f): f is Record<string, unknown> => f !== undefined);
+        const room = Math.max(3, Math.floor(DIFF_LINES / list.length));
+        return list.flatMap((f) => [`${t.fg("text", shortenPath(str(f.path) ?? ""))} ${t.fg("success", `+${num(obj(f.diff)?.added) ?? 0}`)} ${t.fg("error", `−${num(obj(f.diff)?.removed) ?? 0}`)}`, ...renderDiff(t, obj(f.diff) ?? {}, room)]);
+      }
       return diff ? renderDiff(t, diff) : [];
     }
     if (this.name === "todo") {

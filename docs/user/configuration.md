@@ -47,6 +47,7 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `updates` | `{ "check": true }` | off | Look for a newer release at most once a day and say so |
 | `assistant` | `{ ask, voice, pace, names, listen, look, speak, replies, engine, gemini, learn, followUpSeconds, model, apps }` | none | Hey Fry, the voice assistant; `fry hey setup` asks for most of it. User config only; see [hey-fry.md](hey-fry.md#settings) |
 | `live` | `{ apps, blackout, maxActions, previewMs, voice }` | none | Fry Live: default apps, apps and window titles never read, the action limit, the overlay's preview time, and voice (mode, wake word, spoken replies, speech to text). User config only; see [live.md](live.md#settings) |
+| `search` | `{ "searxng": "http://localhost:8080" }` | none | Your own SearXNG for web searches; its settings must allow the `json` format. Or save a Brave key with `fry auth set brave`. User config only |
 | `mcpServers`, `hooks` | objects | none | See [extending.md](extending.md) |
 
 ### `quality`
@@ -110,6 +111,8 @@ A project's `.fry/settings.json` uses the same format for `model`, `mode`, `role
 |---|---|
 | `~/.config/fry/config.json` | Settings |
 | `~/.config/fry/auth.json` | Saved keys (mode 600) |
+| `~/.config/fry/mcp-auth.json` | Logins to MCP servers (mode 600) |
+| `~/.config/fry/mcp-tools.json` | Fingerprints of what MCP tools say about themselves |
 | `~/.config/fry/USER.md`, `MEMORY.md`, `SOUL.md`, `memory/` | Memory |
 | `~/.config/fry/themes/`, `keybindings.json` | Themes and keys |
 | `~/.local/share/fry/fry.db` | Every session's log |

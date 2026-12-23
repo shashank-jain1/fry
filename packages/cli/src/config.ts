@@ -35,6 +35,8 @@ export interface FryConfig {
    * `enabled: true` to refuse commands when it cannot start, or `enabled: false` to turn it off.
    */
   sandbox?: SandboxConfig;
+  /** Your own SearXNG for web searches, e.g. `{ "searxng": "http://localhost:8080" }`; a Brave key is set with `fry auth set brave`. User config only. */
+  search?: { searxng?: string };
   /** Use the whole terminal (default); false draws inline below the prompt, like --inline. */
   fullscreen?: boolean;
   /** Desktop notifications for long turns and approvals; false turns them off. */

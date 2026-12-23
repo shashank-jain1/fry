@@ -30,6 +30,7 @@ import {
   startWorkflow,
   type ToolCallPart,
   workText,
+  editedPaths,
 } from "@fry/core";
 import { pauseWork } from "@fry/tui";
 import type { WorkerHost, WorkerSession } from "../worker.js";
@@ -979,8 +980,10 @@ export function toolLabel(call: ToolCallPart): string {
       return `bash ${s(a.command)}`;
     case "read":
     case "write":
-    case "edit":
-      return `${call.name} ${s(a.path)}`;
+    case "edit": {
+      const paths = editedPaths(a);
+      return `${call.name} ${s(paths.length > 1 ? `${paths.length} files: ${paths.join(", ")}` : paths[0])}`;
+    }
     case "grep":
       return `grep "${s(a.pattern, 40)}"`;
     case "glob":

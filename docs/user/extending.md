@@ -75,6 +75,20 @@ Same JSON and exit-code contract as Claude Code: events `PreToolUse`, `PostToolU
 
 Their tools cost almost no prompt space: the model searches them with `mcp_search` and calls one with `mcp_call`. Each call goes through the permission check as `mcp__<server>__<tool>`.
 
+### Servers that want a sign-in
+
+```json
+{ "mcpServers": { "charts": { "type": "http", "url": "https://mcp.example.com/mcp" } } }
+```
+
+```bash
+fry mcp login charts
+```
+
+Your browser opens the server's page. Fry keeps the login for that address in `~/.config/fry/mcp-auth.json`, readable only by you, and renews it. `fry mcp logout charts` forgets it; `fry mcp list` shows which servers work.
+
+When a server changes what it says about a tool you used before, Fry asks again before the next call.
+
 ## Workflows
 
 ```yaml

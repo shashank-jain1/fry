@@ -22,6 +22,7 @@ interface Args {
  */
 export const scheduleTool: Tool<Args> = {
   name: "schedule",
+  offer: "agents",
   kind: "exec",
   description: [
     "Schedule a prompt to run later or repeatedly, in a fresh session; its reply is sent to the user (to this chat when talking through a chat app).",
