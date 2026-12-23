@@ -31,6 +31,9 @@ export interface SearchHit {
 }
 
 const SCHEMA_VERSION = 3;
+/** How long to wait for another Fry process that writes. */
+const BUSY_MS = 5000;
+const SQLITE_BUSY = 5;
 
 /** A lease with no heartbeat for this long is free to take. */
 export const LEASE_STALE_MS = 30_000;
@@ -105,10 +108,11 @@ export class EventLog {
   constructor(path: string) {
     this.path = path;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-    this.db = new DatabaseSync(path);
     // Several Fry processes share the log (the TUI, fry serve, the gateway): wait for a writer
-    // instead of failing at once.
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    // instead of failing at once, from the first statement on.
+    this.db = new DatabaseSync(path, { timeout: BUSY_MS });
+    this.useWal();
+    this.db.exec("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
     this.migrate();
     this.insertEvent = this.db.prepare(
       "INSERT INTO events (session_id, seq, ts, type, data) VALUES (?, ?, ?, ?, ?)",
@@ -117,13 +121,43 @@ export class EventLog {
     this.insertSearch = this.db.prepare("INSERT INTO search (session_id, seq, role, text) VALUES (?, ?, ?, ?)");
   }
 
+  /**
+   * Switch a new log to WAL. When several processes open it at once, SQLite refuses all but one of
+   * them without waiting, whatever the timeout says: each would wait for the others' read lock.
+   */
+  private useWal(): void {
+    const end = Date.now() + BUSY_MS;
+    for (;;) {
+      try {
+        this.db.exec("PRAGMA journal_mode = WAL;");
+        return;
+      } catch (error) {
+        if ((error as { errcode?: number }).errcode !== SQLITE_BUSY || Date.now() > end) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.random() * 20);
+      }
+    }
+  }
+
+  private version(): number {
+    return (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+  }
+
+  /** Bring the tables up to date: by one process, while others that open the log wait. */
   private migrate(): void {
-    const row = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
-    if (row.user_version >= SCHEMA_VERSION) return;
-    if (row.user_version < 1) this.createTables();
-    if (row.user_version < 2) this.createSearch();
-    if (row.user_version < 3) this.createLeases();
-    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    if (this.version() >= SCHEMA_VERSION) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Another process may have done it meanwhile.
+      const from = this.version();
+      if (from < 1) this.createTables();
+      if (from < 2) this.createSearch();
+      if (from < 3) this.createLeases();
+      if (from < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   private createTables(): void {
@@ -170,16 +204,9 @@ export class EventLog {
       seq: number;
       data: string;
     }>;
-    this.db.exec("BEGIN");
-    try {
-      for (const r of rows) {
-        const entry = searchEntry(JSON.parse(r.data) as LoggedEventData);
-        if (entry) insert.run(r.session_id, r.seq, entry.role, entry.text);
-      }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
+    for (const r of rows) {
+      const entry = searchEntry(JSON.parse(r.data) as LoggedEventData);
+      if (entry) insert.run(r.session_id, r.seq, entry.role, entry.text);
     }
   }
 

@@ -567,14 +567,15 @@ function parts(ctx: HeyContext): number {
     else if (process.platform === "win32") {
       // Not every release has programs for Windows, so this names one that does.
       const [zip, bin] = [join(folder, "whisper.zip"), join(folder, "bin")];
-      lines.push(`  curl.exe -L --create-dirs -o "${zip}" https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip`, `  mkdir -Force "${bin}"`, `  C:\\Windows\\System32\\tar.exe -xf "${zip}" -C "${bin}" --strip-components 1`);
+      lines.push(`  curl.exe -L --fail --retry 3 --create-dirs -o "${zip}" https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip`, `  mkdir -Force "${bin}"`, `  C:\\Windows\\System32\\tar.exe -xf "${zip}" -C "${bin}" --strip-components 1`);
     } else lines.push("  your distribution's whisper.cpp package (Ubuntu and Debian: sudo apt install whisper.cpp)");
   }
+  // --fail: without it, curl keeps the server's error page as the file.
   if (!model) {
     const file = join(folder, modelName());
     const url = language() ? MODEL_URL_ALL : MODEL_URL;
     lines.push("", `Download its ${language() ? `model that knows ${language()!.name}` : "English model"} (148 MB):`);
-    lines.push(process.platform === "win32" ? `  curl.exe -L --create-dirs -o "${file}" ${url}` : `  curl -L --create-dirs -o "${file}" ${url}`);
+    lines.push(process.platform === "win32" ? `  curl.exe -L --fail --retry 3 --create-dirs -o "${file}" ${url}` : `  curl -L --fail --retry 3 --create-dirs -o "${file}" ${url}`);
   }
   if (program && model) lines.push("", existsSync(infoFile(ctx.dataDir)) ? "Ready." : "Ready: `fry hey` starts it.");
   ctx.print(lines.join("\n"));

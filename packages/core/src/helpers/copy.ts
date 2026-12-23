@@ -87,17 +87,34 @@ function sizeOf(path: string): number {
   }
 }
 
-/** Make a copy of the folder as it is now. Throws when this is no git project, or one without a commit. */
-export async function openCopy(opts: { cwd: string; dataDir: string; run: string; id: string }): Promise<Copy> {
+export interface CopyFor {
+  /** The folder Fry works in. */
+  cwd: string;
+  dataDir: string;
+  run: string;
+  id: string;
+}
+
+/** Where a helper's copy is, and what its branch is called. */
+async function placeOf(opts: CopyFor): Promise<{ repo: string; rel: string; branch: string; path: string }> {
   const top = resolve(await gitRoot(opts.cwd));
   // Native: Windows has a short form of long names (RUNNER~1), and git gives the long one.
   const rel = relative(realpathSync.native(top), realpathSync.native(opts.cwd));
-  const repo = sameNames(top, opts.cwd, rel);
+  const name = [slug(opts.run, 24), slug(opts.id)];
+  return { repo: sameNames(top, opts.cwd, rel), rel, branch: `fry/${name.join("/")}`, path: join(worktreesDir(opts.dataDir, top), name.join("-")) };
+}
+
+/**
+ * Make a copy of the folder as it is now. Throws when this is no git project, or one without a commit,
+ * and when `signal` stops it before anything was made.
+ */
+export async function openCopy(opts: CopyFor & { signal?: AbortSignal }): Promise<Copy> {
+  const { repo, rel, branch, path } = await placeOf(opts);
   const head = (await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
   const base = await snapshotFolder(repo, head);
-  const branch = `fry/${slug(opts.run, 24)}/${slug(opts.id)}`;
-  const path = join(worktreesDir(opts.dataDir, top), `${slug(opts.run, 24)}-${slug(opts.id)}`);
   await serial(repo, async () => {
+    // Whoever removes this copy waits for its turn too, so nothing appears after that.
+    if (opts.signal?.aborted) throw new Error("It was stopped before it began.");
     mkdirSync(dirname(path), { recursive: true });
     if (existsSync(path)) await removeWorktree({ repo, path, branch, base, task: opts.id }, {}, true);
     await git(repo, ["worktree", "add", "-q", "-B", branch, path, base]);
@@ -127,6 +144,23 @@ export async function reopenCopy(copy: Copy): Promise<Copy> {
     linkPackages(copy.repo, copy.path, nul(await git(copy.repo, ["ls-files", "-z", "--", "package.json", "*/package.json"])));
   }
   return copy;
+}
+
+/**
+ * Remove a copy the log says nothing of: Fry was closed after making it, before noting it. True when
+ * there was one.
+ */
+export async function clearCopy(opts: CopyFor): Promise<boolean> {
+  const { repo, branch, path } = await placeOf(opts);
+  return serial(repo, async () => {
+    const made = existsSync(path) || (await hasBranch(repo, branch));
+    if (made) await removeWorktree({ repo, path, branch, base: "", task: opts.id }, { deleteBranch: true }, true);
+    return made;
+  });
+}
+
+function hasBranch(repo: string, branch: string): Promise<boolean> {
+  return git(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).then(() => true, () => false);
 }
 
 /** Put the folder away. The branch goes too when nothing on it is still wanted. */

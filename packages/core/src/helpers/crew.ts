@@ -3,7 +3,7 @@ import type { LoggedEvent, LoggedEventData, SessionEvent } from "../events.js";
 import { addUsage, type Usage, ZERO_USAGE } from "../provider.js";
 import { editedPaths } from "../tools/edit.js";
 import type { Session } from "../session.js";
-import { atBase, catchUp, closeCopy, type Copy, type CopyChange, copyChanges, copyPatch, commitWork, hasFolder, mergeWork, openCopy, reopenCopy, unresolved, writeWork } from "./copy.js";
+import { atBase, catchUp, clearCopy, closeCopy, commitWork, type Copy, type CopyChange, copyChanges, type CopyFor, copyPatch, hasFolder, mergeWork, openCopy, reopenCopy, unresolved, writeWork } from "./copy.js";
 import type { HelperEnd, HelperEndStatus, HelperEvidence, HelperRequest, HelperRound, HelperSettings, HelperStatus, HelperView } from "./types.js";
 
 /** What the crew needs from the session it works for. */
@@ -214,8 +214,12 @@ export class Crew {
     if (ACTIVE.includes(h.view.status)) throw new Error(`${id} still works. Stop it first.`);
     this.all.delete(id);
     this.host.record({ type: "helper.dropped", id });
+    const store = this.host.copies();
+    let had = h.copy !== undefined;
     if (h.copy) await closeCopy(h.copy, { deleteBranch: true });
-    return `${id} is gone${h.copy ? ", and so is its branch" : ""}.`;
+    // Fry may have been closed between making its copy and noting it.
+    else if (h.view.status === "unfinished" && store !== undefined) had = await clearCopy(this.copyFor(h, store));
+    return `${id} is gone${had ? ", and so is its branch" : ""}.`;
   }
 
   /** Write finished work into the folder and record each end. Called between steps, or at the start of a turn. */
@@ -366,6 +370,10 @@ export class Crew {
     return undefined;
   }
 
+  private copyFor(h: Helper, dataDir: string): CopyFor {
+    return { cwd: this.host.cwd, dataDir, run: this.host.sessionId().slice(-8), id: h.view.id };
+  }
+
   private async round(h: Helper): Promise<void> {
     let end: HelperEnd;
     const { signal } = h.control;
@@ -373,7 +381,7 @@ export class Crew {
     try {
       const store = this.host.copies();
       const place = h.view.ownCopy && store !== undefined;
-      if (place) h.copy = h.copy ? await reopenCopy(h.copy) : await openCopy({ cwd: this.host.cwd, dataDir: store, run: this.host.sessionId().slice(-8), id: h.view.id });
+      if (place) h.copy = h.copy ? await reopenCopy(h.copy) : await openCopy({ ...this.copyFor(h, store), signal });
       if (signal.aborted) throw new Error("It was stopped before it began.");
       const again = h.view.childId;
       const child = this.host.open(h.request, {

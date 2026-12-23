@@ -72,12 +72,22 @@ describe("another language", () => {
   it("uses a model that knows the language, and the voices that speak it", () => {
     const dir = folder();
     mkdirSync(join(dir, "whisper"));
-    for (const f of ["ggml-base.bin", "ggml-base.en.bin"]) writeFileSync(join(dir, "whisper", f), "x");
+    for (const f of ["ggml-base.bin", "ggml-base.en.bin"]) writeFileSync(join(dir, "whisper", f), "lmgg");
     expect(findWhisper(undefined, dir, { PATH: "" }).model).toBe(join(dir, "whisper", "ggml-base.en.bin"));
     speakLanguage("it");
     expect(findWhisper(undefined, dir, { PATH: "" }).model).toBe(join(dir, "whisper", "ggml-base.bin"));
     expect(findWhisper({ command: ["whisper-cli", "-m", join(dir, "whisper", "ggml-base.en.bin")] }, dir, { PATH: "" }).model).toBe(join(dir, "whisper", "ggml-base.bin"));
     expect(macVoices("Alice   it_IT    # Ciao!\nSamantha   en_US    # Hello!\n", "it").map((v) => v.name)).toEqual(["Alice"]);
+  });
+
+  it("takes no web page for a model, which a download that failed leaves", async () => {
+    const dir = folder();
+    mkdirSync(join(dir, "whisper"));
+    writeFileSync(join(dir, "whisper", "ggml-base.en.bin"), "<html><body><h1>504 Gateway Time-out</h1></body></html>");
+    expect(findWhisper(undefined, dir, { PATH: "" }).model).toBeUndefined();
+    const out: string[] = [];
+    expect(await heyCommand(["setup"], { dataDir: dir, config: {}, print: (l: string) => void out.push(l), notify: () => {} } as never)).toBe(1);
+    expect(out.join("\n")).toMatch(/Speech model: {2}missing[\s\S]*curl(\.exe)? -L --fail /);
   });
 
   it("is chosen with one command, and names what is missing", async () => {

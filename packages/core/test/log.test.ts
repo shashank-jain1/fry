@@ -1,6 +1,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { EventLog, newId, shortId } from "../src/index.js";
 
@@ -41,6 +43,65 @@ describe("EventLog", () => {
     expect(second.events(id)).toHaveLength(1);
     second.close();
   });
+
+  it("waits for another process that has a new log locked", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fry-log-"));
+    dirs.push(dir);
+    const path = join(dir, "fry.db");
+    const other = new Worker(
+      `const { DatabaseSync } = require("node:sqlite");
+       const db = new DatabaseSync(require("node:worker_threads").workerData);
+       db.exec("BEGIN EXCLUSIVE; CREATE TABLE other (a)");
+       require("node:worker_threads").parentPort.postMessage("locked");
+       setTimeout(() => { db.exec("COMMIT"); db.close(); }, 300);`,
+      { eval: true, workerData: path },
+    );
+    await new Promise((r) => other.once("message", r));
+    const log = new EventLog(path);
+    expect(log.listSessions()).toEqual([]);
+    log.close();
+    await other.terminate();
+  });
+
+  it("is opened by many at the same moment, new or from an earlier version", async () => {
+    const built = new URL("../dist/log.js", import.meta.url).href;
+    const dir = mkdtempSync(join(tmpdir(), "fry-log-"));
+    dirs.push(dir);
+    const open = async (path: string) => {
+      const gate = new Int32Array(new SharedArrayBuffer(4));
+      const workers = Array.from({ length: 6 }, () => new Worker(
+        `const { parentPort, workerData } = require("node:worker_threads");
+         import(workerData.built).then(({ EventLog }) => {
+           parentPort.postMessage("ready");
+           Atomics.wait(workerData.gate, 0, 0);
+           try { new EventLog(workerData.path).close(); parentPort.postMessage("ok"); } catch (e) { parentPort.postMessage(String(e)); }
+         });`,
+        { eval: true, workerData: { built, path, gate } },
+      ));
+      const said = (w: Worker) => new Promise<unknown>((resolve, reject) => { w.once("message", resolve); w.once("error", reject); });
+      await Promise.all(workers.map(said));
+      const results = workers.map(said);
+      Atomics.store(gate, 0, 1);
+      Atomics.notify(gate, 0);
+      return Promise.all(results);
+    };
+    for (let i = 0; i < 5; i++) {
+      const path = join(dir, `${i}.db`);
+      expect(await open(path)).toEqual(Array(6).fill("ok"));
+      // Back to version 1, with something to index: it is indexed once, whoever comes first.
+      const log = new EventLog(path);
+      const id = log.createSession({ cwd: "/x", model: "test/m" });
+      log.append(id, { type: "user.message", text: "the cat is called Biscuit" });
+      log.close();
+      const db = new DatabaseSync(path);
+      db.exec("DROP TABLE search; PRAGMA user_version = 1;");
+      db.close();
+      expect(await open(path)).toEqual(Array(6).fill("ok"));
+      const after = new DatabaseSync(path);
+      expect(after.prepare("SELECT count(*) AS n FROM search").get()).toEqual({ n: 1 });
+      after.close();
+    }
+  }, 30_000);
 
   it("finds sessions by the short id shown in the UI", () => {
     const log = new EventLog(":memory:");
