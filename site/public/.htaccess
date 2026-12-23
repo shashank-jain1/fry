@@ -10,12 +10,16 @@ AddCharset utf-8 .txt .xml .js .css
   Header set Referrer-Policy "strict-origin-when-cross-origin"
 </IfModule>
 
+# Hostinger keeps scripts for 7 days unless told otherwise; ten minutes lets updates arrive.
 <IfModule mod_expires.c>
   ExpiresActive On
   ExpiresByType text/html "access plus 0 seconds"
-  ExpiresByType text/css "access plus 1 hour"
-  ExpiresByType text/javascript "access plus 1 hour"
-  ExpiresByType application/javascript "access plus 1 hour"
   ExpiresByType image/png "access plus 7 days"
   ExpiresByType image/svg+xml "access plus 7 days"
+</IfModule>
+<IfModule mod_headers.c>
+  <FilesMatch "\.(js|css)$">
+    Header unset Expires
+    Header set Cache-Control "public, max-age=600"
+  </FilesMatch>
 </IfModule>
