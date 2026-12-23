@@ -2,6 +2,8 @@ import type { ContextEventData } from "./context/events.js";
 import type { PermissionMode } from "./permissions.js";
 import type { ReturnReason } from "./quality/keeper.js";
 import type { ProofLine, TurnProof } from "./quality/proof.js";
+import type { Copy } from "./helpers/copy.js";
+import type { HelperEnd, HelperRequest, HelperView } from "./helpers/types.js";
 import type { NativeMessage, Part, StopReason, ToolCallPart, Usage } from "./provider.js";
 
 /**
@@ -73,6 +75,20 @@ export type LoggedEventData =
       review?: { model: string; verdict: "pass" | "fail"; reasons: string[] };
     }
   | { type: "task.merged"; task: string; branch: string; commit: string }
+  // ── Phase 14: helpers ──
+  /** A helper was given work. It may have to wait before it begins. */
+  | ({ type: "helper.started"; id: string } & Omit<HelperRequest, "own">)
+  /** It works now, in this session, and in this copy of the project when it has one. */
+  | { type: "helper.working"; id: string; childId: string; model: string; copy?: Copy }
+  /** What came back. `waited`: as the result of the call that started it, so the model has it already. */
+  | { type: "helper.ended"; id: string; agent: string; description: string; end: HelperEnd; usage: Usage; waited?: boolean }
+  /** Something the model must know about a helper before its end. */
+  | { type: "helper.note"; id: string; text: string }
+  /** It belongs to the session this one goes on in. */
+  | { type: "helper.moved"; id: string }
+  | { type: "helper.dropped"; id: string }
+  /** What happened meanwhile (jobs, helpers) was given to the model in the middle of its turn. */
+  | { type: "news.given" }
   /** Project instruction files (AGENTS.md), sent ahead of the first user message. */
   | { type: "context.instructions"; files: { path: string; text: string; kind?: "memory" }[]; update?: boolean }
   /** The result of one tool call. Every call gets exactly one, in the order the model made them. */
@@ -189,6 +205,8 @@ export type TransientEvent =
   | { type: "session.switched"; sessionId: string; from: string; to: string }
   /** Fry is summarising or handing off; shown in the working indicator. */
   | { type: "context.working"; sessionId: string; what: "compacting" | "handing off" }
+  /** A helper began, does something else, asks, or ended. */
+  | { type: "helper.changed"; sessionId: string; helper: HelperView }
   | { type: "budget.warning"; sessionId: string; share: number; detail: string }
   /** An agent backend's tool call changed (live card updates); its final state is logged as `agent.tool`. */
   | { type: "agent.tool.progress"; sessionId: string; tool: AgentToolState }

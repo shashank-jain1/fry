@@ -323,7 +323,7 @@ export class GuiServer {
       if (c === "close" && method === "POST") {
         if (att instanceof LiveSession && this.host.kind === "remote") return this.json(res, 200, { closed: false });
         // Leaving a session in the browser lets the terminal have it, unless it is still working.
-        const working = att instanceof LiveSession && (att.session.busy || att.session.shellRunning || this.runs.activeFor(att) !== undefined);
+        const working = att instanceof LiveSession && (att.session.busy || att.session.helpersAtWork.length > 0 || att.session.shellRunning || this.runs.activeFor(att) !== undefined);
         if (att.clients.size <= 1 && !working) await this.closeAttachable(att);
         return this.json(res, 200, { closed: true });
       }
@@ -547,7 +547,7 @@ export class GuiServer {
       if (att.clients.size > 0) continue;
       const since = (att as LiveSession | Follower).lastDetached;
       if (now - since < idleMs) continue;
-      if (att instanceof LiveSession && (att.session.busy || att.session.shellRunning || this.runs.activeFor(att))) continue;
+      if (att instanceof LiveSession && (att.session.busy || att.session.helpersAtWork.length > 0 || att.session.shellRunning || this.runs.activeFor(att))) continue;
       await this.closeAttachable(att);
     }
   }

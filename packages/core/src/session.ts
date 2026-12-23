@@ -1,8 +1,9 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { agentParts } from "./models/resolve.js";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { environmentSnapshot, snapshotsEqual } from "./environment.js";
 import type { AgentToolState, LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent, TurnEndReason } from "./events.js";
 import { type InstructionFile, loadInstructions } from "./instructions.js";
@@ -17,7 +18,7 @@ import { closePage } from "./tools/page.js";
 import { formQuestions } from "./mcp/form.js";
 import { createExecBackend } from "./exec/index.js";
 import type { ExecConfig } from "./exec/types.js";
-import { lastSnapshot, isUsage, projectConversation, type SessionStats, sessionStats } from "./projection.js";
+import { lastSnapshot, isUsage, projectConversation, type SessionStats, sessionStats, unsaidNews } from "./projection.js";
 import { SYSTEM_PROMPT } from "./prompt.js";
 import { type AgentDefinition, type HookOutcome, type HookPayload, type HookRunner, NO_HOOKS } from "./extensions/types.js";
 import {
@@ -48,7 +49,10 @@ import { DEFAULT_ALLOW_DOMAINS } from "./sandbox/policy.js";
 import { SandboxRuntime } from "./sandbox/runtime.js";
 import type { SandboxConfig } from "./sandbox/policy.js";
 import { Redactor } from "./tools/redact.js";
-import { WorkKeeper, REVIEWER_PROMPT } from "./quality/keeper.js";
+import { Crew, type CrewHost } from "./helpers/crew.js";
+import type { HelperRequest, HelperSettings, HelperView } from "./helpers/types.js";
+import { withHelperTools } from "./tools/task.js";
+import { localCommand, WorkKeeper, REVIEWER_PROMPT } from "./quality/keeper.js";
 import { PLAN_NOTE, profileFor } from "./quality/profile.js";
 import { detectProject, factsNote, projectCommand, type ProjectFacts, type ProjectStore } from "./quality/project.js";
 import { type ProofFile, proofLine, receiptText, type TurnProof } from "./quality/proof.js";
@@ -61,8 +65,7 @@ import {
   type SessionSearchHit,
   type SessionSearchQuery,
   type SessionSearchResult,
-  type SubagentRequest,
-  type SubagentResult,
+  type HelperService,
   type TodoItem,
   type ToolContext,
   ToolError,
@@ -110,7 +113,9 @@ export interface SessionOptions {
   /** Workspace snapshots for undo and rewind. */
   checkpoints?: CheckpointStore;
   /** Set for subagents: they cannot start their own. */
-  subagent?: { parentId: string; agent: string; forkUpto?: number };
+  subagent?: { parentId: string; agent: string; forkUpto?: number; /** Keep a record of what it changed and checked. */ proof?: boolean };
+  /** Helpers that work while the model goes on (Phase 14), and where copies of the project are kept. */
+  helpers?: HelperSettings & { dataDir?: string; /** Run on a helper's work instead of the project's own tests and type check. */ checks?: string[] };
   /** Appended to the system prompt under "# Agent instructions" (custom agents, workflow steps). */
   systemPromptAppend?: string;
   /** Custom agents the task tool can start, besides explore and general. */
@@ -290,6 +295,13 @@ export class Session {
   private assumed: (Assumption & { seq: number })[] = [];
   /** Rounds of questions in this turn. */
   private rounds = 0;
+  /** Helpers with a context of their own (Phase 14). */
+  private readonly crew: Crew;
+  private readonly helperSettings: NonNullable<SessionOptions["helpers"]>;
+  private copyable = false;
+  /** The log holds news of jobs or helpers that the model has not been given. */
+  private untold = false;
+  private isClosed = false;
   private childApprovals = new Map<string, { child: Session; request: PermissionRequest }>();
   private reportedJobs = new Set<string>();
   private jobTimer: NodeJS.Timeout | undefined;
@@ -325,6 +337,9 @@ export class Session {
     this.modelInfo = opts.model;
     this.permissionMode = mode;
     this.baseTools = [...(opts.tools ?? builtinTools({ ...(opts.agents ? { agents: opts.agents } : {}) })), ...(opts.questions && !opts.subagent ? questionTools : [])];
+    this.helperSettings = { ...opts.helpers };
+    if (!opts.subagent && opts.helpers?.background) this.baseTools = withHelperTools(this.baseTools, opts.agents ?? [], true);
+    this.crew = new Crew(this.crewHost());
     this.tools = [...this.baseTools].sort((a, b) => a.name.localeCompare(b.name));
     this.toolsByName = new Map(this.tools.map((t) => [t.name, t]));
     this.schemas = toolSchemas(this.tools);
@@ -333,7 +348,7 @@ export class Session {
     this.soul = opts.subagent || opts.systemPrompt ? undefined : opts.memory?.soul();
     const quality = { ...DEFAULT_QUALITY, ...opts.quality };
     // A subagent answers to its parent, whose record covers its work.
-    this.quality = opts.subagent ? { ...quality, proof: false, sendBack: false, review: false, format: false, profile: "off" } : quality;
+    this.quality = opts.subagent ? { ...quality, proof: false, sendBack: false, review: false, format: false, profile: "off", ...(opts.subagent.proof ? { proof: true } : {}) } : quality;
     this.keeper = this.createKeeper();
     this.state.services = {
       holdsSecret: (text) => this.redactor.redact(text) !== text,
@@ -348,7 +363,7 @@ export class Session {
       searchAll: (query, limit) => opts.log.search(query, { limit, exclude: this.lineage(), topLevelOnly: true }),
       transcript: (sessionId) => this.transcriptOf(sessionId),
       ...(opts.questions && !opts.subagent ? { ask: this.askService() } : {}),
-      ...(opts.subagent ? {} : { runSubagent: (req: SubagentRequest, ctx: ToolContext) => this.runSubagent(req, ctx) }),
+      ...(opts.subagent ? {} : { helpers: this.helperService() }),
     };
     const exec = createExecBackend(opts.exec, {
       workspace: opts.cwd,
@@ -443,7 +458,20 @@ export class Session {
       session.record({ type: "model.changed", model: modelRef(opts.model) });
     }
     if (opts.mode && opts.mode !== mode) session.setMode(opts.mode);
+    if (!opts.subagent) session.findHelpers(events);
     return session;
+  }
+
+  /** Helpers that were at work when Fry was closed: they wait for the user's word, and the model learns that they stopped. */
+  private findHelpers(events: readonly LoggedEvent[]): void {
+    const left = this.crew.restore(events);
+    const fresh = left.filter((id) => events.findLast((e) => e.type.startsWith("helper.") && "id" in e && e.id === id)?.type !== "helper.note");
+    if (fresh.length === 0) return;
+    for (const id of fresh) {
+      const h = this.crew.views().find((v) => v.id === id)!;
+      this.record({ type: "helper.note", id, text: `Fry was closed while helper ${id} (${h.description}) worked. It does not work now. Only the user can let it go on.` });
+    }
+    this.record({ type: "notice", level: "warning", text: `Fry was closed while ${fresh.length === 1 ? "a helper" : `${fresh.length} helpers`} worked: ${fresh.join(", ")}. /helpers go ${fresh[0]} lets it go on, /helpers drop ${fresh[0]} forgets it.` });
   }
 
   // ── state ──────────────────────────────────────────────────────
@@ -1059,7 +1087,8 @@ export class Session {
       this.onTheWay.clear();
       const waiting = this.inbox[0];
       if (waiting) this.leave(waiting, "delivered");
-      next = waiting?.text;
+      // News that came too late for the turn starts one, unless the user has just stopped the model.
+      next = waiting?.text ?? (this.hasNews && !controller.signal.aborted && !this.isClosed ? this.newsLine() : undefined);
     }
   }
 
@@ -1111,12 +1140,16 @@ export class Session {
     this.turnCheckpoint = await this.checkpoint("before turn");
     this.goodCheckpoint = undefined;
     this.keeper.begin(text);
+    // Work of helpers comes in after the checkpoint, so one /undo takes it back.
+    if (this.hasNews) await this.crew.deliver();
+    this.untold = false;
+    const news = this.modelInfo.provider === "agent" && !this.harnessed() ? unsaidNews(this.events()) : "";
     this.record({ type: "user.message", text: hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text });
     if (isFirst) {
       log.setTitle(this.id, titleFrom(text));
       void this.writeTitle(text);
     }
-    if (this.modelInfo.provider === "agent") return this.runAgentTurn(hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text, controller);
+    if (this.modelInfo.provider === "agent") return this.runAgentTurn(`${news ? `${news}\n\n` : ""}${hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text}`, controller);
 
     this.repeats.clear();
     const maxSteps = this.opts.subagent ? Math.min(this.opts.maxSteps ?? SUBAGENT_STEPS, SUBAGENT_STEPS) : (this.opts.maxSteps ?? DEFAULT_MAX_STEPS);
@@ -1185,6 +1218,7 @@ export class Session {
           break;
         }
         await this.whilePaused(controller.signal);
+        if (this.hasNews) await this.giveNews();
         // Steering: messages typed during this step go in before the next model call.
         for (const m of this.inbox.filter((x) => x.when === "steer")) {
           this.leave(m, "delivered");
@@ -1371,9 +1405,12 @@ export class Session {
     const callId = `review-${randomUUID().slice(0, 8)}`;
     this.runningCalls.set(callId, { title: "A second look at the change", since: Date.now() });
     try {
-      const result = await this.runSubagent({ agent: "reviewer", description: "Review the change", prompt, fork: false }, { state: this.state, callId, signal, progress: () => {} }, reviewer);
+      const { id, ended } = this.crew.start({ agent: "reviewer", description: "Review the change", prompt, fork: false, wait: true, own: reviewer });
+      const stop = () => void this.crew.stop(id);
+      signal.addEventListener("abort", stop, { once: true });
+      const result = await ended.finally(() => signal.removeEventListener("abort", stop));
       this.record({ type: "work.reviewed", childId: result.childId, usage: result.usage });
-      return result.incomplete ? undefined : { text: result.text, usage: result.usage };
+      return result.end.status === "done" ? { text: result.end.report, usage: result.usage } : undefined;
     } catch {
       return undefined;
     } finally {
@@ -2022,8 +2059,10 @@ export class Session {
     if (title) log.setTitle(childId, title.endsWith("(cont.)") ? title : `${title} (cont.)`);
     this.record({ type: "session.handoff", childId, reason });
     for (const m of this.inbox) this.record({ type: "inbox.removed", id: m.id, reason: "moved" });
-    this.currentId = childId;
-    this.lease(childId);
+    this.crew.move(() => {
+      this.currentId = childId;
+      this.lease(childId);
+    });
     for (const m of this.inbox) this.record({ type: "inbox.added", ...m });
     this.opts.provider.closeSession?.(parentId);
     for (const f of restored.files) this.state.files.mark(resolvePathIn(cwd, f.path));
@@ -2259,7 +2298,7 @@ export class Session {
     const stats = this.stats();
     const steps = this.events().filter((e) => e.type === "assistant.message").length;
     const t = stats.total;
-    const state = checkBudget(this.opts.budget, { usd: t.cost, tokens: t.input + t.output + t.cacheRead + t.cacheWrite, steps });
+    const state = checkBudget(this.opts.budget, { usd: t.cost + this.crew.spending(), tokens: t.input + t.output + t.cacheRead + t.cacheWrite, steps });
     if (!state) return false;
     if (state.exceeded) {
       this.record({ type: "notice", level: "warning", text: `Stopped: the session budget is used up (${state.detail}). Raise it with /budget to continue.` });
@@ -2348,74 +2387,270 @@ export class Session {
 
   // ── subagents ──────────────────────────────────────────────────
 
-  private async runSubagent(req: SubagentRequest, ctx: ToolContext, own?: AgentDefinition): Promise<SubagentResult> {
-    const parentId = this.id;
-    const forkUpto = req.fork ? (this.events().at(-1)?.seq ?? 0) : undefined;
-    const remaining = this.opts.budget?.usd !== undefined ? Math.max(this.opts.budget.usd - this.stats().total.cost, 0) : undefined;
-    const { mode: _mode, subagent: _sub, budget: _budget, checkpoints: _cp, systemPromptAppend: _append, ...base } = this.opts;
-    const custom = own ? own : req.agent === "explore" || req.agent === "general" ? undefined : this.opts.agents?.find((a) => a.name === req.agent);
-    if (req.agent !== "explore" && req.agent !== "general" && !custom) {
-      const known = ["explore", "general", ...(this.opts.agents ?? []).map((a) => a.name)];
-      return { childId: "", text: `There is no agent called "${req.agent}". Available: ${known.join(", ")}.`, incomplete: true, steps: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } };
+  /** Whether a helper may change files: not one that only reads, and none in plan mode. */
+  private helperEdits(agent: string, own?: AgentDefinition): boolean {
+    if (this.permissionMode === "plan" || agent === "explore") return false;
+    return (own ?? this.opts.agents?.find((a) => a.name === agent))?.mode !== "plan";
+  }
+
+  /** Where copies of the project are kept, when helpers that edit can have one. */
+  private copyStore(): string | undefined {
+    const { dataDir, isolation, background } = this.helperSettings;
+    if (!background || isolation === "none" || !dataDir || this.state.exec) return undefined;
+    // A project without a commit has nothing a copy could start from. Once it has, it stays so.
+    this.copyable ||= spawnSync("git", ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { cwd: this.opts.cwd, stdio: "ignore", windowsHide: true }).status === 0;
+    return this.copyable ? dataDir : undefined;
+  }
+
+  private helperModel(req: HelperRequest): ModelInfo {
+    const custom = req.own ?? this.opts.agents?.find((a) => a.name === req.agent);
+    const wanted = this.helperSettings.models?.[req.agent] ?? custom?.model;
+    return (wanted && this.opts.provider.resolveModel(wanted)) || this.modelInfo;
+  }
+
+  private crewHost(): CrewHost {
+    const session = this;
+    return {
+      cwd: this.opts.cwd,
+      sessionId: () => this.id,
+      settings: () => this.helperSettings,
+      copies: () => this.copyStore(),
+      edits: (req) => this.helperEdits(req.agent, req.own),
+      onAgent: (req) => this.helperModel(req).provider === "agent",
+      open: (req, at) => this.openHelper(req, at),
+      checks: () => {
+        const facts = this.projectFacts();
+        return this.helperSettings.checks ?? [facts.types, facts.test].filter((c): c is string => Boolean(c));
+      },
+      mayBringIn: (ask, signal) => this.mayBringIn(ask, signal),
+      writing: (paths) => this.keeper.noteBefore(paths),
+      written: async (paths, evidence) => {
+        this.keeper.noteChange(paths);
+        // The checks ran on exactly what the folder holds now.
+        for (const [i, e] of evidence.entries()) {
+          if (e.passed === undefined) continue;
+          const id = `helper-check-${randomUUID().slice(0, 8)}-${i}`;
+          await this.keeper.commandStarts(id, e.command);
+          await this.keeper.command(id, e.command, e.tail ?? "", e.passed ? 0 : 1);
+        }
+      },
+      shared: (_req, event) => this.countAsOwn(event),
+      approval: (child, id, req, event) => {
+        if (event.type === "permission.requested") {
+          const request = { ...event.request, title: `[${id} ${req.agent}] ${event.request.title}` };
+          this.childApprovals.set(event.request.callId, { child, request });
+          this.emit({ type: "permission.requested", sessionId: this.id, request });
+        } else if (event.type === "permission.resolved" && this.childApprovals.delete(event.callId)) {
+          this.emit({ type: "permission.resolved", sessionId: this.id, callId: event.callId });
+        }
+      },
+      record: (event) => {
+        this.record(event);
+        if (event.type === "helper.note" || (event.type === "helper.ended" && !event.waited)) session.untold = true;
+      },
+      changed: (helper) => this.emit({ type: "helper.changed", sessionId: this.id, helper }),
+      wake: () => this.wake(),
+    };
+  }
+
+  /** What a helper in the same folder changes and runs counts as this session's work. */
+  private countAsOwn(event: SessionEvent): void {
+    if (event.type === "tool.started") {
+      const a = event.call.args;
+      if (event.call.name === "edit" || event.call.name === "write") this.keeper.noteBefore(editedPaths(a).map((p) => resolvePathIn(this.opts.cwd, p)));
+      if (event.call.name === "bash" && typeof a.command === "string") void this.keeper.commandStarts(event.call.id, a.command);
+    } else if (event.type === "tool.result") {
+      const d = event.details;
+      if ((event.name === "edit" || event.name === "write") && !event.isError) this.keeper.noteChange(changedPaths(d).map((p) => resolvePathIn(this.opts.cwd, p)));
+      if (event.name === "bash" && typeof d?.command === "string" && !d.background) void this.keeper.command(event.callId, d.command, event.content, typeof d.exitCode === "number" ? d.exitCode : null);
     }
+  }
+
+  /** A helper's own session, new or gone on with. */
+  private openHelper(req: HelperRequest, at: { cwd: string; ownCopy: boolean; childId?: string; port?: number }): Session {
+    const { mode: _mode, subagent: _sub, budget: _budget, checkpoints: _cp, systemPromptAppend: _append, helpers: _helpers, ...base } = this.opts;
+    const custom = req.own ?? this.opts.agents?.find((a) => a.name === req.agent);
     // Same system prompt and tools as the parent, so a fork's first request reuses the parent's cache.
     // Explore agents are held to reading by plan mode, not by a smaller tool list. Custom agents
     // get their own prompt, tools and model, and never a mode wider than the parent's.
-    const tools = custom ? this.tools.filter((t) => t.name !== "task" && (!custom.tools || custom.tools.includes(t.name))) : this.tools;
-    const model = (custom?.model && this.opts.provider.resolveModel(custom.model)) || this.modelInfo;
-    const mode = req.agent === "explore" ? "plan" : custom?.mode ? narrowerMode(custom.mode, this.permissionMode) : this.permissionMode;
-    const child = Session.create({
+    const tools = custom ? this.tools.filter((t) => !/^task(_|$)/.test(t.name) && (!custom.tools || custom.tools.includes(t.name))) : this.tools;
+    // Edits in a copy touch nothing of the user's: they are asked about once, when the work comes back.
+    const inCopy = at.ownCopy && this.permissionMode === "ask" ? "auto-edit" : this.permissionMode;
+    const mode = req.agent === "explore" ? "plan" : custom?.mode ? narrowerMode(custom.mode, this.permissionMode) : inCopy;
+    const spent = at.childId ? sessionStats(this.opts.log.events(at.childId)).total.cost : 0;
+    const left = this.opts.budget?.usd !== undefined ? Math.max(this.opts.budget.usd - this.stats().total.cost - this.crew.spending(), 0) : undefined;
+    const forkUpto = req.fork && !at.childId ? (this.events().at(-1)?.seq ?? 0) : undefined;
+    const opts: SessionOptions = {
       ...base,
-      model,
+      cwd: at.cwd,
+      model: this.helperModel(req),
       tools,
       mode,
       rules: { ...this.opts.rules, allow: [...(this.opts.rules?.allow ?? []), ...this.sessionRules] },
       ...(req.fork ? { instructions: false as const } : {}),
       ...(custom ? { systemPromptAppend: custom.prompt } : {}),
-      subagent: { parentId, agent: req.agent, ...(forkUpto !== undefined ? { forkUpto } : {}) },
-      ...(remaining !== undefined ? { budget: { usd: remaining } } : {}),
+      subagent: { parentId: this.id, agent: req.agent, ...(mode !== "plan" ? { proof: true } : {}), ...(forkUpto !== undefined ? { forkUpto } : {}) },
+      ...(left !== undefined ? { budget: { usd: spent + left * Math.min(Math.max(this.helperSettings.share ?? 0.25, 0.01), 1) } } : {}),
       jobPollMs: 0,
       guardianParent: (task) => this.guardianContextFor(task),
-    });
-    const label = req.agent;
-    const unsubscribe = child.subscribe((event) => {
-      if (event.type === "tool.started") {
-        const a = event.call.args;
-        const what = editedPaths(a).length > 0 ? editedPaths(a).join(", ") : typeof a.command === "string" ? a.command : typeof a.pattern === "string" ? a.pattern : "";
-        ctx.progress(`${event.call.name} ${what}`.trim().slice(0, 120) + "\n");
-        // What it changes and runs counts as this session's work.
-        if (event.call.name === "edit" || event.call.name === "write") this.keeper.noteBefore(editedPaths(a).map((p) => resolvePathIn(this.opts.cwd, p)));
-        if (event.call.name === "bash" && typeof a.command === "string") void this.keeper.commandStarts(event.call.id, a.command);
-      } else if (event.type === "tool.result") {
-        const d = event.details;
-        if ((event.name === "edit" || event.name === "write") && !event.isError) this.keeper.noteChange(changedPaths(d).map((p) => resolvePathIn(this.opts.cwd, p)));
-        if (event.name === "bash" && typeof d?.command === "string" && !d.background) void this.keeper.command(event.callId, d.command, event.content, typeof d.exitCode === "number" ? d.exitCode : null);
-      } else if (event.type === "permission.requested") {
-        const request = { ...event.request, title: `[${label} agent] ${event.request.title}` };
-        this.childApprovals.set(event.request.callId, { child, request });
-        this.emit({ type: "permission.requested", sessionId: this.id, request });
-      } else if (event.type === "permission.resolved") {
-        if (this.childApprovals.delete(event.callId)) this.emit({ type: "permission.resolved", sessionId: this.id, callId: event.callId });
-      }
-    });
-    const onAbort = () => child.abort();
-    ctx.signal.addEventListener("abort", onAbort, { once: true });
-    try {
-      await child.prompt(req.prompt);
-    } finally {
-      ctx.signal.removeEventListener("abort", onAbort);
-      unsubscribe();
+    };
+    const child = at.childId ? Session.resume(at.childId, opts) : Session.create(opts);
+    if (at.port) child.state.env = { PORT: String(at.port) };
+    return child;
+  }
+
+  /** Whether a helper's work may come into the folder: judged as the edits it is, and asked about when nothing proves it. */
+  private async mayBringIn(ask: Parameters<CrewHost["mayBringIn"]>[0], signal: AbortSignal): Promise<{ allow: boolean; why?: string }> {
+    const root = this.opts.cwd;
+    const files = ask.end.changes ?? [];
+    const inputs = files.map((f): PermissionInput => ({ tool: "edit", kind: "write", subject: f.path, paths: [resolve(root, f.path)], root }));
+    const verdicts = inputs.map((i) => checkPermission(i, this.permissionMode, this.effectiveRules()));
+    const denied = verdicts.findIndex((v) => v.decision === "deny");
+    if (denied >= 0) return { allow: false, why: `Its work stays out of the project: ${files[denied]!.path} may not be changed (${verdicts[denied]!.reason ?? "a rule says no"}).` };
+    const free = this.permissionMode === "full" || this.permissionMode === UNRESTRICTED;
+    if (verdicts.every((v) => v.decision === "allow") && (free || !ask.unproven)) return { allow: true };
+    const lines = files.reduce((n, f) => [n[0]! + f.added, n[1]! + f.removed], [0, 0]);
+    const gate = ask.unproven ?? "the work of a helper comes into your folder";
+    const request: PermissionRequest = {
+      callId: `helper-${ask.id}-${randomUUID().slice(0, 8)}`,
+      tool: "task",
+      title: `Bring in the work of ${ask.id} (${ask.request.description}): ${files.length} file${files.length === 1 ? "" : "s"}, +${lines[0]} −${lines[1]}`,
+      detail: ask.patch,
+      suggestedRule: "edit",
+      gate,
+      ...(this.opts.checkpoints ? { undo: "/undo can take this back." } : {}),
+    };
+    const decision = await this.awaitUserForAgent(request, { ...inputs[0]!, paths: inputs.flatMap((i) => i.paths), gate }, signal);
+    if (decision.allow) return { allow: true };
+    return { allow: false, why: decision.interrupted ? "It was stopped before its work came in." : `The user did not let its work into the project${decision.feedback ? `, and said: "${decision.feedback}"` : "."}` };
+  }
+
+  /** The task tool's way to the helpers. */
+  private helperService(): HelperService {
+    const explain = (id: string, waitingFor?: string) => ({ id, ...(waitingFor ? { waitingFor } : {}) });
+    return {
+      edits: (agent) => this.helperEdits(agent),
+      ownCopy: (agent) => this.helperEdits(agent) && this.copyStore() !== undefined,
+      run: async (req, ctx) => {
+        const known = ["explore", "general", ...(this.opts.agents ?? []).map((a) => a.name)];
+        if (!known.includes(req.agent)) throw new ToolError(`There is no agent called "${req.agent}". Available: ${known.join(", ")}.`, undefined, "fix-arguments");
+        const { id, ended, freed } = this.crew.start(req, (text) => ctx.progress(text));
+        if (!req.wait) return explain(id, this.crew.views().find((v) => v.id === id)?.waitingFor);
+        const stop = () => void this.crew.stop(id);
+        ctx.signal.addEventListener("abort", stop, { once: true });
+        if (ctx.signal.aborted) stop();
+        // A message that must reach the model now ends the wait, not the helper.
+        if (this.helperSettings.background) ctx.state.detachable.set(ctx.callId, () => this.crew.release(id));
+        try {
+          return await Promise.race([ended.then((round) => ({ id, round })), freed.then((why) => explain(id, why))]);
+        } finally {
+          ctx.signal.removeEventListener("abort", stop);
+          ctx.state.detachable.delete(ctx.callId);
+        }
+      },
+      send: (id, text) => this.crew.send(id, text),
+      stop: async (id) => {
+        const end = await this.crew.stop(id);
+        return end ? `${id} is stopped.${end.changes?.length ? ` It had changed ${end.changes.length} file(s) in its copy; you are told more in a moment.` : ""}` : `${id} had ended already.`;
+      },
+    };
+  }
+
+  // ── helpers, for the user ──────────────────────────────────────
+
+  get helpers(): readonly HelperView[] {
+    return this.crew.views();
+  }
+
+  /** Helpers that go on by themselves while the model does something else. */
+  get helpersAtWork(): readonly HelperView[] {
+    return this.crew.background;
+  }
+
+  /** The session of a helper that works now, to follow it. */
+  helperSession(id: string): Session | undefined {
+    return this.crew.session(id);
+  }
+
+  sendToHelper(id: string, text: string): string {
+    return this.crew.send(id, text);
+  }
+
+  async stopHelper(id: string): Promise<boolean> {
+    return (await this.crew.stop(id)) !== undefined;
+  }
+
+  stopHelpers(): string[] {
+    return this.crew.stopAll();
+  }
+
+  resumeHelper(id: string): string {
+    return this.crew.resume(id);
+  }
+
+  dropHelper(id: string): Promise<string> {
+    return this.crew.drop(id);
+  }
+
+  /** Bring in a helper's work although its checks did not pass. */
+  takeHelper(id: string): Promise<string> {
+    return this.crew.take(id);
+  }
+
+  get helpersInBackground(): boolean {
+    return this.helperSettings.background === true;
+  }
+
+  /** Let the model go on while helpers work, or not. Changes its tools, so the next request is read anew. */
+  setHelpersInBackground(on: boolean): void {
+    if (on === this.helpersInBackground) return;
+    this.helperSettings.background = on;
+    this.baseTools = withHelperTools(this.baseTools, this.opts.agents ?? [], on);
+    this.rebuildTools();
+  }
+
+  /** Resolves when nothing goes on any more: no turn, no helper, nothing to tell. For runs that end with their work. */
+  async settled(): Promise<void> {
+    for (;;) {
+      if (this.running) await this.running;
+      else if (this.crew.background.length > 0) await this.crew.next();
+      else if (this.crew.waitsToTell.length > 0) await new Promise((r) => setTimeout(r, 10));
+      else return;
     }
-    const events = child.events();
-    const replies = events.filter((e) => e.type === "assistant.message");
-    const last = replies.at(-1);
-    const text = last?.type === "assistant.message" ? last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("").trim() : "";
-    const ended = events.at(-1);
-    const incomplete = ctx.signal.aborted || ended?.type === "notice" || (last?.type === "assistant.message" && last.stopReason !== "stop");
-    const result: SubagentResult = { childId: child.id, text, incomplete, steps: replies.length, usage: child.stats().total };
-    child.close();
-    void parentId;
-    return result;
+  }
+
+  /** One of the project's checks, judged like the model's commands. Undefined when it would have to ask, or cannot run. */
+  async check(command: string, signal: AbortSignal, seconds: number): Promise<{ output: string; exitCode: number | null } | undefined> {
+    const local = localCommand(command, this.opts.cwd);
+    return local ? this.runQuietly(local, signal, seconds) : undefined;
+  }
+
+  // ── news ───────────────────────────────────────────────────────
+
+  /** Something happened that the model should know. Idle, it starts a turn; at work, it is told between two steps. */
+  private wake(): void {
+    if (this.isClosed || this.running) return;
+    if (this.events().some((e) => e.type === "user.message" || e.type === "context.handoff")) void this.prompt(this.newsLine());
+  }
+
+  private get hasNews(): boolean {
+    return this.untold || this.crew.waitsToTell.length > 0;
+  }
+
+  private newsLine(): string {
+    const ids = this.crew.waitsToTell;
+    if (ids.length === 0) return "[Something you started has news. It is above.]";
+    return `[Helper${ids.length === 1 ? "" : "s"} ${ids.join(" and ")} finished. What came back is above.]`;
+  }
+
+  /** Between two steps: bring in what helpers finished, and tell the model what happened meanwhile. */
+  private async giveNews(): Promise<string> {
+    if (!this.hasNews) return "";
+    await this.crew.deliver();
+    this.untold = false;
+    const news = unsaidNews(this.events());
+    if (news) this.record({ type: "news.given" });
+    return news;
   }
 
   // ── background jobs ────────────────────────────────────────────
@@ -2438,7 +2673,7 @@ export class Session {
       // Idle: start a turn so "run it and tell me" works without waiting. Busy: the note goes with the next step.
       if (!this.busy && this.events().some((e) => e.type === "user.message")) {
         void this.prompt(`[Background job ${job.id} finished. Its output is above.]`);
-      }
+      } else this.untold = true;
     }
   }
 
@@ -2618,7 +2853,8 @@ export class Session {
     // Its steps cannot be seen from here, so each call counts as one, and news goes with the next result.
     const notes = [await this.keeper.news(0), outcome.isError || signal.aborted ? undefined : await this.keeper.step(signal)].filter((n): n is string => Boolean(n));
     for (const text of notes) this.record({ type: "check.report", text });
-    const content = notes.length > 0 ? `${outcome.content}\n\n<fry-check>\n${notes.join("\n\n")}\n</fry-check>` : outcome.content;
+    const news = await this.giveNews();
+    const content = [outcome.content, notes.length > 0 ? `<fry-check>\n${notes.join("\n\n")}\n</fry-check>` : "", news].filter(Boolean).join("\n\n");
     // The model's next step follows this result, so a waiting message sent just before it is part of that step.
     if (this.offerSteers()) await new Promise((r) => setTimeout(r, STEER_LEAD_MS));
     return { content, ...(outcome.images?.length ? { images: outcome.images } : {}), isError: outcome.isError };
@@ -2658,6 +2894,8 @@ export class Session {
   }
 
   close(): void {
+    this.isClosed = true;
+    this.crew.close();
     for (const id of this.leased) this.opts.log.releaseLease(id, this.leaseHolder);
     this.leased.clear();
     void this.agentBridge?.close();

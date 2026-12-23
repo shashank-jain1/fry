@@ -68,8 +68,8 @@ export const bashTool: Tool<Args> = {
 };
 
 /** How to start bash: directly, or wrapped by the sandbox. Throws a ToolError when the sandbox cannot start. */
-async function launcher(script: string, cwd: string, sandbox: ShellSandbox | undefined, reach?: string): Promise<{ file: string; args: string[]; env: NodeJS.ProcessEnv }> {
-  const env = { ...process.env, ...SHELL_ENV };
+async function launcher(script: string, cwd: string, sandbox: ShellSandbox | undefined, extra: Record<string, string> | undefined, reach?: string): Promise<{ file: string; args: string[]; env: NodeJS.ProcessEnv }> {
+  const env = { ...process.env, ...SHELL_ENV, ...extra };
   if (!sandbox) {
     const file = onWindows ? gitBash() : "bash";
     if (!file) throw new ToolError(NO_BASH);
@@ -94,7 +94,7 @@ async function runForeground(args: Args, cwd: string, ctx: ToolContext, note: st
   // In the sandbox the file goes in its private temp folder, which has the same path inside.
   const cwdFile = join(sandbox ? sandbox.tmpDir : tmpdir(), `fry-cwd-${randomUUID()}`);
   const script = `exec 2>&1\n${args.command}\n__fry_status=$?\npwd ${onWindows ? "-W" : "-P"} >| ${shellQuote(onWindows ? cwdFile.replaceAll("\\", "/") : cwdFile)} 2>/dev/null\nexit $__fry_status\n`;
-  const launch = await launcher(script, cwd, sandbox);
+  const launch = await launcher(script, cwd, sandbox, state.env);
   let child: ChildProcess;
   try {
     child = spawn(launch.file, launch.args, {
@@ -219,7 +219,7 @@ async function startBackground(command: string, cwd: string, ctx: ToolContext, s
   // The log lives in the session's spill folder, named by call id so it never overwrites another.
   const logPath = state.spill.save("", `job-${ctx.callId}`);
   const reach = sandbox ? join(sandbox.tmpDir, `in-${id}.sock`) : undefined;
-  const launch = await launcher(command, cwd, sandbox, reach);
+  const launch = await launcher(command, cwd, sandbox, ctx.state.env, reach);
   const fd = openSync(logPath, LOG_FLAG);
   let child: ChildProcess;
   try {

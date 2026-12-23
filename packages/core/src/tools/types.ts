@@ -1,3 +1,4 @@
+import type { HelperRequest, HelperRound } from "../helpers/types.js";
 import type { ToolImage } from "../provider.js";
 import type { Delivery, Job, JobStore } from "../schedule/jobs.js";
 import type { ExecBackend } from "../exec/types.js";
@@ -27,6 +28,8 @@ export interface ToolSessionState {
   readonly jobs: Map<string, BackgroundJob>;
   /** Running commands that can go on in the background, by call id: calling one ends its wait, not the command. */
   readonly detachable: Map<string, () => void>;
+  /** Added to the environment of shell commands, such as a helper's own PORT. */
+  env?: Record<string, string>;
   /** The latest todo list. */
   todos: TodoItem[];
   /** Capabilities the session provides to tools that need more than files and a shell. */
@@ -89,7 +92,8 @@ export interface ToolServices {
   holdsSecret?(text: string): boolean;
   /** Questions to the user (Phase 11 §3). Absent when nobody can answer. */
   ask?: import("./ask-user.js").AskService;
-  runSubagent?(request: SubagentRequest, ctx: ToolContext): Promise<SubagentResult>;
+  /** Helpers with a context of their own (Phase 14). A helper has none of its own. */
+  helpers?: HelperService;
 }
 
 export interface SessionSearchQuery {
@@ -115,20 +119,15 @@ export interface SessionSearchResult {
   truncated: boolean;
 }
 
-export interface SubagentRequest {
-  /** "explore", "general" or the name of a custom agent. */
-  agent: string;
-  description: string;
-  prompt: string;
-  fork: boolean;
-}
-
-export interface SubagentResult {
-  childId: string;
-  text: string;
-  incomplete: boolean;
-  steps: number;
-  usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+export interface HelperService {
+  /** Helpers that edit get a copy of the project each, so several may work at once. */
+  ownCopy(agent: string): boolean;
+  /** Whether this helper may change files. */
+  edits(agent: string): boolean;
+  /** Give a helper work. With `wait`, its end comes back; without, or when the user needs the model now, only its id. */
+  run(request: HelperRequest, ctx: ToolContext): Promise<{ id: string; waitingFor?: string; round?: HelperRound }>;
+  send(id: string, text: string): string;
+  stop(id: string): Promise<string>;
 }
 
 export interface BackgroundJob {

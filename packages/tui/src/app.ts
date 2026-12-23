@@ -21,6 +21,11 @@ import {
   splitWords,
   type WorkflowEvent,
   type WorkflowRun,
+  helperCost,
+  helperMark,
+  helperNow,
+  helperTime,
+  helpersCommand,
 } from "@fry/core";
 import { type AgentSpec, agentParts, agentRecipe, type InstallPlan, installPlan, launchable, type MemoryStore, providerRecipe, shellText, workText } from "@fry/core";
 import { spawn } from "node:child_process";
@@ -53,6 +58,7 @@ import { type ThemeInfo, loadThemes, pickTheme } from "./themes.js";
 import { ACTIONS, type AppAction, type KeybindingsConfig, KeyMap, loadKeybindings, resolveKeybindings } from "./keybindings.js";
 import { qrLines } from "./qr.js";
 import { StatusArea, type StatusLineConfig, type StatusLineInput, StatusLineRunner } from "./status-line.js";
+import { HelperPanel, HelpersPanel } from "./helpers.js";
 import { TodoPanel, todoLine } from "./todos.js";
 import { TranscriptBuilder } from "./transcript.js";
 import { WorkflowPanel } from "./workflow.js";
@@ -212,6 +218,10 @@ export class ChatApp {
   private readonly history = new Container();
   private readonly working: WorkingIndicator;
   private readonly todos: TodoPanel;
+  private readonly helpers: HelpersPanel;
+  private onPanelClosed?: () => void;
+  /** When esc last stopped the work, or was pressed with helpers at work. */
+  private lastEsc = 0;
   private readonly workflowPanel: WorkflowPanel;
   private workflow?: { run: WorkflowRun; name: string; off: () => void };
   /** Holds the editor, or the approval panel while a tool call waits for approval. */
@@ -271,6 +281,7 @@ export class ChatApp {
     });
     this.working = new WorkingIndicator(this.theme);
     this.todos = new TodoPanel(this.theme);
+    this.helpers = new HelpersPanel(this.theme);
     this.workflowPanel = new WorkflowPanel(this.theme);
     this.status = new StatusBar(this.theme);
     this.statusRunner = this.initialStatusLine(opts);
@@ -300,7 +311,7 @@ export class ChatApp {
       this.tui.setLayoutRoot(
         new VStack([
           { component: new ScrollView(history, { follow: "end", primary: true, overscroll: "chain", scrollbar: "auto" }), basis: 0, grow: 1, minSize: 1 },
-          { component: new VStack([this.working, this.todos, this.workflowPanel, this.inputSlot, this.statusArea]), basis: "auto", shrink: 1, minSize: 3 },
+          { component: new VStack([this.working, this.todos, this.helpers, this.workflowPanel, this.inputSlot, this.statusArea]), basis: "auto", shrink: 1, minSize: 3 },
         ]),
       );
     } else {
@@ -308,6 +319,7 @@ export class ChatApp {
       this.tui.addChild(this.transcript);
       this.tui.addChild(this.working);
       this.tui.addChild(this.todos);
+      this.tui.addChild(this.helpers);
       this.tui.addChild(this.workflowPanel);
       this.tui.addChild(this.inputSlot);
       this.tui.addChild(this.statusArea);
@@ -503,6 +515,7 @@ export class ChatApp {
     this.approvals = [...(session.pendingApprovals ?? [])];
     this.syncInput();
     this.updateTodos();
+    this.updateHelpers();
     this.banner.update({ model: this.modelText(), session: shortId(session.id) });
     this.unsubscribe = session.subscribe((event) => this.onEvent(event));
     const unsent = session.takeLeftover();
@@ -573,6 +586,13 @@ export class ChatApp {
       case "todo.updated":
         this.updateTodos();
         break;
+      case "helper.changed":
+      case "helper.ended":
+      case "helper.dropped":
+        this.updateHelpers();
+        this.refreshStatus();
+        if (!this.session.busy && !this.workflow) this.rest();
+        break;
       case "model.fallback":
         this.refreshStatus();
         break;
@@ -597,12 +617,16 @@ export class ChatApp {
       case "turn.idle":
         if (!this.workflow) {
           this.working.stop();
-          this.stopTicker();
+          this.rest();
         }
-        // Approvals of a running workflow outlive the chat turn.
-        if (this.approvals.some((r) => !this.isWorkflowApproval(r.callId))) {
-          this.approvals = this.approvals.filter((r) => this.isWorkflowApproval(r.callId));
-          this.syncInput();
+        // Approvals of a running workflow, or of helpers at work, outlive the chat turn.
+        {
+          const open = new Set(this.session.pendingApprovals?.map((r) => r.callId));
+          const left = this.approvals.filter((r) => open.has(r.callId) || this.isWorkflowApproval(r.callId));
+          if (left.length !== this.approvals.length) {
+            this.approvals = left;
+            this.syncInput();
+          }
         }
         this.updateTodos();
         this.refreshStatus();
@@ -654,7 +678,7 @@ export class ChatApp {
   /** The terminal width, and how many transcript lines fit on screen above the live area. */
   private transcriptView(): { width: number; rows: number } {
     const { columns: width, rows } = this.tui.terminal;
-    const below = [this.working, this.todos, this.workflowPanel, this.inputSlot, this.statusArea].reduce((n, c) => n + c.render(width).length, 0);
+    const below = [this.working, this.todos, this.helpers, this.workflowPanel, this.inputSlot, this.statusArea].reduce((n, c) => n + c.render(width).length, 0);
     return { width, rows: Math.max(0, rows - below) };
   }
 
@@ -702,6 +726,80 @@ export class ChatApp {
     });
     // Throttled: the command runs at most every 300 ms however often this is called.
     this.statusRunner?.request();
+  }
+
+  private updateHelpers(): void {
+    this.helpers.update(this.session.helpers);
+  }
+
+  /** The clocks of helpers at work go on after the turn. */
+  private rest(): void {
+    if (this.session.helpersAtWork.length === 0) this.stopTicker();
+    else this.startTicker();
+  }
+
+  // ── helpers ────────────────────────────────────────────────────
+
+  private async helpersCommand(arg: string): Promise<void> {
+    const { session } = this;
+    if (arg || session.helpers.length === 0) {
+      if (/^(open\s+)?t\d+$/i.test(arg)) return this.openHelper(arg.replace(/^open\s+/i, "").toLowerCase());
+      const { level, text } = await helpersCommand(session, arg);
+      this.notice(level, text);
+      return this.updateHelpers();
+    }
+    const items = session.helpers.map((h) => ({ value: h.id, label: `${helperMark(h)} ${h.id} · ${h.description}`, description: [h.agent, helperTime(h), helperCost(h), helperNow(h)].filter(Boolean).join(" · ") }));
+    this.showPicker(items, "Helpers", (id) => this.openHelper(id), { hint: "enter open · esc close · /helpers stop t1, take t1, go t1, drop t1" });
+  }
+
+  /** Follow one helper's conversation, and talk to it, while everything else goes on. */
+  private openHelper(id: string): void {
+    const { session } = this;
+    const view = () => session.helpers.find((h) => h.id === id);
+    if (!view()) return this.notice("warning", `There is no helper ${id}.`);
+    const transcript = new Container();
+    const builder = new TranscriptBuilder(this.theme, transcript, { showThinking: () => this.showThinking });
+    let seen = 0;
+    let child: Session | undefined;
+    let unfollow: (() => void) | undefined;
+    const add = (e: LoggedEvent) => {
+      if (e.seq <= seen) return;
+      seen = e.seq;
+      builder.logged(e);
+    };
+    // It gets another session object each time it goes on, with the same log.
+    const follow = () => {
+      const now = session.helperSession(id);
+      const key = view()?.childId;
+      if (now === child && seen > 0) return;
+      unfollow?.();
+      child = now;
+      unfollow = now?.subscribe((e) => {
+        if (isLogged(e)) add(e);
+        else if (e.type === "assistant.started") builder.assistantStarted();
+        else if (e.type === "assistant.delta") builder.assistantDelta(e.kind, e.text);
+        else if (e.type === "tool.pending") builder.toolPending(e.callId, e.name);
+        else if (e.type === "tool.started") builder.toolStarted(e.call);
+        else if (e.type === "tool.progress") builder.toolProgress(e.callId, e.text);
+        else if (e.type === "agent.tool.progress") builder.agentTool(e.tool);
+        this.tui.requestRender();
+      });
+      if (key) for (const e of this.opts.log.events(key)) add(e);
+    };
+    follow();
+    const changes = session.subscribe((e) => {
+      if (e.type === "helper.changed" && e.helper.id === id) follow();
+    });
+    const panel = new HelperPanel(this.theme, { view, transcript, rows: () => Math.floor((this.tui.terminal.rows || 24) * 0.6) });
+    panel.onSend = (text) => {
+      void helpersCommand(session, text === "/stop" ? `stop ${id}` : `send ${id} ${text}`).then(({ level, text: answer }) => this.notice(level, answer));
+    };
+    panel.onClose = () => this.closePanel();
+    this.showPanel(panel);
+    this.onPanelClosed = () => {
+      changes();
+      unfollow?.();
+    };
   }
 
   private updateTodos(): void {
@@ -907,6 +1005,19 @@ export class ChatApp {
       if (this.approvals.length > 0 || this.inputSlot.children[0] === this.question) return undefined;
       if (this.session.busy || this.session.shellRunning) {
         this.giveBack(this.session.abort());
+        this.lastEsc = Date.now();
+        const left = this.session.helpersAtWork;
+        if (left.length > 0) this.notice("info", `${left.map((h) => h.id).join(", ")} still work${left.length === 1 ? "s" : ""}. Esc again stops ${left.length === 1 ? "it" : "them"}, too.`);
+        return { consume: true };
+      }
+      if (this.session.helpersAtWork.length > 0 && !this.editor.isShowingAutocomplete()) {
+        if (Date.now() - this.lastEsc < 2000) {
+          this.lastEsc = 0;
+          this.notice("info", `Stopped ${this.session.stopHelpers().join(", ")}. What they did is kept: /helpers.`);
+        } else {
+          this.lastEsc = Date.now();
+          this.notice("info", `Esc again stops the helpers at work (${this.session.helpersAtWork.map((h) => h.id).join(", ")}).`);
+        }
         return { consume: true };
       }
       if (this.workflow) {
@@ -924,7 +1035,8 @@ export class ChatApp {
         this.stop();
       } else {
         this.lastCtrlC = Date.now();
-        this.notice("info", "Press ctrl+c again to quit.");
+        const left = this.session.helpersAtWork.length;
+        this.notice("info", `Press ctrl+c again to quit.${left > 0 ? ` ${left === 1 ? "One helper still works" : `${left} helpers still work`}; next time, /helpers go … goes on with what they have.` : ""}`);
       }
       return { consume: true };
     }
@@ -955,6 +1067,7 @@ export class ChatApp {
         ["app.sessions", () => this.pickSession()],
         ["app.toggleThinking", () => this.toggleThinking()],
         ["app.todos", () => this.showTodos()],
+        ["app.helpers", () => void this.helpersCommand("")],
       ];
       for (const [action, fn] of run) {
         if (!keys.matches(data, action)) continue;
@@ -1193,6 +1306,8 @@ export class ChatApp {
       case "delegate":
       case "goal":
         return this.delegateCommand(name, arg);
+      case "helpers":
+        return void this.helpersCommand(arg);
       case "agents":
         return this.agentsHub();
       case "memory":
@@ -1767,12 +1882,16 @@ export class ChatApp {
 
   /** Open a picker or prompt in place of the input box. */
   private showPanel(panel: Component): void {
+    this.onPanelClosed?.();
+    this.onPanelClosed = undefined;
     this.panel = panel;
     this.syncInput();
   }
 
   private closePanel(): void {
     this.panel = undefined;
+    this.onPanelClosed?.();
+    this.onPanelClosed = undefined;
     // Closing the /theme picker any way but enter puts the previous theme back.
     if (this.themePreview) {
       const before = this.themePreview;

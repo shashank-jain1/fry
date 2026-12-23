@@ -1,4 +1,4 @@
-import { type EventOf, type LoggedEvent, returnedLine, type ToolCallPart } from "@fry/core";
+import { type EventOf, helperEndLine, isNewsLine, type LoggedEvent, returnedLine, type ToolCallPart } from "@fry/core";
 import { type Component, Container } from "@earendil-works/pi-tui";
 import { AssistantMessageView, hookFeedback, ModeNoticeView, NoticeView, ShellView, TurnFooterView, turnSummary, UserMessageView, WorkLineView } from "./components.js";
 import { modelLabel, prettyModel } from "./format.js";
@@ -75,9 +75,20 @@ export class TranscriptBuilder {
       case "user.message": {
         const feedback = hookFeedback(event.text);
         if (feedback) this.add(new NoticeView(t, "info", `${feedback.event} hook: ${feedback.text}`));
-        else this.add(new UserMessageView(t, event.text));
+        // Fry's own words, after the lines that say what ended.
+        else if (!isNewsLine(event.text)) this.add(new UserMessageView(t, event.text));
         break;
       }
+      case "helper.ended": {
+        // One that was waited for has its card.
+        if (event.waited) break;
+        const { tone, text } = helperEndLine(event);
+        this.add(new WorkLineView(t, tone, text));
+        break;
+      }
+      case "helper.note":
+        this.add(new WorkLineView(t, "warn", `◐ ${event.text}`));
+        break;
       case "workflow.result": {
         const level = event.status === "done" ? "success" : event.status === "stopped" ? "warning" : "error";
         const cost = event.cost > 0 ? ` · $${event.cost.toFixed(4)}` : "";

@@ -1,4 +1,5 @@
 import type { LoggedEvent } from "./events.js";
+import { renderHelperEnd } from "./helpers/text.js";
 import { renderInstructions } from "./instructions.js";
 import { addUsage, type ConversationMessage, promptTokens, type Usage, ZERO_USAGE } from "./provider.js";
 
@@ -36,6 +37,21 @@ export function projectConversation(events: readonly LoggedEvent[], cwd = ""): C
       case "job.finished":
         notes.push(renderJob(event.jobId, event.command, event.exitCode, event.tail));
         break;
+      case "helper.ended":
+        if (!event.waited) notes.push(renderHelperEnd(event.id, event.agent, event.end));
+        break;
+      case "helper.note":
+        notes.push(`<helper-note id="${event.id}">\n${event.text}\n</helper-note>`);
+        break;
+      case "news.given": {
+        if (notes.length === 0) break;
+        const text = notes.join("\n\n");
+        notes = [];
+        const last = out.at(-1);
+        if (last?.role === "user") last.text = `${last.text}\n\n${text}`;
+        else out.push({ role: "user", text });
+        break;
+      }
       case "user.shell":
         notes.push(renderShell(event.command, event.output, event.exitCode));
         break;
@@ -73,6 +89,14 @@ export function projectConversation(events: readonly LoggedEvent[], cwd = ""): C
     }
   }
   return out;
+}
+
+/** What jobs and helpers reported that the model has not been given yet. */
+export function unsaidNews(events: readonly LoggedEvent[]): string {
+  const from = events.findLastIndex((e) => e.type === "user.message" || e.type === "news.given");
+  const news = events.slice(from + 1).filter((e) => e.type === "job.finished" || e.type === "helper.ended" || e.type === "helper.note");
+  const [message] = news.length > 0 ? projectConversation([...news, { ...news[0]!, type: "news.given" }]) : [];
+  return message?.role === "user" ? message.text : "";
 }
 
 /** A message that arrives in the middle of a turn: without the note, models tend to drop what they were doing. */
@@ -117,6 +141,7 @@ export function sessionStats(events: readonly LoggedEvent[]): SessionStats {
     if (event.type === "aside.answered") total = addUsage(total, event.usage);
     if (event.type === "permission.reviewed" && event.usage) total = addUsage(total, event.usage);
     if (event.type === "tool.result" && event.name === "task" && isUsage(event.details?.usage)) total = addUsage(total, event.details.usage);
+    if (event.type === "helper.ended" && !event.waited) total = addUsage(total, event.usage);
     if (event.type === "agent.tool" && isUsage(event.usage)) total = addUsage(total, event.usage);
     if (event.type === "assistant.message") {
       total = addUsage(total, event.usage);

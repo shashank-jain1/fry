@@ -31,6 +31,8 @@ import {
   type ToolCallPart,
   workText,
   editedPaths,
+  helperEndLine,
+  helpersCommand,
 } from "@fry/core";
 import { pauseWork } from "@fry/tui";
 import type { WorkerHost, WorkerSession } from "../worker.js";
@@ -184,7 +186,8 @@ const RUN_NOTE = "This session is an unattended run (a scheduled job or a webhoo
 const HELP = [
   "Fry in chat:",
   "/new — start a fresh session",
-  "/stop — interrupt the current reply",
+  "/stop — interrupt the current reply; again stops helpers, too",
+  "/helpers — helpers I started: send, stop, show, take, drop",
   "/now <message> — read it at once, even while a command runs",
   "/next <message> — read it after the current work",
   "/btw <question> — ask on the side while I work",
@@ -342,6 +345,7 @@ export class Gateway {
         ...(chat.record.model ?? this.opts.defaultModel ? { model: chat.record.model ?? this.opts.defaultModel } : {}),
         mode: chat.record.mode,
         questions: true,
+        helpers: true,
         ...(chat.record.sessionId ? { resumeId: chat.record.sessionId } : {}),
         systemPromptAppend: PLATFORM_NOTE(chat.adapter.platform === "telegram" ? "Telegram" : chat.adapter.platform),
         // The memory files are the owner's: other people's chats neither see nor change them.
@@ -422,6 +426,9 @@ export class Gateway {
 
   private onEvent(chat: Chat, e: SessionEvent): void {
     switch (e.type) {
+      case "helper.ended":
+        if (!e.waited) void chat.adapter.send(chat.chatId, helperEndLine(e).text).catch(() => {});
+        break;
       case "user.message":
         chat.turn = { started: this.now(), lines: [], tools: 0, lastEdit: 0, reply: "", cost: 0 };
         this.startTyping(chat);
@@ -676,7 +683,10 @@ export class Gateway {
         this.saveRecord(chat);
         return say("Started fresh. What next?");
       case "stop":
-        if (!chat.open?.session.busy) return say("Nothing is running.");
+        if (!chat.open?.session.busy) {
+          const ids = chat.open?.session.stopHelpers() ?? [];
+          return say(ids.length > 0 ? `Stopped ${ids.join(", ")}. What they did is kept: /helpers.` : "Nothing is running.");
+        }
         {
           const unread = chat.open.session.abort();
           return unread.length > 0 ? say(`I had not read ${unread.length === 1 ? "this message" : "these messages"} yet, so ${unread.length === 1 ? "it was" : "they were"} dropped:\n\n${unread.map(verbatim).join("\n")}`) : true;
@@ -703,6 +713,10 @@ export class Gateway {
         const session = await this.session(chat);
         void session.prompt(arg, { when: "next" }).catch((error) => void say(`⚠ ${errorText(error)}`));
         return true;
+      }
+      case "helpers": {
+        const session = await this.session(chat);
+        return say((await helpersCommand(session, arg)).text);
       }
       case "receipt": {
         const session = await this.session(chat);

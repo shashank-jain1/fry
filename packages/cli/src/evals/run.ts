@@ -163,7 +163,8 @@ export function parseFry(stdout: string): ParsedRun {
     // Everything a session is billed for, as sessionStats() counts it.
     const task = e.type === "tool.result" && e.name === "task" ? (e.details as { usage?: unknown } | undefined)?.usage : undefined;
     const usage = (isUsage(task) ? task : e.usage) as Record<string, unknown> | undefined;
-    if ((SPENDS.has(String(e.type)) || isUsage(task)) && usage) {
+    const helper = e.type === "helper.ended" && e.waited !== true;
+    if ((SPENDS.has(String(e.type)) || helper || isUsage(task)) && usage) {
       tokens.input += num(usage.input);
       tokens.output += num(usage.output);
       tokens.cacheRead += num(usage.cacheRead);

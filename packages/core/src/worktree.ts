@@ -41,18 +41,22 @@ export class GitError extends Error {
 }
 
 /** Git without pagers, prompts or colour, and with output in English for matching. */
-const GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat", PAGER: "cat", LC_ALL: "C", GIT_EDITOR: "true", GIT_MERGE_AUTOEDIT: "no" };
+export const GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat", PAGER: "cat", LC_ALL: "C", GIT_EDITOR: "true", GIT_MERGE_AUTOEDIT: "no" };
 
 /** Run git with an argument list; resolves with stdout, rejects with a GitError carrying stderr. */
-export function git(cwd: string, args: string[]): Promise<string> {
+export function git(cwd: string, args: string[], opts: { env?: Record<string, string>; input?: string } = {}): Promise<string> {
   return new Promise((resolve, reject) => {
     // A repository's own config must not run programs through Fry (core.fsmonitor runs on status).
-    execFile("git", ["-c", "core.fsmonitor=false", ...args], { cwd, env: { ...process.env, ...GIT_ENV }, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile("git", ["-c", "core.fsmonitor=false", ...args], { cwd, env: { ...process.env, ...GIT_ENV, ...opts.env }, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         const text = [stdout, stderr].filter((t) => t?.trim()).join("\n").trim() || error.message;
         reject(new GitError(`git ${args[0]} failed: ${text.split("\n").slice(-3).join(" ")}`, text));
       } else resolve(stdout);
     });
+    if (opts.input !== undefined) {
+      child.stdin?.on("error", () => undefined); // git may exit without reading
+      child.stdin?.end(opts.input);
+    }
   });
 }
 
@@ -66,7 +70,7 @@ async function tryGit(cwd: string, args: string[]): Promise<{ ok: boolean; out: 
 
 /** One mutation at a time per repository: git takes locks on refs and worktree metadata. */
 const locks = new Map<string, Promise<unknown>>();
-function serial<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+export function serial<T>(repo: string, fn: () => Promise<T>): Promise<T> {
   const prev = locks.get(repo) ?? Promise.resolve();
   const next = prev.then(fn, fn);
   locks.set(repo, next.catch(() => undefined));
@@ -224,15 +228,17 @@ export async function undoMerge(wt: Worktree, merge: MergeResult): Promise<boole
  * Remove the worktree's folder. The branch is deleted only when asked (after a merge);
  * a failed task's branch is kept for the user to look at.
  */
-export async function removeWorktree(wt: Worktree, opts: { deleteBranch?: boolean } = {}): Promise<void> {
-  await serial(wt.repo, async () => {
+export async function removeWorktree(wt: Worktree, opts: { deleteBranch?: boolean } = {}, locked = false): Promise<void> {
+  const remove = async () => {
     if (existsSync(wt.path)) {
       const r = await tryGit(wt.repo, ["worktree", "remove", "--force", wt.path]);
       if (!r.ok) rmSync(wt.path, { recursive: true, force: true });
     }
     await tryGit(wt.repo, ["worktree", "prune"]);
     if (opts.deleteBranch) await tryGit(wt.repo, ["branch", "-D", wt.branch]);
-  });
+  };
+  // Within `serial` already, waiting for it would never end.
+  await (locked ? remove() : serial(wt.repo, remove));
 }
 
 /** Task branches Fry kept (`fry/*`), for `fry delegate --clean` and reports. */

@@ -8,6 +8,7 @@ import {
   skillCommandText,
   splitWords,
   workText,
+  helpersCommand,
 } from "@fry/core";
 import { COMMANDS, CONTEXT_COMMANDS, formatCost, formatPercent, formatTokens, INIT_PROMPT, pauseWork, runContextCommand, Theme, withAttachments } from "@fry/tui";
 import type { GuiHost } from "./host.js";
@@ -87,6 +88,11 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Com
       return { level: "info", text: usageText(live) };
     case "receipt":
       return { level: "info", text: session.receipt() };
+    case "helpers": {
+      const out = await helpersCommand(session, arg);
+      live.scheduleState();
+      return out;
+    }
     case "project":
       return session.projectCommands(arg);
     case "mode": {

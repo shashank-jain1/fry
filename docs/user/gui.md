@@ -49,7 +49,7 @@ The server's details (its port and the key) are in `serve.json` in Fry's data fo
 
 - **Left: sessions.** Recent sessions grouped by folder. **New session** asks for a folder. The board and the workflows are at the bottom.
 - **Middle: the conversation.** Replies stream with Markdown, tables and code blocks with a copy button. Tool calls are cards: commands with their output, edits as diffs. Click a card to open or close it.
-- **Right: the side panel.** The todo list, subagents, a running workflow and facts about the session. The button at the top right of the conversation shows or hides it.
+- **Right: the side panel.** The todo list, helpers (with buttons to message, stop or bring in their work), a running workflow and facts about the session. The button at the top right of the conversation shows or hides it.
 - **Bottom: the status bar.** Mode, model, effort, how full the context is, cache use, cost and the sandbox. Click the mode or the model to change them.
 
 On a narrow window or a phone, the session list and the side panel become drawers: the menu button at the top left opens the list, and the button at the top right opens the side panel. Tapping the conversation closes them.

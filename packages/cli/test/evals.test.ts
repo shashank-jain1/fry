@@ -39,11 +39,15 @@ describe("runner output", () => {
       { type: "agent.tool", callId: "a1" },
       { type: "agent.tool", callId: "a1" },
       { type: "assistant.message", usage: { input: 10, output: 2, cacheRead: 150, cacheWrite: 10, cost: 0.002 } },
+      // One that was waited for is counted with the call that started it.
+      { type: "helper.ended", waited: true, usage: { input: 9, output: 9, cacheRead: 9, cacheWrite: 9, cost: 9 } },
+      { type: "helper.ended", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0.004 } },
     ]
       .map((e) => JSON.stringify(e))
       .join("\n");
     const p = parseFry(`${out}\nnot json\n`);
-    expect(p).toEqual({ tokens: { input: 140, output: 27, cacheRead: 200, cacheWrite: 10 }, cost: 0.013, steps: 2, toolCalls: 2 });
+    expect(p).toMatchObject({ cost: expect.closeTo(0.017, 9) });
+    expect({ ...p, cost: 0 }).toEqual({ tokens: { input: 141, output: 28, cacheRead: 200, cacheWrite: 10 }, cost: 0, steps: 2, toolCalls: 2 });
   });
 
   it("reads Claude Code's stream-json result line", () => {

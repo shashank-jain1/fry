@@ -1539,6 +1539,12 @@ pre.plain {
   text-overflow: ellipsis;
 }
 
+.tree .acts {
+  grid-column: 2 / -1;
+  display: flex;
+  gap: 6px;
+}
+
 .facts {
   display: grid;
   grid-template-columns: auto 1fr;

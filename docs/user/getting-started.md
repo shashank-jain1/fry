@@ -117,6 +117,7 @@ Useful commands inside a session (`/help` lists all):
 | `/next <text>` or **Alt+N** | Fry reads it after the current work |
 | `/now <text>` | Fry reads it at once. A running command goes on in the background |
 | **↑** in an empty box | The last waiting message comes back for editing |
+| `/helpers` | Helpers Fry started: open one, message it, stop it. [More](models-and-agents.md#helpers) |
 | `/btw <question>` | An answer on the side. The work goes on and does not see it |
 | `/status` | What Fry is doing right now. Asks no model, costs nothing |
 | `/pause` | Fry finishes the current step, then waits. `/pause` again, or any message, goes on |

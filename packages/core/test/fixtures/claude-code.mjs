@@ -143,7 +143,9 @@ async function turn(prompt) {
     const server = JSON.parse(readFileSync(process.argv[at + 1], "utf8")).mcpServers.fry;
     const rpc = async (method, params) => {
       const res = await fetch(server.url, { method: "POST", headers: { ...server.headers, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: ++n, method, params }) });
-      return (await res.json()).result;
+      const text = await res.text();
+      // A tool call is answered with an event stream, everything else with plain JSON.
+      return JSON.parse(/^data: (.*)$/m.exec(text)?.[1] ?? text).result;
     };
     await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
     const listed = await rpc("tools/list", {});

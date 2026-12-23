@@ -106,6 +106,29 @@ describe("transcript model", () => {
     ]);
   });
 
+  it("lists helpers from the session, or from the log when it is only watched", () => {
+    const model = new TranscriptModel();
+    const at = { sessionId: "s", ts: 1000 };
+    const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0.02 };
+    const start = { agent: "general", prompt: "p", fork: false, wait: false };
+    const events: Record<string, unknown>[] = [
+      { type: "helper.started", id: "t1", description: "do a", ...start },
+      { type: "helper.started", id: "t2", description: "do b", ...start },
+      { type: "helper.working", id: "t1", childId: "ses_1", model: "m" },
+      { type: "helper.ended", id: "t1", agent: "general", description: "do a", usage, ts: 13_000, end: { status: "failed", report: "", changes: [{ path: "a", status: "modified", added: 1, removed: 0 }], kept: { branch: "fry/x/t1", base: "b" } } },
+      { type: "user.message", text: "[Helper t1 finished. What came back is above.]" },
+      { type: "user.message", text: "[Helper t1 finished, I think.]" },
+    ];
+    events.forEach((e, i) => model.applyLogged({ ...at, seq: i + 1, ...e } as unknown as LoggedEvent));
+    expect(model.items.map((i) => ("text" in i ? i.text : ""))).toEqual(["t1 (do a) failed · 1 file not brought in", "[Helper t1 finished, I think.]"]);
+    expect(model.subagents()).toMatchObject([
+      { id: "t1", status: "error", childId: "ses_1", can: ["take", "send", "drop"], progress: "1 file not brought in · 12.0s · $0.02" },
+      { id: "t2", status: "waiting", can: ["send", "stop"] },
+    ]);
+    const live = { id: "t3", agent: "explore", description: "look", status: "running" as const, startedAt: 0, cost: 0, now: "grep x" };
+    expect(model.subagents([live])).toMatchObject([{ id: "t3", status: "running", progress: "grep x", can: ["send", "stop"] }]);
+  });
+
   const cleanup: (() => void)[] = [];
   afterEach(() => {
     for (const c of cleanup.splice(0)) c();

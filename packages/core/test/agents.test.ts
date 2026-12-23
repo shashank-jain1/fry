@@ -1071,6 +1071,12 @@ describe("Fry's tools for an agent", () => {
       expect(list.result.tools).toEqual([{ name: "t", description: "d", inputSchema: { type: "object", properties: {} } }]);
       const call = (await (await post({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "t", arguments: { a: 1 }, _meta: { "claudecode/toolUseId": "tu9" } } })).json()) as { result: unknown };
       expect(call.result).toEqual({ content: [{ type: "text", text: 'ok {"a":1} tu9' }], isError: false });
+      // A client that takes a stream hears something at once, and again while the tool runs.
+      const stream = await post({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "t", arguments: {} } }, { accept: "application/json, text/event-stream" });
+      expect(stream.headers.get("content-type")).toBe("text/event-stream");
+      const text = await stream.text();
+      expect(text).toMatch(/^: working\n\n/);
+      expect(JSON.parse(/^data: (.*)$/m.exec(text)![1]!)).toMatchObject({ id: 5, result: { content: [{ text: "ok {} undefined" }] } });
       const missing = (await (await post({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "rm" } })).json()) as { error: { message: string } };
       expect(missing.error.message).toMatch(/no tool called rm/);
     } finally {

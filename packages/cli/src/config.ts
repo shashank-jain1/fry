@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import type { NotifyConfig } from "./notify.js";
 import type { GatewayConfig } from "./gateway/core.js";
-import type { BudgetLimits, ContextSettings, Effort, ExecConfig, FallbackChains, PermissionMode, PermissionRules, QualitySettings, RoleTable, SandboxConfig } from "@fry/core";
+import type { BudgetLimits, ContextSettings, Effort, ExecConfig, FallbackChains, HelperSettings, PermissionMode, PermissionRules, QualitySettings, RoleTable, SandboxConfig } from "@fry/core";
 import type { CustomProviderConfig } from "@fry/providers";
 import type { LiveConfig } from "@fry/live";
 import type { AssistantConfig } from "./assistant/assistant.js";
@@ -67,6 +67,8 @@ export interface FryConfig {
   updates?: { check?: boolean };
   /** Hey Fry, the voice assistant (Phase 10 §10). User config only. */
   assistant?: AssistantConfig;
+  /** Helpers that work at the same time, each in its own copy of the project (Phase 14). User config only. */
+  helpers?: HelperSettings;
   /** Fry Live: default apps, more blackout rules, the action limit (Phase 8). User config only. */
   live?: LiveConfig;
 }

@@ -498,6 +498,24 @@ export class ChatView {
     if (!this.connected) this.status.append(h("span", { class: "stat warn", text: "reconnecting…" }));
   }
 
+  private helperButton(id: string, what: "stop" | "take" | "go" | "drop" | "send"): HTMLElement {
+    const [text, title] = {
+      send: ["Message", "Tell it something"],
+      stop: ["Stop", "Stop it; what it did is kept"],
+      take: ["Bring in", "Bring its work into your folder as it is"],
+      go: ["Go on", "Go on where it was"],
+      drop: ["Drop", "Forget it, and what it kept"],
+    }[what] as [string, string];
+    const button = h("button", { type: "button", class: "small", title, text });
+    button.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (what !== "send") return void this.command(`/helpers ${what} ${id}`).catch((error: Error) => toast("warning", error.message));
+      this.input.value = `/helpers send ${id} `;
+      this.input.focus();
+    });
+    return button;
+  }
+
   private renderSide(): void {
     clear(this.side);
     const s = this.state;
@@ -516,22 +534,23 @@ export class ChatView {
         ),
       );
     }
-    const subs = this.model.subagents();
+    const subs = this.model.subagents(s?.writable ? s.helpers : undefined);
     if (subs.length > 0) {
       this.side.append(
         section(
-          "Subagents",
+          "Helpers",
           h(
             "ul",
             { class: "tree" },
             subs.map((a) => {
-              const li = h("li", { class: a.status }, h("span", { class: `dot ${a.status === "done" ? "done" : a.status === "error" ? "error" : "running"}` }), h("span", { class: "agent", text: a.agent }), h("span", { class: "desc", text: a.description }));
+              const li = h("li", { class: a.status }, h("span", { class: `dot ${a.status}` }), h("span", { class: "agent", text: a.agent }), h("span", { class: "desc", text: a.description }));
               if (a.childId) {
                 li.classList.add("clickable");
                 li.title = "Open its session";
                 li.addEventListener("click", () => this.host.openSession(a.childId!, { readOnly: true }));
               }
-              if (a.status === "running" && a.progress) li.append(h("div", { class: "progress", text: a.progress }));
+              if (a.progress && (a.id || a.status === "running")) li.append(h("div", { class: "progress", title: a.progress, text: a.progress }));
+              if (s?.writable && a.can?.length) li.append(h("div", { class: "acts" }, a.can.map((what) => this.helperButton(a.id!, what))));
               return li;
             }),
           ),

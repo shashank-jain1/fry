@@ -88,6 +88,29 @@ With `--model agent/claude` (or picking it in `/model`), the agent becomes the m
 - **Whose sign-in:** Fry starts your unchanged `claude` command and never sees its credentials. Anthropic does not let products route other people's plan logins through themselves, so if you offer Fry to others, have them read [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance) or use an API key.
 - **Limits:** an agent runs with your rights. Fry checks what it asks for, but an agent whose own settings allow edits can change files without asking. Fry tells you when that happens, and `/rewind` undoes it. Plan mode switches the agent to its own read-only mode where it has one. The guardian cannot be an agent.
 
+## Helpers
+
+Fry can hand a part of the work to a helper: `explore` only reads, `general` may edit, and [your own agents](extending.md) work the same way. By default Fry waits for each one.
+
+With `/helpers on`, or `"helpers": { "background": true }` in the config, Fry goes on while they work:
+
+- **Each helper that edits works in its own copy** of the project, with your uncommitted changes in it. Your folder changes only when its work comes in, as plain uncommitted changes: your branch, your commits and what you staged stay as they are. `/undo` takes it back.
+- **Its work comes in only when the checks pass** (your `checks`, or the project's type check and tests), run on your folder's state with the change in it. If a check fails that passed before, the work stays out, on a branch named `fry/…`. If nothing could be proven, Fry asks you. In `ask` mode it always asks, once, with the whole change.
+- **Both changed the same lines?** Nothing is written over. The helper's copy shows both versions, and Fry sends it back to settle them, or tells you.
+- **You see them** above the input box. `/helpers` opens one: its conversation, live, and what you type goes to it.
+- **Esc** stops Fry, not the helpers. Esc again stops them, too. What they did is kept.
+- **Closed Fry while they worked?** Next time it lists them: `/helpers go t1` goes on, `/helpers drop t1` forgets it.
+
+| Command | |
+|---|---|
+| `/helpers` | List them, open one |
+| `/helpers send t1 <message>` | Tell it something |
+| `/helpers stop t1`, `stop all` | Stop |
+| `/helpers show t1` | What came back, and what Fry saw |
+| `/helpers take t1` | Bring its work in as it is |
+
+It needs a git project with at least one commit. Elsewhere, and with commands in Docker or over SSH, helpers that edit share your folder and work one at a time. Installed `node_modules` are shared with the copy (not on Windows); other packages may have to be installed there.
+
 ## Manager mode
 
 ```bash

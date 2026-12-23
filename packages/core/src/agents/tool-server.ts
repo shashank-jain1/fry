@@ -6,7 +6,9 @@
  * Fry's own model calls it.
  *
  * Only what MCP needs for tools is spoken: initialize, ping, tools/list and tools/call, each
- * answered with plain JSON (the transport allows that in place of an event stream).
+ * answered with plain JSON (the transport allows that in place of an event stream). Only a tool call
+ * is answered with a stream: Claude Code gives a request up after 60 seconds without a first byte,
+ * and a test run or an approval may take longer.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -45,6 +47,8 @@ export interface ToolServer {
 /** The name the server goes by; Claude Code then calls its tools `mcp__fry__<tool>`. */
 export const TOOL_SERVER_NAME = "fry";
 const MAX_BODY = 4 * 1024 * 1024;
+/** A sign of life this often while a tool runs. */
+const ALIVE_MS = 10_000;
 
 type Json = Record<string, unknown>;
 type RpcId = string | number | null;
@@ -79,7 +83,7 @@ function inputSchema(parameters: Record<string, unknown>): Record<string, unknow
   return parameters.type === "object" ? parameters : { type: "object", properties: {}, ...parameters };
 }
 
-export async function startToolServer(handlers: ToolServerHandlers): Promise<ToolServer> {
+export async function startToolServer(handlers: ToolServerHandlers, opts: { aliveMs?: number } = {}): Promise<ToolServer> {
   const token = randomBytes(32).toString("hex");
 
   const handle = async (message: Json): Promise<Json | undefined> => {
@@ -148,7 +152,19 @@ export async function startToolServer(handlers: ToolServerHandlers): Promise<Too
         const out = (await Promise.all(parsed.map((m) => handle((m ?? {}) as Json)))).filter((m): m is Json => m !== undefined);
         return out.length ? respond(res, 200, out) : respond(res, 202);
       }
-      const out = await handle((parsed ?? {}) as Json);
+      const message = (parsed ?? {}) as Json;
+      if (message.method === "tools/call" && message.id !== undefined && String(req.headers.accept ?? "").includes("text/event-stream")) {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.write(": working\n\n");
+        const alive = setInterval(() => res.write(": working\n\n"), opts.aliveMs ?? ALIVE_MS);
+        try {
+          res.end(`event: message\ndata: ${JSON.stringify(await handle(message))}\n\n`);
+        } finally {
+          clearInterval(alive);
+        }
+        return;
+      }
+      const out = await handle(message);
       return out ? respond(res, 200, out) : respond(res, 202);
     })().catch(() => {
       if (!res.headersSent) respond(res, 500);

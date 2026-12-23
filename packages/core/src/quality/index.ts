@@ -1,5 +1,5 @@
 export * from "./checks.js";
-export { REVIEWER_PROMPT, type ReturnReason, WorkKeeper, type KeeperHost } from "./keeper.js";
+export { localCommand, REVIEWER_PROMPT, type ReturnReason, WorkKeeper, type KeeperHost } from "./keeper.js";
 export { HABITS } from "./habits.js";
 export * from "./problems.js";
 export * from "./profile.js";

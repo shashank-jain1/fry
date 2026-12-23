@@ -48,6 +48,7 @@ export const COMMANDS = [
   { name: "extensions", description: "Skills, commands, agents, hooks and MCP servers that were loaded" },
   { name: "workflow", description: "Run a workflow: /workflow <name> key=value …, or list them", argumentHint: "<name> [key=value …]" },
   { name: "delegate", description: "Hand a goal to agents in git worktrees; verify, then merge what passes", argumentHint: "<goal> [--agents a,b] [--check cmd]" },
+  { name: "helpers", description: "Helpers Fry started: open, message or stop one; /helpers on lets Fry go on while they work", argumentHint: "[send|stop|show|take|go|drop t1 | on | off]" },
   { name: "goal", description: "Keep working until a goal is met: /goal <condition> [--check cmd] [--max n]", argumentHint: "<condition>" },
   { name: "agents", description: "Set up coding agents: install, sign in, choose one as the model" },
   { name: "memory", description: "What Fry remembers; /memory edit [user|memory|project|soul] opens a file" },

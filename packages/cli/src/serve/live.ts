@@ -14,6 +14,8 @@ import {
   type Session,
   type SessionEvent,
   type SkillInfo,
+  helperNow,
+  type HelperView,
 } from "@fry/core";
 import { typedText, type WorkflowLauncher } from "@fry/tui";
 import type { DelegateLauncher } from "../delegate.js";
@@ -55,6 +57,8 @@ export interface SessionState {
   assumptions?: readonly Assumption[];
   approvals: readonly PermissionRequest[];
   todos: readonly { content: string; status: string; activeForm?: string }[];
+  /** Helpers of this session, those at work and those that ended (Phase 14). */
+  helpers?: readonly (HelperView & { now: string })[];
   mode: string;
   model: string;
   modelName: string;
@@ -293,6 +297,7 @@ export class LiveSession implements Attachable {
       assumptions: s.assumptions,
       approvals: s.pendingApprovals,
       todos: s.todos,
+      ...(s.helpers.length > 0 ? { helpers: s.helpers.map((h) => ({ ...h, now: helperNow(h) })) } : {}),
       mode: s.mode,
       model: modelRef(s.model),
       modelName: s.model.name,

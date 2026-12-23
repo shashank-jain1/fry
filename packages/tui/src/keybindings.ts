@@ -32,6 +32,7 @@ export const ACTIONS = {
   "app.scrollTop": { description: "scroll to the top", defaults: ["ctrl+home"], pi: "tui.altScreen.top", fullscreenOnly: true },
   "app.scrollBottom": { description: "scroll to the bottom and follow new output", defaults: ["ctrl+end"], pi: "tui.altScreen.bottom", fullscreenOnly: true },
   "app.toggleThinking": { description: "show or hide the model's thinking (/thinking)", defaults: [] },
+  "app.helpers": { description: "show the helpers at work (/helpers)", defaults: [] },
   "app.todos": { description: "show the task list (/todos)", defaults: [] },
 } as const satisfies Record<string, ActionInfo>;
 

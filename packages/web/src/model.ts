@@ -1,4 +1,4 @@
-import type { AgentToolState, Assumption, LoggedEvent, PermissionRequest, QuestionRequest, TransientEvent, TurnProof } from "@fry/core";
+import type { AgentToolState, Assumption, HelperView, LoggedEvent, PermissionRequest, QuestionRequest, TransientEvent, TurnProof } from "@fry/core";
 
 /**
  * The transcript as the browser draws it (Phase 7 §5.2), built from the same events the TUI
@@ -29,6 +29,7 @@ export interface SessionState {
   assumptions?: readonly Assumption[];
   approvals: readonly PermissionRequest[];
   todos: readonly Todo[];
+  helpers?: readonly HelperItem[];
   mode: string;
   model: string;
   modelName: string;
@@ -115,11 +116,18 @@ function proofDetail(proof: TurnProof): string {
 }
 
 /** The subagents this session started, for the right-hand panel. */
+/** A helper of the session; `now`: what it does, in the server's words. */
+export type HelperItem = HelperView & { now?: string };
+
 export interface SubagentNode {
   callId: string;
+  /** Its name for /helpers, when it is one of Phase 14's. */
+  id?: string;
+  /** Buttons that make sense now. */
+  can?: ("stop" | "take" | "go" | "drop" | "send")[];
   agent: string;
   description: string;
-  status: "running" | "done" | "error";
+  status: "running" | "waiting" | "done" | "error";
   childId?: string;
   progress?: string;
 }
@@ -131,6 +139,8 @@ function str(v: unknown): string {
 export class TranscriptModel {
   readonly items: Item[] = [];
   private readonly byKey = new Map<string, Item>();
+  /** Helpers as the log tells of them, for sessions that are only watched. */
+  private readonly helpers = new Map<string, HelperItem>();
   /** Keys of items changed since the last `takeChanges`; "*" means redraw everything. */
   private changed = new Set<string>();
   private streamingKey: string | undefined;
@@ -208,6 +218,8 @@ export class TranscriptModel {
     this.lastSeq = e.seq;
     switch (e.type) {
       case "user.message":
+        // Fry's own words, after the lines that say what ended.
+        if (/^\[(Helpers? t\d+.* finished\. What came back is above\.|Something you started has news\. It is above\.)\]$/.test(e.text)) break;
         this.add({ kind: "user", key: `u:${e.seq}`, text: e.text, ts: e.ts, seq: e.seq });
         break;
       case "assistant.message": {
@@ -290,6 +302,31 @@ export class TranscriptModel {
         break;
       case "workflow.result":
         this.add({ kind: "workflow", key: `wf:${e.runId}`, runId: e.runId, name: e.name, status: e.status, output: e.output, cost: e.cost, ...(e.error ? { error: e.error } : {}) });
+        break;
+      case "helper.started":
+        this.helpers.set(e.id, { id: e.id, agent: e.agent, description: e.description, status: "waiting", startedAt: e.ts, cost: 0 });
+        break;
+      case "helper.working": {
+        const h = this.helpers.get(e.id);
+        if (h) this.helpers.set(e.id, { ...h, status: "running", childId: e.childId, model: e.model });
+        break;
+      }
+      case "helper.ended": {
+        const h = this.helpers.get(e.id);
+        if (h) this.helpers.set(e.id, { ...h, status: e.end.status, endedAt: e.ts, cost: e.usage.cost, end: e.end });
+        if (e.waited) break;
+        const files = e.end.changes?.length ?? 0;
+        const said = { done: "is done", partly: "did a part", failed: "failed", stopped: "was stopped" }[e.end.status];
+        const work = files === 0 ? "" : ` · ${files} file${files === 1 ? "" : "s"} ${e.end.inFolder ? "brought in" : "not brought in"}`;
+        this.add({ kind: "marker", key: `he:${e.seq}`, text: `${e.id} (${e.description}) ${said}${work}${e.end.why ? ` · ${e.end.why.split("\n")[0]}` : ""}` });
+        break;
+      }
+      case "helper.note":
+        this.add({ kind: "marker", key: `hn:${e.seq}`, text: e.text });
+        break;
+      case "helper.dropped":
+      case "helper.moved":
+        this.helpers.delete(e.id);
         break;
       case "work.returned":
         this.add({ kind: "marker", key: `wr:${e.seq}`, text: RETURNED[e.reason] });
@@ -478,12 +515,14 @@ export class TranscriptModel {
     }
   }
 
-  /** Subagents started with the task tool, for the right panel. */
-  subagents(): SubagentNode[] {
-    const out: SubagentNode[] = [];
+  /** Subagents for the right panel: the session's own list when it is live, else what the log says. */
+  subagents(live?: readonly HelperItem[]): SubagentNode[] {
+    const out: SubagentNode[] = (live ?? [...this.helpers.values()]).map(helperNode);
+    const known = new Set(out.map((n) => n.id));
     for (const i of this.items) {
       if (i.kind !== "tool" || i.name !== "task") continue;
       const details = i.result?.details ?? {};
+      if (known.has(str(details.helper)) || (!i.result && live?.some((v) => !v.endedAt && v.description === str(i.args.description)))) continue;
       const lines = i.output.trim().split("\n");
       out.push({
         callId: i.callId,
@@ -496,6 +535,23 @@ export class TranscriptModel {
     }
     return out;
   }
+}
+
+/** A helper as the right panel shows it. */
+export function helperNode(h: HelperItem): SubagentNode {
+  const active = h.status === "running" || h.status === "waiting" || h.status === "checking";
+  const files = h.end?.changes?.length ?? 0;
+  const ended = files > 0 ? `${files} file${files === 1 ? "" : "s"} ${h.end?.inFolder ? "brought in" : "not brought in"}` : h.status;
+  return {
+    callId: h.id,
+    id: h.id,
+    agent: `${h.id} ${h.agent}`,
+    description: h.description,
+    status: h.asking || h.stuck || h.status === "waiting" || h.status === "unfinished" || h.status === "partly" || (h.status === "done" && h.end?.kept) ? "waiting" : active ? "running" : h.status === "done" ? "done" : "error",
+    ...(h.childId ? { childId: h.childId } : {}),
+    progress: [h.now ?? ended, h.endedAt ? formatDuration(h.endedAt - h.startedAt) : "", h.cost > 0 ? formatCost(h.cost) : ""].filter(Boolean).join(" · "),
+    can: active ? ["send", "stop"] : h.status === "unfinished" ? ["go", "drop"] : h.end?.kept ? ["take", "send", "drop"] : [],
+  };
 }
 
 export function turnEndText(reason: string): string {

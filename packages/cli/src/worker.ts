@@ -70,6 +70,8 @@ export interface OpenRequest {
   budget?: BudgetLimits;
   /** Somebody can answer the model's questions here (Phase 11 §3). Not set for unattended runs. */
   questions?: boolean;
+  /** Somebody follows the session, so its helpers may go on after a turn (Phase 14). */
+  helpers?: boolean;
 }
 
 export interface WorkerSession {
@@ -215,6 +217,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
         ...(request.systemPromptAppend ? { systemPromptAppend: request.systemPromptAppend } : {}),
         ...(request.services ? { services: request.services } : {}),
         ...(request.budget ? { budget: request.budget } : {}),
+        helpers: { ...config.helpers, background: request.helpers === true && config.helpers?.background === true, dataDir: opts.paths.data, ...(config.checks ? { checks: config.checks } : {}) },
         ...(request.questions && config.questions !== "never" ? { questions: config.questions ?? "normal" } : {}),
         ...(request.services?.jobs || request.memory === "none" ? { tools: builtinTools({ agents: ext.agents, extra: ext.tools, memory: request.memory !== "none", ...webTools(config, opts.auth), ...(request.services?.jobs ? { schedule: true } : {}) }) } : {}),
       };

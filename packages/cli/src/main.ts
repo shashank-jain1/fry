@@ -636,6 +636,7 @@ async function main(): Promise<number> {
         },
       },
       agents,
+      helpers: { ...config.helpers, dataDir: paths.data, ...(config.checks ? { checks: config.checks } : {}) },
       ...(ext.hooks ? { hooks: ext.hooks } : {}),
       ...qualityOptions(quality, { dataDir: paths.data, cwd }),
     };
@@ -964,7 +965,10 @@ async function headless(session: Session, text: string, json: boolean): Promise<
         break;
     }
   });
-  const onSigint = () => session.abort();
+  const onSigint = () => {
+    session.abort();
+    session.stopHelpers();
+  };
   process.once("SIGINT", onSigint);
   // A reader that stops early (`fry -p … | head`) closes the pipe: stop quietly, not with a crash.
   process.stdout.on("error", (error: NodeJS.ErrnoException) => {
@@ -973,6 +977,8 @@ async function headless(session: Session, text: string, json: boolean): Promise<
     process.exit(0);
   });
   await session.prompt(text);
+  // Helpers it started belong to the answer.
+  await session.settled();
   process.off("SIGINT", onSigint);
   if (!json && !endedWithNewline) process.stdout.write("\n");
   session.close();

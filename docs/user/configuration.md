@@ -39,7 +39,8 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `aliases` | object | none | Your own short names for models |
 | `claude` | `{ "tools": "fry" \| "lean" \| "full" \| [names] }` | `fry` | `fry`: Claude's models with Fry's prompt and tools. The others run Claude Code itself, with its core tools, all, or those named |
 | `agents` | object | none | Extra or overridden ACP agents |
-| `checks` | list of commands | none | Commands manager mode runs to verify a task |
+| `checks` | list of commands | none | Commands manager mode runs to verify a task, and Fry runs on a helper's work |
+| `helpers` | object | `{ "background": false }` | Helpers that work at the same time; see [below](#helpers). User config only |
 | `gateway` | object | none | Telegram, jobs and webhooks; see below |
 | `theme` | name | `fry` | `fry`, `fry-light`, `contrast`, `plain`, or one of yours |
 | `keybindings` | path | `~/.config/fry/keybindings.json` | The key bindings file |
@@ -67,6 +68,20 @@ Each can be switched on alone. As a string: `"sendBack,checks"`, `"review:15"` (
 | `profile` | `auto` works differently with small models (always a plan, sent back up to twice). `small` or `strong` sets it yourself, `off` |
 
 What is on by default was decided by [measuring](../phases/phase-12-better-code.md#14-results).
+
+### `helpers`
+
+See [Helpers](models-and-agents.md#helpers) for what they do.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `background` | `false` | Fry goes on while helpers work, and each one that edits gets its own copy of the project. `/helpers on` does it for one session |
+| `atOnce` | 4 | How many work at the same time |
+| `agentsAtOnce` | 2 | How many of those may run on an agent backend such as `agent/claude`, because they share your plan's limits |
+| `share` | 0.25 | With a `budget`: the share of the money left that one helper may spend |
+| `models` | none | A model by helper: `{ "explore": "gemini-flash", "general": "agent/claude" }` |
+| `isolation` | `copy` | `none`: helpers that edit share your folder, one at a time |
+| `stuckAfter` | 5 | Minutes without a sign of life before a helper is marked as stuck |
 
 ### `context`
 

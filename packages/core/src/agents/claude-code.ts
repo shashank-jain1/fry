@@ -73,6 +73,18 @@ export function fryToolName(name: string, offered: readonly string[] = []): stri
   return offered.includes(rest) ? rest : undefined;
 }
 
+/** Folders of agents that still run. Fry may end before they do, as `fry -p` does, and nobody else removes them. */
+const leftFolders = new Set<string>();
+function removeLeft(): void {
+  for (const dir of leftFolders) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // In use, on Windows: it stays in the temp folder.
+    }
+  }
+}
+
 /**
  * The flags that hand claude Fry's tools: an MCP config file (mode 0600, in a folder of its own
  * that `cleanup` removes, since it holds the server's token) and the system prompt section.
@@ -85,7 +97,12 @@ export function claudeToolArgs(offer: AgentToolsOffer, extra: readonly string[])
   // Without an address there are no tools: a side question.
   const config = { mcpServers: offer.url === "" ? {} : { [TOOL_SERVER_NAME]: { type: "http", url: offer.url, headers: { Authorization: `Bearer ${offer.token}` } } } };
   writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
-  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  const cleanup = () => {
+    leftFolders.delete(dir);
+    rmSync(dir, { recursive: true, force: true });
+  };
+  if (leftFolders.size === 0 && !process.listeners("exit").includes(removeLeft)) process.on("exit", removeLeft);
+  leftFolders.add(dir);
   if (offer.replace) {
     // Claude as a model only: Fry's prompt in place of claude's, Fry's tools in place of claude's,
     // and none of the user's Claude Code settings, hooks, skills, MCP servers or CLAUDE.md (Fry
@@ -173,6 +190,7 @@ function toolTitle(name: string, input: Json, cwd: string, withName = false, des
   }
   const path = toolPath(input);
   if (name === "Bash") return str(input.description) ?? str(input.command) ?? "Bash";
+  if (name === "Task" && str(input.description)) return `${withName ? "Helper: " : ""}${str(input.description)}`;
   const files = name === "Edit" ? editedPaths(input) : [];
   if (files.length > 1) return `${withName ? `${name} ` : ""}${files.length} files: ${files.map((f) => shortPath(cwd, f)).join(", ")}`;
   if (path) return withName ? `${name} ${shortPath(cwd, path)}` : shortPath(cwd, path);

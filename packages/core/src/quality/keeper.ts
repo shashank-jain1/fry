@@ -277,7 +277,7 @@ export class WorkKeeper {
 }
 
 /** Fry never fetches a program by itself: `npx x` runs only when the project has x. */
-function localCommand(command: string, root: string): string | undefined {
+export function localCommand(command: string, root: string): string | undefined {
   const m = /^npx\s+(\S+)/.exec(command);
   if (!m) return command;
   if (!existsSync(join(root, "node_modules", ".bin", m[1]!))) return undefined;

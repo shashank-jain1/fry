@@ -337,6 +337,23 @@ describe("gateway chat", () => {
   });
 });
 
+describe("helpers in chat", () => {
+  it("lists them, and /stop with nothing else to stop stops them", async () => {
+    const { tg, access, provider, opened } = await setup();
+    await pair(tg, access);
+    provider.queue({ text: "Hi." });
+    tg.userSays("hi");
+    await tg.waitFor(() => texts(tg).includes("Hi."));
+    const { session, req } = opened.at(-1)!;
+    expect(req.helpers).toBe(true);
+    tg.userSays("/helpers");
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("No helpers yet.")));
+    session.stopHelpers = () => ["t1"];
+    tg.userSays("/stop");
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("Stopped t1.")));
+  });
+});
+
 describe("scheduled runs", () => {
   it("runs a due job once, delivers it, records it, and keeps [SILENT] quiet", async () => {
     const { tg, access, provider, jobs, gateway, cwd } = await setup();

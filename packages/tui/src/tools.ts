@@ -363,6 +363,11 @@ export class ToolCardView implements Component {
         if (done > 0) meta.push(`${done} done`);
         return { main: plural(todos.length, "task"), meta };
       }
+      case "task": {
+        if (d.background === true) meta.push("goes on by itself");
+        const what = typeof a.description === "string" ? a.description : summarizeArgs(a);
+        return { main: [typeof d.helper === "string" ? d.helper : "", typeof a.agent === "string" ? a.agent : "explore", what].filter(Boolean).join(" · "), meta };
+      }
       default:
         return { main: summarizeArgs(a), meta };
     }
