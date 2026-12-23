@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { accessSync, constants, existsSync, readdirSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, openSync, readdirSync, readSync } from "node:fs";
 import { createServer } from "node:net";
 import { availableParallelism } from "node:os";
 import { basename, delimiter, join } from "node:path";
@@ -36,6 +36,20 @@ export function onPath(name: string, env: NodeJS.ProcessEnv = process.env): stri
 /** These know no other language, and English better. */
 const ENGLISH_ONLY = /\.en(?:[.-]|$)/;
 
+/** Whether the file begins as whisper's models do. A download that failed can leave a web page under that name. */
+function isModel(path: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const head = Buffer.alloc(4);
+    return readSync(fd, head, 0, 4, 0) === 4 && head.toString("latin1") === "lmgg";
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 /** The whisper server and model on this computer: from live.voice.stt's command, or Fry's own folder. */
 export function findWhisper(stt: SttConfig | undefined, dataDir: string, env: NodeJS.ProcessEnv = process.env): { program?: string; model?: string } {
   const folder = join(dataDir, "whisper");
@@ -44,7 +58,7 @@ export function findWhisper(stt: SttConfig | undefined, dataDir: string, env: No
   const command = stt?.command ?? [];
   const at = command.findIndex((a) => a === "-m" || a === "--model");
   const named = /whisper/i.test(basename(command[0] ?? "")) && at > 0 ? command[at + 1] : undefined;
-  const mine = existsSync(folder) ? readdirSync(folder).filter((f) => /^ggml-.*\.bin$/.test(f) && !(language() && ENGLISH_ONLY.test(f))).sort((a, b) => Number(ENGLISH_ONLY.test(b)) - Number(ENGLISH_ONLY.test(a)) || a.localeCompare(b))[0] : undefined;
+  const mine = existsSync(folder) ? readdirSync(folder).filter((f) => /^ggml-.*\.bin$/.test(f) && !(language() && ENGLISH_ONLY.test(f)) && isModel(join(folder, f))).sort((a, b) => Number(ENGLISH_ONLY.test(b)) - Number(ENGLISH_ONLY.test(a)) || a.localeCompare(b))[0] : undefined;
   const model = named && existsSync(named) && !(language() && ENGLISH_ONLY.test(named)) ? named : mine ? join(folder, mine) : undefined;
   return { ...(program ? { program } : {}), ...(model ? { model } : {}) };
 }
@@ -94,6 +108,21 @@ function silence(): Buffer {
   return wav;
 }
 
+/** Why the server ended, from what it printed: its last line only says that it did, the reason is above it. */
+function whyEnded(code: number | null, said: string, model: string): string {
+  const lines = said.trim().split("\n").map((l) => l.trim()).filter(Boolean);
+  const last = lines.at(-1) ?? "";
+  const reason = lines.find((l) => /invalid|error|fail/i.test(l)) ?? last;
+  const broken = /bad magic|not all tensors loaded/i.test(said) ? `. The speech model ${model} is damaged or was not downloaded whole: delete it, then run \`fry hey setup\`` : "";
+  return `exit ${code}: ${reason === last ? last : `${reason}; ${last}`}${broken}`;
+}
+
+/**
+ * A connection for each request. The server closes one that was idle for 5 s, and when Fry is busy
+ * just then it does not see that: the next words went out on the closed connection and were lost.
+ */
+const ONCE = { connection: "close" };
+
 /** How long the speech server may take to load its model, before it is started again without the GPU. */
 const START_MS = 60_000;
 
@@ -111,15 +140,16 @@ export function whisperServer(opts: { program: string; model: string; threads?: 
     let ended: string | undefined;
     started.stderr!.on("data", (b: Buffer) => (said = (said + b.toString()).slice(-2000)));
     started.on("error", (e) => (ended = e.message));
-    started.on("exit", (code) => {
-      ended ??= `exit ${code}: ${said.trim().split("\n").pop() ?? ""}`;
+    started.on("exit", () => {
       if (child === started) child = undefined;
     });
+    // Not at "exit": what it printed last may still be on its way then.
+    started.on("close", (code) => (ended ??= whyEnded(code, said, opts.model)));
     const end = Date.now() + (opts.startMs ?? START_MS);
     while (Date.now() < end) {
       if (ended) throw new Error(`The speech server did not start (${ended}).`);
       try {
-        await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) });
+        await fetch(`http://127.0.0.1:${port}/`, { headers: ONCE, signal: AbortSignal.timeout(500) });
       } catch {
         await new Promise((r) => setTimeout(r, 60));
         continue;
@@ -143,7 +173,7 @@ export function whisperServer(opts: { program: string; model: string; threads?: 
     if (hint) form.append("prompt", hint);
     // The part of whisper's 30-second window to work on: an utterance is short, and this is most of the time.
     form.append("audio_ctx", String(Math.min(1500, Math.max(512, Math.ceil((seconds(wav) + 2) * 50)))));
-    const res = await fetch(`http://127.0.0.1:${port}/inference`, { method: "POST", body: form, signal });
+    const res = await fetch(`http://127.0.0.1:${port}/inference`, { method: "POST", headers: ONCE, body: form, signal });
     if (!res.ok) throw new Error(`Speech to text failed: ${res.status}`);
     const body = (await res.json()) as { text?: unknown };
     return typeof body.text === "string" ? cleanTranscript(body.text) : "";

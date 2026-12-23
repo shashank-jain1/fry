@@ -380,6 +380,32 @@ describe("limits, stopping and going on", () => {
     expect(log.events(again.helpers[0]!.childId!).filter((e) => e.type === "session.started")).toHaveLength(1);
   });
 
+  it("one that Fry was closed on before it noted the copy leaves nothing behind once it is dropped", async () => {
+    const cwd = project({ "a.txt": "a\n" });
+    const { session, opts, log, data } = crew(cwd, [], {});
+    session.close();
+    // What the log holds then: that it was started, and nothing of its copy.
+    const { args } = task("a");
+    log.append(session.id, { type: "helper.started", id: "t1", agent: args.agent, description: args.description, prompt: args.prompt, owns: ["a.txt"], done: args.done } as never);
+    const copy = await openCopy({ cwd, dataDir: data, run: session.id.slice(-8), id: "t1" });
+    expect(branches(cwd)).toEqual([copy.branch]);
+
+    const back = Session.resume(session.id, opts);
+    expect(await back.dropHelper("t1")).toBe("t1 is gone, and so is its branch.");
+    expect(branches(cwd)).toEqual([]);
+    expect(existsSync(copy.path)).toBe(false);
+    back.close();
+  });
+
+  it("makes no copy any more once it was stopped", async () => {
+    const cwd = project({ "a.txt": "a\n" });
+    const stop = new AbortController();
+    const opening = openCopy({ cwd, dataDir: mkdtempSync(join(tmpdir(), "fry-crew-data-")), run: "r", id: "t1", signal: stop.signal });
+    stop.abort();
+    await expect(opening).rejects.toThrow("stopped before it began");
+    expect(branches(cwd)).toEqual([]);
+  });
+
   it("each gets a share of the money that is left; at its limit it returns what it has, and others go on", async () => {
     const cwd = project({ "a.txt": "a\n", "b.txt": "b\n" });
     const long = "x".repeat(4000);

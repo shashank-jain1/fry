@@ -35,6 +35,44 @@ describe.skipIf(process.platform === "win32")("the speech server", () => {
     expect(await server.transcribe(Buffer.alloc(32_044))).toBe("Hello there.");
   });
 
+  it("hears what is said after the server closed an idle connection that Fry could not see closing", async () => {
+    const path = join(dir, "closes-idle");
+    // It promises to keep a connection for 5 s, as whisper-server does, but the test need not wait that long.
+    writeFileSync(path, `#!${process.execPath}
+const args = process.argv.slice(2);
+require("node:http").createServer((q, r) => {
+  q.resume();
+  q.on("end", () => {
+    r.setHeader("keep-alive", "timeout=5");
+    r.end(JSON.stringify({ text: " Hello there." }));
+    setTimeout(() => q.socket.destroy(), 150);
+  });
+}).listen(Number(args[args.indexOf("--port") + 1]), "127.0.0.1");
+`);
+    chmodSync(path, 0o755);
+    server = whisperServer({ program: path, model: "m.bin" });
+    await server.start();
+    for (let i = 0; i < 3; i++) {
+      // Fry is busy meanwhile, so the news that the connection is gone waits.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+      expect(await server.transcribe(Buffer.alloc(32_044))).toBe("Hello there.");
+    }
+  });
+
+  it("says why it ended, and what to do about a broken model", async () => {
+    const path = join(dir, "ends");
+    // What whisper-server 1.9 prints for a file that is no model.
+    writeFileSync(path, `#!${process.execPath}
+console.error("whisper_model_load: loading model\\nwhisper_model_load: invalid model data (bad magic)\\nwhisper_init_with_params_no_state: failed to load model\\nerror: failed to initialize whisper context");
+process.exitCode = 3;
+`);
+    chmodSync(path, 0o755);
+    server = whisperServer({ program: path, model: "/m/ggml-base.en.bin" });
+    const error = await server.start().catch((e: Error) => e.message);
+    expect(error).toContain("exit 3: whisper_model_load: invalid model data (bad magic); error: failed to initialize whisper context");
+    expect(error).toContain("The speech model /m/ggml-base.en.bin is damaged or was not downloaded whole: delete it, then run `fry hey setup`");
+  });
+
   it("says what the program last said when it never starts", async () => {
     server = whisperServer({ program: program("hangs", "true"), model: "m.bin", startMs: 2000 });
     await expect(server.start()).rejects.toThrow("did not start in time (its last words: loading the model)");
