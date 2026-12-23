@@ -1,6 +1,6 @@
 # Phase 12 — Better code
 
-**Status:** built, 22 Dec 2026; not released yet. Only the line that says what was checked is on by default. The rest is a switch, because the [numbers](#14-results) do not carry more. Some parts are [left for later](#16-left-for-later-12b).
+**Status:** built, 22 Dec 2026; released in 0.5.0. Only the line that says what was checked is on by default. The rest is a switch, because the [numbers](#14-results) do not carry more. Some parts are [left for later](#16-left-for-later-12b).
 
 **Goal:** Fry's changes are right more often, small, in the style of the project, and come with proof. We can show it with numbers.
 

@@ -232,7 +232,8 @@ export async function removeWorktree(wt: Worktree, opts: { deleteBranch?: boolea
   const remove = async () => {
     if (existsSync(wt.path)) {
       const r = await tryGit(wt.repo, ["worktree", "remove", "--force", wt.path]);
-      if (!r.ok) rmSync(wt.path, { recursive: true, force: true });
+      // Windows keeps the folder of a program that was stopped for a moment longer.
+      if (!r.ok) rmSync(wt.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
     await tryGit(wt.repo, ["worktree", "prune"]);
     if (opts.deleteBranch) await tryGit(wt.repo, ["branch", "-D", wt.branch]);

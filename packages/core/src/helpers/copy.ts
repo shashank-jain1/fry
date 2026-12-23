@@ -89,20 +89,32 @@ function sizeOf(path: string): number {
 
 /** Make a copy of the folder as it is now. Throws when this is no git project, or one without a commit. */
 export async function openCopy(opts: { cwd: string; dataDir: string; run: string; id: string }): Promise<Copy> {
-  const repo = resolve(await gitRoot(opts.cwd));
+  const top = resolve(await gitRoot(opts.cwd));
+  // Native: Windows has a short form of long names (RUNNER~1), and git gives the long one.
+  const rel = relative(realpathSync.native(top), realpathSync.native(opts.cwd));
+  const repo = sameNames(top, opts.cwd, rel);
   const head = (await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
   const base = await snapshotFolder(repo, head);
   const branch = `fry/${slug(opts.run, 24)}/${slug(opts.id)}`;
-  const path = join(worktreesDir(opts.dataDir, repo), `${slug(opts.run, 24)}-${slug(opts.id)}`);
+  const path = join(worktreesDir(opts.dataDir, top), `${slug(opts.run, 24)}-${slug(opts.id)}`);
   await serial(repo, async () => {
     mkdirSync(dirname(path), { recursive: true });
     if (existsSync(path)) await removeWorktree({ repo, path, branch, base, task: opts.id }, {}, true);
     await git(repo, ["worktree", "add", "-q", "-B", branch, path, base]);
   });
-  // Native: Windows has a short form of long names (RUNNER~1), and git gives the long one.
-  const rel = relative(realpathSync.native(repo), realpathSync.native(opts.cwd));
   const packages = linkPackages(repo, path, nul(await git(repo, ["ls-files", "-z", "--", "package.json", "*/package.json"])));
   return { repo, path, cwd: join(path, rel), folder: rel.split(sep).join("/"), branch, base, packages };
+}
+
+/** The top of the checkout in the names the session uses, so that what a helper changed is known to be in its folder. */
+function sameNames(top: string, cwd: string, rel: string): string {
+  if (!onWindows) return top;
+  const mine = resolve(cwd, ...rel.split(sep).filter(Boolean).map(() => ".."));
+  try {
+    return realpathSync.native(mine) === realpathSync.native(top) ? mine : top;
+  } catch {
+    return top;
+  }
 }
 
 /** Bring back a copy whose folder was put away. Its work is on the branch. */

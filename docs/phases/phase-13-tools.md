@@ -1,6 +1,6 @@
 # Phase 13 — Tools
 
-**Status:** built 23 Dec 2026, not released. `run_code` and `apply_patch` are left for 13b (§16). Results in §14.
+**Status:** built 23 Dec 2026, released in 0.5.0. `run_code` and `apply_patch` are left for 13b (§16). Results in §14.
 
 **Goal:** the model has the few tools that matter, each cheap and hard to misuse, and they work the same with every model and agent.
 

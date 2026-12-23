@@ -1,6 +1,6 @@
 # Phase 15 — Fry Live 2: quicker, surer, and it learns
 
-**Status:** built 23 Dec 2026, not released. Measured on Linux only. Results in §13, the rest (15b) in §15, with what was not tried.
+**Status:** built 23 Dec 2026, released in 0.5.0. Measured on Linux only. Results in §13, the rest (15b) in §15, with what was not tried.
 
 **Goal:** a task on the computer takes fewer steps, recovers when something goes wrong, can be corrected by voice in the middle, and the second time needs almost no thinking.
 
@@ -251,13 +251,15 @@ You do it once, Fry writes it down as a routine. `/watch the weekly report` in t
 | Loudspeakers | `fry hey speakers` says three sentences and checks that Fry does not take its own voice for yours, and that it hears you over it |
 | Gemini Live | Fry offers to remember a repeated task there too, a bare "yes" is enough, and a question that can wait is no longer lost when the model ends its turn. Tested with a pretend Gemini only |
 
+**Found by the Mac test machine:** when the answer to one question came while the user had begun the next sentence, Fry closed the microphone for its answer and lost part of that sentence. It now waits until the user has finished, or 2.5 s when it is not known whether the talk is for Fry.
+
 ### Tasks for Mac and Windows
 
 Eight for each in `packages/live/evals/tasks-computer.mjs`, with TextEdit or Notepad, the calculator, a folder and the settings. There is no private session there, so `run.mjs` asks for `--here` first and works on your screen.
 
 ### What was not tried
 
-- **Nothing of this section ran on a Mac or on Windows.** The Swift and C# for "Watch me" was not even compiled: that happens when it is pushed.
+- **No person has used any of this on a Mac or on Windows.** The Swift and C# compile, and the drivers' own tests pass on GitHub's machines. "Watch me" itself has no test there.
 - The eight tasks each for Mac and Windows: their checks are tested, the tasks never ran.
 - The natural voice, the other languages and the loudspeaker test with a real microphone and a person.
 - **A week of real use by a person.** Nobody can build that.

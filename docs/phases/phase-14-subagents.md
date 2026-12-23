@@ -1,6 +1,6 @@
 # Phase 14 — Subagents you can see and steer
 
-**Status:** built 23 Dec 2026, not released. Off by default: `/helpers on` for a session, `"helpers": { "background": true }` for all. Results in §13, what is left in §15.
+**Status:** built 23 Dec 2026, released in 0.5.0. Off by default: `/helpers on` for a session, `"helpers": { "background": true }` for all. Results in §13, what is left in §15.
 
 **Goal:** Fry hands out work that is truly separate, keeps going meanwhile, checks what comes back, and lets you watch, talk to and stop each helper.
 

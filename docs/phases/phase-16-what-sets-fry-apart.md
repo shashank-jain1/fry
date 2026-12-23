@@ -1,6 +1,6 @@
 # Phase 16 — What sets Fry apart
 
-**Status:** the three main ones, "explain this screen" and the honest numbers are built, 23 Dec 2026, not released. The rest is listed in §8.
+**Status:** the three main ones, "explain this screen" and the honest numbers are built, 23 Dec 2026, released in 0.5.0. The rest (16b) is built too: §8, with what was not tried.
 
 **The question:** Claude Code, Codex and others have bigger teams and their own models. What can Fry be the best at?
 

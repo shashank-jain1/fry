@@ -21,13 +21,14 @@ beforeEach(() => {
   log = new EventLog(":memory:");
   mkdirSync(repo);
   git("init", "-q", "-b", "main");
+  git("config", "core.autocrlf", "false");
   writeFileSync(join(repo, "a.txt"), "one\ntwo\nthree\n");
   git("add", "-A");
   git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first");
   // Not committed: the copies have it, too.
   writeFileSync(join(repo, "mine.txt"), "mine\n");
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
 
 type Turn = Parameters<ScriptedProvider["queue"]>[number];
 const write = (path: string, content: string): Turn => ({ calls: [{ name: "write", args: { path, content } }] });

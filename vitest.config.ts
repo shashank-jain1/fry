@@ -20,5 +20,7 @@ export default defineConfig({
   test: {
     include: ["packages/*/test/**/*.test.ts"],
     environment: "node",
+    // Starting git and a shell takes several times longer on Windows.
+    ...(process.platform === "win32" ? { testTimeout: 20_000 } : {}),
   },
 });

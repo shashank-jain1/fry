@@ -17,11 +17,11 @@
 | 10. Hey Fry | Built, released in 0.2.0 | [phase-10-hey-fry.md](phase-10-hey-fry.md) |
 | Hey Fry 2 (quiet, interruptible, Gemini Live, learning) | Built, released in 0.4.0; Gemini Live not tried with a real key yet | [hey-fry-2.md](hey-fry-2.md) |
 | 11. Working together | Built, released in 0.3.0; tested with real Claude; 11b items listed | [phase-11-working-together.md](phase-11-working-together.md) |
-| 12. Better code | Built, not released; 12b later | [phase-12-better-code.md](phase-12-better-code.md) |
-| 13. Tools | Built, not released; 13b later | [phase-13-tools.md](phase-13-tools.md) |
-| 14. Subagents | Built, not released, off by default; 14b later | [phase-14-subagents.md](phase-14-subagents.md) |
-| 15. Fry Live 2 | Built with 15b, not released; measured on Linux only, never run on Mac or Windows | [phase-15-live-2.md](phase-15-live-2.md) |
-| 16. What sets Fry apart | Built with 16b, not released; hand over, offline and night shift tried on Linux only | [phase-16-what-sets-fry-apart.md](phase-16-what-sets-fry-apart.md) |
+| 12. Better code | Built, released in 0.5.0; 12b later | [phase-12-better-code.md](phase-12-better-code.md) |
+| 13. Tools | Built, released in 0.5.0; 13b later | [phase-13-tools.md](phase-13-tools.md) |
+| 14. Subagents | Built, released in 0.5.0, off by default; 14b later | [phase-14-subagents.md](phase-14-subagents.md) |
+| 15. Fry Live 2 | Built with 15b, released in 0.5.0; measured on Linux only; on Mac and Windows only the automatic tests ran | [phase-15-live-2.md](phase-15-live-2.md) |
+| 16. What sets Fry apart | Built with 16b, released in 0.5.0; hand over, offline and night shift tried on Linux only | [phase-16-what-sets-fry-apart.md](phase-16-what-sets-fry-apart.md) |
 
 [next.md](next.md) explains phases 11 to 16: why these, in which order, and what is yours to decide.
 

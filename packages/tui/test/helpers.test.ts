@@ -14,6 +14,7 @@ function setup(main: SimReply[], helper: SimReply[], over: Partial<SessionOption
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "fry-tui-helpers-")));
   writeFileSync(join(cwd, "a.txt"), "a\n");
   git(cwd, "init", "-q");
+  git(cwd, "config", "core.autocrlf", "false");
   git(cwd, "add", "-A");
   git(cwd, "commit", "-q", "-m", "first");
   const asked: StreamRequest[] = [];
