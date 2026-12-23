@@ -18,7 +18,7 @@ afterEach(async () => {
 });
 const folder = () => {
   const dir = mkdtempSync(join(tmpdir(), "fry-hand-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   return dir;
 };
 const dist = (p: string) => new URL(`../../${p}`, import.meta.url).href;

@@ -99,7 +99,8 @@ export async function openCopy(opts: { cwd: string; dataDir: string; run: string
     if (existsSync(path)) await removeWorktree({ repo, path, branch, base, task: opts.id }, {}, true);
     await git(repo, ["worktree", "add", "-q", "-B", branch, path, base]);
   });
-  const rel = relative(realpathSync(repo), realpathSync(opts.cwd));
+  // Native: Windows has a short form of long names (RUNNER~1), and git gives the long one.
+  const rel = relative(realpathSync.native(repo), realpathSync.native(opts.cwd));
   const packages = linkPackages(repo, path, nul(await git(repo, ["ls-files", "-z", "--", "package.json", "*/package.json"])));
   return { repo, path, cwd: join(path, rel), folder: rel.split(sep).join("/"), branch, base, packages };
 }

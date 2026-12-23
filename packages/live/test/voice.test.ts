@@ -363,3 +363,56 @@ describe("holding a batch (barge-in)", () => {
     expect(controller.isHeld).toBe(false);
   });
 });
+
+describe("you come first (Phase 15 §15)", () => {
+  const set = (heard: string[]) => {
+    const helper = new FakeHelper([mailApp()]);
+    const said: string[] = [];
+    const sent: string[] = [];
+    const target: VoiceTarget = { busy: () => false, pendingApproval: () => undefined, hold: () => () => {}, interrupt: () => {}, respond: () => {}, send: (t) => void sent.push(t), command: () => {}, vocabulary: () => "Spotify" };
+    const hints: (string | undefined)[] = [];
+    const transcriber: Transcriber = { name: "t", hints: true, transcribe: async (_w, _s, hint) => (hints.push(hint), heard.shift() ?? "") };
+    const voice = new VoiceControl(helper, transcriber, target, { speak: true, speaker: { say: async (t) => void said.push(t), cancel: () => {} } });
+    return { helper, voice, said, sent, hints };
+  };
+  const wav = Buffer.from("x").toString("base64");
+
+  it("waits with its answer until the sentence is over, and keeps all of it", async () => {
+    const t = set(["Fry, send the form"]);
+    await t.voice.start();
+    t.voice.arm(true);
+    t.helper.emit({ event: "speech-start" });
+    const spoken = t.voice.speak("It's ten.");
+    await new Promise((r) => setTimeout(r, 250));
+    expect([t.said, t.helper.muted]).toEqual([[], false]);
+    t.helper.emit({ event: "speech-end", wav, ms: 1000 } as never);
+    await spoken;
+    expect(t.said).toEqual(["It's ten."]);
+    expect(t.sent).toEqual(["send the form"]);
+    // Nobody speaks now: at once.
+    const t0 = Date.now();
+    await t.voice.speak("And sunny.");
+    expect(Date.now() - t0).toBeLessThan(80);
+  });
+
+  it("says nothing any more when it was hushed meanwhile", async () => {
+    const t = set([]);
+    await t.voice.start();
+    t.voice.arm(true);
+    t.helper.emit({ event: "speech-start" });
+    const spoken = t.voice.speak("It's ten.");
+    t.voice.hush();
+    await spoken;
+    expect(t.said).toEqual([]);
+  });
+
+  it("listens again without hints when they made it hear nothing", async () => {
+    const t = set(["", "send the form"]);
+    await t.voice.start();
+    t.voice.arm(true);
+    t.helper.emit({ event: "speech-start" });
+    t.helper.emit({ event: "speech-end", wav, ms: 1000 } as never);
+    await new Promise((r) => setTimeout(r, 20));
+    expect([t.sent, t.hints]).toEqual([["send the form"], ["Spotify", undefined]]);
+  });
+});

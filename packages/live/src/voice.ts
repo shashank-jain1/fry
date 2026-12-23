@@ -502,6 +502,9 @@ export function speakable(text: string, max = 600): string {
   return plain.length > max ? `${plain.slice(0, max).replace(/\s+\S*$/, "")}…` : plain;
 }
 
+/** How long Fry waits with its own words while the user speaks to it, and while it is not known to whom. */
+const FINISH_MS = 12_000;
+const MAYBE_MS = 2500;
 /** Speech that begins this soon after the last is more of the same sentence. */
 const GOES_ON_MS = 900;
 /** How long to wait for the rest of a sentence before asking for it. */
@@ -536,6 +539,11 @@ export class VoiceControl {
   /** When speech last ended, and whether more began right after it. */
   private endedAt = 0;
   private goesOn = false;
+  /** The user is in the middle of an utterance. */
+  private talking = false;
+  private talkingEnds: (() => void) | undefined;
+  /** Silence was asked for before it began to speak. */
+  private hushed = false;
   /** What somebody else is hearing, for when they fail. */
   private skipped: Buffer | undefined;
 
@@ -582,6 +590,7 @@ export class VoiceControl {
     // Closed while it was opening.
     if (!this.offEvents) return void (await this.helper.unlisten().catch(() => {}));
     this.on = true;
+    this.talks(false);
   }
 
   async stop(): Promise<void> {
@@ -604,6 +613,8 @@ export class VoiceControl {
 
   /** Stop speaking, at once. */
   hush(): void {
+    this.hushed = true;
+    this.talks(false);
     this.opts.speaker?.cancel();
     void this.mouth?.stop();
   }
@@ -680,11 +691,14 @@ export class VoiceControl {
     const words = speakable(text);
     if (!words) return;
     this.speaking = true;
+    this.hushed = false;
     this.saying = words;
     this.cut = undefined;
     try {
       if (this.mouth) await this.speakOpenly(this.mouth, speaker, words);
       else {
+        await this.letFinish();
+        if (this.hushed) return;
         await this.helper.mute(true).catch(() => {});
         await speaker.say(words);
       }
@@ -698,8 +712,9 @@ export class VoiceControl {
   /** Speak so that the user can speak over it. */
   private async speakOpenly(mouth: Mouth, speaker: Speaker, words: string): Promise<void> {
     const sound = await speaker.render?.(words);
+    await this.letFinish();
     // Hushed while the sound was made.
-    if (!this.speaking) return;
+    if (!this.speaking || this.hushed) return;
     await mouth.begin(sound !== undefined);
     if (sound) {
       mouth.push(sound);
@@ -710,6 +725,32 @@ export class VoiceControl {
     }
   }
 
+  private talks(on: boolean): void {
+    this.talking = on;
+    if (on) return;
+    this.talkingEnds?.();
+    this.talkingEnds = undefined;
+  }
+
+  /**
+   * The user comes first: speaking closes the microphone, and what they are saying would lose its middle.
+   * Talk that is not known to be for Fry, such as a television, keeps it waiting only for a moment.
+   */
+  private async letFinish(): Promise<void> {
+    const t0 = Date.now();
+    while (this.talking && !this.hushed && Date.now() - t0 < (this.armed || this.heardName ? FINISH_MS : MAYBE_MS)) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 100);
+        this.talkingEnds = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    // Once the microphone is closed, nobody tells that they ended.
+    this.talking = false;
+  }
+
   private letGo(): void {
     const r = this.release;
     this.release = undefined;
@@ -718,6 +759,7 @@ export class VoiceControl {
 
   private event(e: HelperEvent): void {
     if (e.event === "speech-start") {
+      this.talks(true);
       this.heardName = false;
       this.goesOn = Date.now() - this.endedAt < GOES_ON_MS;
       clearTimeout(this.trailing);
@@ -732,17 +774,20 @@ export class VoiceControl {
       const wav = Buffer.from(e.wav, "base64");
       this.queue = this.queue.then(() => this.early(wav)).catch(() => {});
     } else if (e.event === "speech-dropped") {
+      this.talks(false);
       this.goesOn = false;
       this.letGo();
       // It was not more of the sentence.
       if (this.carry !== undefined) this.queue = this.queue.then(() => this.act({ kind: "message", text: this.carry ?? "" })).catch(() => {});
     } else if (e.event === "speech-end") {
+      this.talks(false);
       this.endedAt = Date.now();
       this.goesOn = false;
       const wav = Buffer.from(e.wav, "base64");
       // One utterance at a time, in order.
       this.queue = this.queue.then(() => this.utterance(wav)).catch(() => {});
     } else if (e.event === "listen-ended") {
+      this.talks(false);
       if (this.on) {
         this.on = false;
         this.letGo();
@@ -780,6 +825,8 @@ export class VoiceControl {
       // For Fry, and Fry knows which words are likely. Not for the rest: hints make speech to text hear them everywhere.
       const likely = (this.armed || this.heardName) && this.transcriber.hints ? this.target.vocabulary?.() : undefined;
       text = await this.transcriber.transcribe(wav, this.abort.signal, likely || undefined);
+      // Hints sometimes make speech to text hear nothing at all.
+      if (likely && !text.trim()) text = await this.transcriber.transcribe(wav, this.abort.signal);
       // Only what would be ignored is listened to again. With the name in it, the rest is easier to take apart too.
       if (this.mode === "wake" && !this.armed && this.target.pendingApproval() === undefined && !addressed(text, this.names)) text = (await hearName(this.transcriber, wav, text, this.names, this.abort.signal)) ?? text;
     } catch (error) {
