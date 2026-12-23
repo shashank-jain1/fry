@@ -94,6 +94,18 @@ describe("formatting", () => {
 });
 
 describe("transcript model", () => {
+  it("shows what was checked, with the files and commands to unfold", () => {
+    const model = new TranscriptModel();
+    const at = { sessionId: "s", ts: 1 };
+    const proof = { verdict: "checked" as const, files: [{ path: "a.js", status: "modified" as const, added: 2, removed: 1 }], added: 2, removed: 1, checks: [{ kind: "tests" as const, command: "npm test", ok: true, by: "model" as const }] };
+    model.applyLogged({ ...at, seq: 1, type: "work.returned", reason: "proof", text: "Run them." });
+    model.applyLogged({ ...at, seq: 2, type: "turn.proof", proof, line: { tone: "good", text: "✓ checked: tests · 1 file, +2 −1" } });
+    expect(model.items).toMatchObject([
+      { kind: "marker", text: "Not checked yet, so Fry sent it back" },
+      { kind: "proof", tone: "good", text: "✓ checked: tests · 1 file, +2 −1", detail: "M a.js  +2 −1\n\n✓ npm test" },
+    ]);
+  });
+
   const cleanup: (() => void)[] = [];
   afterEach(() => {
     for (const c of cleanup.splice(0)) c();

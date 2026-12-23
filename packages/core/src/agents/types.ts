@@ -53,6 +53,8 @@ export type AgentUpdate =
       kind: string;
       status: "pending" | "in_progress" | "completed" | "failed";
       locations?: { path: string; line?: number }[];
+      /** The shell command, when the agent says it. */
+      command?: string;
       content?: ({ type: "text"; text: string } | { type: "diff"; path: string; oldText?: string; newText: string })[];
     }
   | { type: "plan"; entries: { content: string; status: "pending" | "in_progress" | "completed"; priority?: "high" | "medium" | "low" }[] }

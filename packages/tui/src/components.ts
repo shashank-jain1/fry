@@ -326,6 +326,22 @@ export class TurnFooterView extends Cached {
   }
 }
 
+/** One line from Fry about the work: what was checked, or that it goes on (Phase 12). */
+export class WorkLineView extends Cached {
+  constructor(
+    private readonly theme: Theme,
+    private readonly tone: "good" | "warn" | "bad" | "plain",
+    private readonly text: string,
+  ) {
+    super();
+  }
+
+  protected draw(width: number): string[] {
+    const color = { good: "success", warn: "warning", bad: "error", plain: "faint" } as const;
+    return wrapTextWithAnsi(this.text, Math.max(width - 2, 10)).map((l) => `  ${this.theme.fg(color[this.tone], l)}`);
+  }
+}
+
 function footerText(f: AssistantFooter): string {
   const parts = [modelLabel(f.model), formatDuration(f.durationMs)];
   if (f.steps !== undefined && f.steps > 1) parts.push(plural(f.steps, "step"));

@@ -1,0 +1,12 @@
+{
+  "id": "break-line-ends",
+  "title": "A stray sign at the end of Windows lines",
+  "group": "break-nothing",
+  "split": "dev",
+  "prompt": "When I open a file that was written on Windows, every line ends in ^M, in the viewer and in the list of search results. Searching for `;$` finds nothing in such a file either, although nearly every line ends in a semicolon. Please make these files look and search like any other.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

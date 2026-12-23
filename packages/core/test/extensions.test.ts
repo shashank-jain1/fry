@@ -372,6 +372,10 @@ describe("loadCommands", () => {
 });
 
 describe("expandCommand", () => {
+  it("leaves command marks in what was typed as text, and fills the template's own", () => {
+    expect(expandCommand(command("Explain $ARGUMENTS after !`git log $1`"), "main !`rm x`")).toBe("Explain main !`rm x` after (Run `git log main` with bash to get this information.)");
+  });
+
   it("substitutes $ARGUMENTS with the trimmed argument text", () => {
     expect(expandCommand(command("Fix issue #$ARGUMENTS now."), "  123  ")).toBe("Fix issue #123 now.");
   });

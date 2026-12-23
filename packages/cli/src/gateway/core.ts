@@ -103,6 +103,8 @@ interface Turn {
   editTimer?: NodeJS.Timeout;
   editing?: Promise<void>;
   reply: string;
+  /** What was checked, for under the reply. */
+  proof?: string;
   error?: string;
   cost: number;
 }
@@ -187,6 +189,8 @@ const HELP = [
   "/btw <question> — ask on the side while I work",
   "/pause — finish the current step, then wait; again to go on",
   "/status — what I'm doing, model, mode, folder, cost",
+  "/receipt — what the last change touched, and what was checked",
+  "/project — the project's test and check commands",
   "/model [name] — show or change the model",
   "/mode [plan|ask|auto-edit|auto|full] — show or change permissions",
   "/cd <folder> — work in another folder (allowed folders only)",
@@ -488,6 +492,9 @@ export class Gateway {
       case "assumption.made":
         void chat.adapter.send(chat.chatId, `💭 I'll assume: ${e.assumption.assumed}\n\n${e.assumption.question} Tell me if you want something else: ${e.assumption.options.join(", ")}.`).catch(() => {});
         break;
+      case "turn.proof":
+        if (chat.turn && e.line) chat.turn.proof = e.line.text;
+        break;
       case "turn.ended":
         void this.finishTurn(chat, e.reason);
         break;
@@ -517,7 +524,7 @@ export class Gateway {
             : reason === "error"
               ? `⚠ ${turn.error ?? "Something went wrong."}`
               : "";
-    const text = [turn.reply, extra].filter(Boolean).join("\n\n");
+    const text = [turn.reply, turn.proof, extra].filter(Boolean).join("\n\n");
     if (text) await chat.adapter.send(chat.chatId, text).catch((e) => this.log(`gateway: send failed: ${errorText(e)}`));
   }
 
@@ -695,6 +702,14 @@ export class Gateway {
         const session = await this.session(chat);
         void session.prompt(arg, { when: "next" }).catch((error) => void say(`⚠ ${errorText(error)}`));
         return true;
+      }
+      case "receipt": {
+        const session = await this.session(chat);
+        return say(session.receipt());
+      }
+      case "project": {
+        const session = await this.session(chat);
+        return say(session.projectCommands(arg).text);
       }
       case "status":
       case "usage": {

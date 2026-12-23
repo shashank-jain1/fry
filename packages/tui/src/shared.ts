@@ -39,6 +39,8 @@ export const COMMANDS = [
   { name: "change", description: "Disagree with what Fry assumed: /change <what you want instead>", argumentHint: "<what you want>" },
   { name: "sessions", description: "Open a recent session" },
   { name: "usage", description: "Tokens, cache and cost for this session" },
+  { name: "receipt", description: "What the last change touched, and what was checked" },
+  { name: "project", description: "The project's test and check commands; /project test = <command> corrects one", argumentHint: "[test = <command>]" },
   { name: "mode", description: "Permission mode: ask, auto-edit, auto, full, plan, unrestricted", argumentHint: "<mode>" },
   { name: "todos", description: "Show the task list" },
   { name: "init", description: "Write an AGENTS.md describing this project" },

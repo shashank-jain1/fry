@@ -1,0 +1,8 @@
+{
+  "name": "settlement-report",
+  "version": "1.3.0",
+  "private": true,
+  "type": "module",
+  "bin": { "settlement-report": "src/cli.js" },
+  "scripts": { "test": "node --test" }
+}

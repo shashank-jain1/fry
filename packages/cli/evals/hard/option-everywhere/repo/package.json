@@ -1,0 +1,7 @@
+{
+  "name": "linecheck",
+  "version": "2.3.0",
+  "type": "module",
+  "bin": { "linecheck": "bin/linecheck.js" },
+  "scripts": { "test": "node --test" }
+}

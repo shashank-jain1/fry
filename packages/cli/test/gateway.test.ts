@@ -193,6 +193,21 @@ describe("gateway chat", () => {
     expect(tg.actions).toContain("typing");
   });
 
+  it("says under the reply what was checked, and shows the receipt", async () => {
+    const { tg, access, provider } = await setup();
+    await pair(tg, access);
+    tg.userSays("/mode full");
+    await tg.waitFor(() => texts(tg).some((t) => /mode/i.test(t) && t.includes("full")));
+    provider.queue({ calls: [{ name: "write", args: { path: "add.js", content: "1;\n" } }] }, { text: "Written." });
+    tg.userSays("make add.js");
+    await tg.waitFor(() => texts(tg).some((t) => t.startsWith("Written.")));
+    expect(texts(tg).find((t) => t.startsWith("Written."))).toContain("not checked: Fry found no tests here · 1 file, +1 −0");
+    tg.userSays("/receipt");
+    await tg.waitFor(() => texts(tg).some((t) => t.includes("A add.js  +1 −0")));
+    tg.userSays("/project");
+    await tg.waitFor(() => texts(tg).some((t) => t.includes("no commands for tests")));
+  });
+
   it("asks for approval with buttons; Allow continues the turn", async () => {
     const { tg, access, provider, cwd } = await setup();
     await pair(tg, access);

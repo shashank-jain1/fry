@@ -1,0 +1,10 @@
+{
+  "name": "invoicing",
+  "version": "5.4.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "export": "node src/cli.js",
+    "ledger": "node tools/ledger-load.js"
+  }
+}

@@ -1,0 +1,26 @@
+Invoice {{number}}
+{{customer.name}}
+
+{{#lines}}
+{{text | pad:30}}{{cents | money | right:16}}
+{{/lines}}
+{{"Total" | pad:30}}{{total | money | right:16}} {{currency}}
+
+{{#credit}}
+We owe you {{credit | money}} {{currency}} from earlier, which we have taken off.
+{{/credit}}
+Please pay {{due | money}} {{currency}} by {{dueDate}}, or scan this with your banking app:
+
+[code]
+BCD
+002
+1
+SCT
+{{bank.bic}}
+{{bank.holder}}
+{{bank.iban}}
+{{currency}}{{due | money}}
+
+
+{{number}}
+[/code]

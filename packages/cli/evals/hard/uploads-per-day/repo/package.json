@@ -1,0 +1,7 @@
+{
+  "name": "dropbin",
+  "version": "0.12.0",
+  "type": "module",
+  "exports": "./src/index.js",
+  "scripts": { "test": "node --test" }
+}

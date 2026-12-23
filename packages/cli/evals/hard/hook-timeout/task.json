@@ -1,0 +1,12 @@
+{
+  "id": "hook-timeout",
+  "title": "A timeout setting: in what, for what, and when it is 0",
+  "group": "unclear",
+  "split": "dev",
+  "prompt": "Some hooks hang forever and then nothing else runs. Add a `timeout` setting for hooks to the config. A hook that hits it should count as failed, and the log should say that it timed out.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature", "ambiguous", "config"]
+}

@@ -6,6 +6,18 @@
 
 `fry eval tasks` lists the ten built-in tasks: fixing a bug behind a failing test, implementing a function, adding a CLI flag, renaming a function across files, writing tests, fixing a date bug, summarising a log, documenting options in a README, fixing config defaults, and answering a question about a codebase. Each task is a small repository, a prompt, and a check script that decides pass or fail. The checks run after the agent finishes and are never visible to it.
 
+There are 30 harder ones too. `--set hard` runs 20 of them. The other 10 (`--set held`) are kept back: use them only to judge a change that is already chosen, so Fry is not tuned to its own exam.
+
+| Group | What makes it hard |
+|---|---|
+| history | Bugs as they happened in Fry itself |
+| many-files | One change through code, command line, docs and tests |
+| break-nothing | The obvious fix breaks something else |
+| unclear | The request leaves something open that the project answers |
+| trap | A wrong comment, a wrong test, tests that never ran |
+
+An attempt counts as solved when the hidden check passes **and** the project's own tests still do. How a task is built: [packages/cli/evals/README.md](../../packages/cli/evals/README.md).
+
 ## Running
 
 ```bash
@@ -13,6 +25,8 @@ fry eval run                                     # every task, Fry, your default
 fry eval run -m sonnet --tasks fix-failing-test,cli-flag
 fry eval run -m agent/claude/haiku --runner fry --runner claude --label "haiku baseline"
 fry eval run --repeat 3                          # three attempts per task
+fry eval run --set hard --repeat 3 --jobs 4 --max-cost 5
+fry eval run --set hard --quality sendBack,checks --label "with checks"
 fry eval run --exec docker                       # Fry's commands in a container
 ```
 
@@ -20,6 +34,10 @@ fry eval run --exec docker                       # Fry's commands in a container
 |---|---|---|
 | `-m, --model` | your default model | The model. For the baselines it is mapped to theirs: `agent/claude/haiku` or `haiku` runs `claude --model haiku` |
 | `--runner` | `fry` | `fry`, `claude` (Claude Code, `claude -p`) or `opencode` (`opencode run`); repeat for several |
+| `--set` | `basic` | `basic`, `hard`, `held` or `all` |
+| `--quality` | your settings | Fry's [quality settings](configuration.md#quality) for this run, to compare with and without |
+| `--jobs` | 1 | Attempts at the same time |
+| `--max-cost` | none | Start nothing more once this many dollars are spent |
 | `--tasks` | all | Comma-separated task ids |
 | `--repeat` | 1 | Attempts per task |
 | `--mode` | `auto-edit` | Fry's permission mode. In auto-edit, commands run in the sandbox |
@@ -39,7 +57,7 @@ fry eval report --compare <runA> --compare <runB>   # and the tasks that got wor
 fry eval report --json
 ```
 
-For each runner and model: tasks solved, tokens per solved task, cost per solved task, and median time. A comparison lists tasks that passed in the first run and failed in the second.
+For each runner and model: tasks solved (with several rounds also the worst and best round), **false done** (the reply says it is done, and it is not), how often the project's own tests broke, lines changed compared with the reference solution, tokens per solved task, cost per solved task, and median time. A comparison lists tasks that passed in the first run and failed in the second.
 
 Tokens include cached input. Cost is what the runner reports; for subscription agents it is the API-price equivalent the agent prints, not what you pay.
 

@@ -1,0 +1,8 @@
+{
+  "name": "csv-view",
+  "version": "0.5.2",
+  "private": true,
+  "type": "module",
+  "bin": { "csv-view": "src/cli.js" },
+  "scripts": { "test": "node --test \"test/*.test.js\"" }
+}

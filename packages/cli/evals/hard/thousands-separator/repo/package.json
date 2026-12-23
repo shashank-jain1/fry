@@ -1,0 +1,7 @@
+{
+  "name": "receivables",
+  "version": "3.4.1",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" }
+}

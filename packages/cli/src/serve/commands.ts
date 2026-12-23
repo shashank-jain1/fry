@@ -85,6 +85,10 @@ export async function runCommand(line: string, ctx: CommandContext): Promise<Com
         : { level: "info", text: "No tasks yet." };
     case "usage":
       return { level: "info", text: usageText(live) };
+    case "receipt":
+      return { level: "info", text: session.receipt() };
+    case "project":
+      return session.projectCommands(arg);
     case "mode": {
       if (!arg) return { level: "info", text: `Mode is ${session.mode}. Options: ${PERMISSION_MODES.join(", ")}.` };
       if (!PERMISSION_MODES.includes(arg as PermissionMode)) return { level: "warning", text: `Mode must be one of: ${PERMISSION_MODES.join(", ")}.` };

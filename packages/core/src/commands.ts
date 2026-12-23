@@ -13,6 +13,8 @@ export interface CommandSegment {
   words: string[];
   /** Output is redirected to a file (`>`, `>>`, `&>`, `>|`, `<>`); /dev/null and fd copies do not count. */
   redirectsOutput: boolean;
+  /** The file it is redirected to. */
+  outputTo?: string;
   /** Text fed to standard input by a here-document or here-string. */
   input?: string;
   /** Index, in the same list, of the segment piped into this one. */
@@ -66,6 +68,7 @@ class Parser {
       if (target === "out") {
         if (!HARMLESS_TARGETS.has(word)) {
           seg.redirectsOutput = true;
+          seg.outputTo = word;
           this.writes = true;
         }
       } else if (target === "herestring") seg.input = word;
@@ -635,6 +638,8 @@ export interface EffectiveCommand {
   viaXargs: boolean;
   /** Standard input, when it is known (a here-doc, here-string, or a piped `echo`). */
   input?: string;
+  /** The file its output is redirected to. */
+  outputTo?: string;
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"]);
@@ -713,7 +718,11 @@ function pipedInput(all: CommandSegment[], seg: CommandSegment): string | undefi
 }
 
 function collect(parsed: ParsedCommand, depth: number, out: EffectiveCommand[]): void {
-  for (const seg of parsed.details) unwrap(seg.words, pipedInput(parsed.details, seg), depth, out, false);
+  for (const seg of parsed.details) {
+    const from = out.length;
+    unwrap(seg.words, pipedInput(parsed.details, seg), depth, out, false);
+    if (seg.outputTo !== undefined && out.length > from) out[out.length - 1]!.outputTo = seg.outputTo;
+  }
 }
 
 function collectText(text: string, depth: number, out: EffectiveCommand[]): void {

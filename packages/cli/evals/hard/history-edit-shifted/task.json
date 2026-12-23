@@ -1,0 +1,12 @@
+{
+  "id": "history-edit-shifted",
+  "title": "An edit that lands a few characters off",
+  "group": "history",
+  "split": "dev",
+  "prompt": "The edit tool garbled one of my files. I asked for one sentence to be replaced, and it cut out text a few characters off from it: the first letters of the old sentence were still there, and the start of the next one was gone. It happens in some of my Markdown notes, mostly the long ones that came out of a word processor, and never in source code. It reported success each time. Please find the cause and fix it. The tool has to stay as forgiving about punctuation and white space as it is now.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

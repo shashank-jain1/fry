@@ -1,0 +1,8 @@
+{
+  "name": "shop-services",
+  "version": "2.3.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": { "test": "node --test" }
+}

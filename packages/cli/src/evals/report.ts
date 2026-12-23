@@ -12,6 +12,17 @@ export interface ReportRow {
   tokensPerSolved?: number;
   costPerSolved?: number;
   medianMs: number;
+  /** Attempts whose reply said done when it was not. */
+  falseDone?: number;
+  /** Attempts after which the project's own tests failed. */
+  brokeTests?: number;
+  /** Lines changed by solved attempts, as a multiple of the reference solution's. */
+  sizeRatio?: number;
+  /** The lowest and highest share solved in one round over all tasks; with several rounds only. */
+  spread?: [number, number];
+  /** Solved and attempted, for each kind of task. */
+  groups?: Record<string, [number, number]>;
+  quality?: string;
   taskSetVersion: string;
   fryVersion: string;
   ts: number;
@@ -37,8 +48,23 @@ export function summarise(results: readonly AttemptResult[]): ReportRow[] {
     const solved = g.filter((r) => r.passed).length;
     const tokens = g.reduce((n, r) => n + total(r), 0);
     const cost = g.reduce((n, r) => n + r.cost, 0);
+    const rounds = [...new Set(g.map((r) => r.attempt))].map((n) => g.filter((r) => r.attempt === n)).filter((round) => round.length === new Set(g.map((r) => r.task)).size);
+    const shares = rounds.map((round) => round.filter((r) => r.passed).length / round.length);
+    const sized = g.filter((r) => r.passed && r.linesChanged !== undefined && r.solutionLines);
+    const groups: Record<string, [number, number]> = {};
+    for (const r of g) {
+      if (!r.group) continue;
+      const [ok, n] = groups[r.group] ?? [0, 0];
+      groups[r.group] = [ok + (r.passed ? 1 : 0), n + 1];
+    }
     return {
       runId: first.runId,
+      ...(first.quality ? { quality: first.quality } : {}),
+      ...(g.some((r) => r.falseDone !== undefined) ? { falseDone: g.filter((r) => r.falseDone).length } : {}),
+      ...(g.some((r) => r.testsPass !== undefined) ? { brokeTests: g.filter((r) => r.testsPass === false).length } : {}),
+      ...(sized.length > 0 ? { sizeRatio: sized.reduce((n, r) => n + r.linesChanged!, 0) / sized.reduce((n, r) => n + r.solutionLines!, 0) } : {}),
+      ...(shares.length > 1 ? { spread: [Math.min(...shares), Math.max(...shares)] as [number, number] } : {}),
+      ...(Object.keys(groups).length > 0 ? { groups } : {}),
       ...(first.label ? { label: first.label } : {}),
       runner: first.runner,
       model: first.model,
@@ -80,12 +106,15 @@ function compact(n: number): string {
 
 export function formatReport(rows: readonly ReportRow[]): string {
   if (rows.length === 0) return "No eval results yet. Run `fry eval run`.";
-  const head = ["run", "runner", "model", "solved", "tokens/solved", "$/solved", "median time"];
+  const head = ["run", "runner", "model", "solved", "false done", "broke tests", "lines", "tokens/solved", "$/solved", "median time"];
   const body = rows.map((r) => [
     `${r.runId.replace(/^eval_/, "")}${r.label ? ` (${r.label})` : ""}`,
     r.runner,
     r.model,
-    `${r.solved}/${r.attempted}`,
+    `${r.solved}/${r.attempted}${r.spread ? ` (${Math.round(r.spread[0] * 100)}–${Math.round(r.spread[1] * 100)}% a round)` : ""}`,
+    r.falseDone !== undefined ? String(r.falseDone) : "—",
+    r.brokeTests !== undefined ? String(r.brokeTests) : "—",
+    r.sizeRatio !== undefined ? `×${r.sizeRatio.toFixed(1)}` : "—",
     r.tokensPerSolved !== undefined ? compact(r.tokensPerSolved) : "—",
     r.costPerSolved !== undefined ? `$${r.costPerSolved.toFixed(4)}` : "—",
     `${Math.round(r.medianMs / 1000)}s`,

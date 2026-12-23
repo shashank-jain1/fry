@@ -458,6 +458,8 @@ export function mergeToolCall(tools: Map<string, ToolState>, update: ToolCallUpd
   const content = update.content !== undefined && update.content !== null ? mapContent(update.content) : before?.content;
   if (locations && locations.length > 0) next.locations = locations;
   if (content && content.length > 0) next.content = content;
+  const command = next.kind === "execute" ? (commandOf(update.rawInput) ?? before?.command) : undefined;
+  if (command) next.command = command;
   tools.set(next.callId, next);
   return structuredClone(next);
 }

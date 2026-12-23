@@ -51,6 +51,14 @@ export function projectConversation(events: readonly LoggedEvent[], cwd = ""): C
         else out.push({ role: "user", text });
         break;
       }
+      case "check.report":
+      case "work.returned": {
+        const said = `<fry-check>\n${event.text}\n</fry-check>`;
+        const last = out.at(-1);
+        if (last?.role === "user") last.text = `${last.text}\n\n${said}`;
+        else out.push({ role: "user", text: said });
+        break;
+      }
       case "assistant.message": {
         const parts = event.parts.filter((p) => p.type === "toolCall" || p.text.length > 0 || (p.type === "thinking" && p.redacted));
         if (parts.length === 0) break;
@@ -105,6 +113,7 @@ export function sessionStats(events: readonly LoggedEvent[]): SessionStats {
     if (event.type === "session.started" || event.type === "model.changed") model = event.model;
     if (event.type === "user.message" && !event.steer) turns++;
     if (event.type === "context.compacted" || event.type === "context.handoff") total = addUsage(total, event.usage);
+    if (event.type === "work.reviewed") total = addUsage(total, event.usage);
     if (event.type === "aside.answered") total = addUsage(total, event.usage);
     if (event.type === "permission.reviewed" && event.usage) total = addUsage(total, event.usage);
     if (event.type === "tool.result" && event.name === "task" && isUsage(event.details?.usage)) total = addUsage(total, event.details.usage);

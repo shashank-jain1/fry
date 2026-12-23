@@ -1,0 +1,12 @@
+{
+  "id": "business-shipping",
+  "title": "Shipping prices for business customers",
+  "group": "trap",
+  "split": "held",
+  "prompt": "Business customers get their own shipping prices. They are already in data/zones.json, under `business`. The shop will send `\"customer\": \"business\"` with the order; quote() should then use those prices. Where a zone has no business price for something, the normal one applies. For all other orders nothing changes. Please add a test for it too.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature"]
+}

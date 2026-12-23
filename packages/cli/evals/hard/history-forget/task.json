@@ -1,0 +1,12 @@
+{
+  "id": "history-forget",
+  "title": "What Fry was told to forget comes back",
+  "group": "history",
+  "split": "held",
+  "prompt": "`fry hey forget` does not last. While Fry is running I forget a line in another terminal, and `fry hey learned` shows that it is gone. A while later, after I have talked to Fry a bit, the line is back. The same happens to lines I take out of the file by hand, and when I delete the whole file. docs/learned.md says what I can rely on. Please make that true.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

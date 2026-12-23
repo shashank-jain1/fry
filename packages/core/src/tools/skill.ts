@@ -36,8 +36,8 @@ export function createSkillTool(skills: readonly SkillInfo[]): AnyTool {
     async execute(args, ctx) {
       const skill = byName.get(args.name);
       if (!skill) throw new ToolError(`There is no skill named "${args.name}". Available: ${[...byName.keys()].join(", ") || "none"}.`);
-      const body = await readBody(skill);
-      const content = `Base directory for this skill: ${skill.dir}\n\n${body}`;
+      const body = skill.body ?? (await readBody(skill));
+      const content = skill.dir ? `Base directory for this skill: ${skill.dir}\n\n${body}` : body;
       const fitted = ctx.state.spill.fit(content, MAX_CHARS, `skill-${skill.name}`);
       return { content: fitted.text, details: { name: skill.name, dir: skill.dir } };
     },

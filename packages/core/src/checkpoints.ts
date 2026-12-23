@@ -190,6 +190,45 @@ export class Checkpoints {
     });
   }
 
+  /** Lines added and removed in each file, going from checkpoint `from` to the workspace as it is now. */
+  stat(from: string): Promise<(FileChange & { added: number; removed: number })[]> {
+    return this.enqueue(async () => {
+      await this.require();
+      const a = await this.load(from);
+      const b = await this.take("after step");
+      const { changed } = await this.changes(a, b);
+      if (changed.length === 0) return [];
+      const lines = new Map<string, [number, number]>();
+      for (const row of nulSplit(await this.git(["diff-tree", "-r", "-z", "--no-renames", "--numstat", a.id, b.id]))) {
+        const m = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(row);
+        if (m) lines.set(m[3]!, [Number(m[1]) || 0, Number(m[2]) || 0]);
+      }
+      return changed.map((c) => ({ ...c, added: lines.get(c.path)?.[0] ?? 0, removed: lines.get(c.path)?.[1] ?? 0 }));
+    });
+  }
+
+  /** The change from checkpoint `from` to now as a patch, cut at `maxChars`. */
+  patch(from: string, maxChars: number): Promise<string> {
+    return this.enqueue(async () => {
+      await this.require();
+      const a = await this.load(from);
+      const b = await this.take("after step");
+      const text = await this.git(["diff-tree", "-r", "-p", "--no-renames", "--no-ext-diff", a.id, b.id]);
+      return text.length > maxChars ? `${text.slice(0, maxChars)}\n… (${text.length - maxChars} more characters; read the files)` : text;
+    });
+  }
+
+  /** A file as it was at a checkpoint. Undefined when it was not there. */
+  fileAt(id: string, path: string): Promise<string | undefined> {
+    return this.enqueue(async () => {
+      await this.require();
+      const entry = await this.find(id);
+      if (!entry) return undefined;
+      const known = nulSplit(await this.git(["ls-tree", "-z", "--name-only", entry.id, "--", path], { literal: true }));
+      return known.includes(path) ? this.git(["cat-file", "blob", `${entry.id}:${path}`]) : undefined;
+    });
+  }
+
   /**
    * Make the workspace match checkpoint `id`. Only files that differ are touched: files created
    * since are removed (and folders left empty with them), changed and deleted ones are written

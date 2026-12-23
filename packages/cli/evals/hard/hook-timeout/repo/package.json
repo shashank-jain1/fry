@@ -1,0 +1,7 @@
+{
+  "name": "hookd",
+  "version": "1.6.0",
+  "type": "module",
+  "bin": { "hookd": "src/cli.js" },
+  "scripts": { "test": "node --test" }
+}

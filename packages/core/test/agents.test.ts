@@ -503,6 +503,26 @@ describe("Session on an agent backend", () => {
     expect(conversation.map((m) => m.role)).toEqual(["user", "assistant", "assistant"]);
   });
 
+  it("sends unproven work back in the same conversation, and records what the agent ran", async () => {
+    const cwd = tmp();
+    writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+    writeFileSync(join(cwd, "a.js"), "1;\n");
+    const change = (id: string) => ({ tool: { id, title: "Edit a.js", kind: "edit" as const, status: "completed" as const, locations: [{ path: join(cwd, "a.js") }] } });
+    const host = memoryHost({
+      turns: [
+        { steps: [change("t1"), { text: "Done." }] },
+        { steps: [{ tool: { id: "t2", title: "npm test", kind: "execute" as const, status: "completed" as const, content: [{ text: "ℹ pass 2\nℹ fail 0" }] } }, { text: "Done, tests pass." }] },
+      ],
+    });
+    const { session } = agentSession(host, { cwd, quality: { sendBack: true } });
+    await session.prompt("change a.js");
+    const events = session.events();
+    expect(events.filter((e) => e.type === "work.returned")).toMatchObject([{ reason: "proof", text: expect.stringContaining("Run the tests for it: npm test") }]);
+    expect(replies(session)).toEqual(["Done.", "Done, tests pass."]);
+    expect(events.filter((e) => e.type === "turn.ended")).toHaveLength(1);
+    expect(session.lastProof).toMatchObject({ verdict: "checked", sentBack: 1, checks: [{ kind: "tests", passed: 2 }] });
+  });
+
   it("keeps one agent process across turns and closes it with the session", async () => {
     const closed = { count: 0 };
     const host = memoryHost({ turns: [{ steps: [{ text: "one" }] }, { steps: [{ text: "two" }] }] }, closed);
@@ -1152,6 +1172,20 @@ describe("Fry's tools for an agent", () => {
       await session.prompt('fry write {"path":"b.txt","content":"x"}');
       expect(seen).toEqual([{ path: "b.txt", content: "x" }]);
       expect(session.approvalArgs("gone")).toBeUndefined();
+    });
+
+    it("counts its edits and commands once, and shows it the quick checks with the next result", async () => {
+      const cwd = tmp();
+      writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+      writeFileSync(join(cwd, "a.js"), "export const a = 1;\n");
+      const { host, spec } = harnessHost({});
+      const { session } = agentSession(host, { model: agentModel(spec), mode: "full", cwd, quality: { checks: true } });
+      await session.prompt('fry write {"path":"new.js","content":"const a = (;"}');
+      // The turn ends with the file broken: that goes back once, though the project's tests are not asked for.
+      expect(session.events().filter((e) => e.type === "work.returned")).toMatchObject([{ reason: "problems", text: expect.stringContaining("SyntaxError") }]);
+      // The agent gets the note, not the user's message a second time.
+      expect(replies(session).at(-1)).toMatch(/^echo: <fry-check>[^]*SyntaxError/);
+      expect(session.lastProof?.files).toMatchObject([{ path: "new.js" }]);
     });
 
     it("starts claude ahead of the first message, and only once", async () => {

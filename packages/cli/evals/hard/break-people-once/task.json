@@ -1,0 +1,12 @@
+{
+  "id": "break-people-once",
+  "title": "A slow comments page",
+  "group": "break-nothing",
+  "split": "dev",
+  "prompt": "The comments page is slow for long discussions. With 300 comments by a dozen people it makes hundreds of requests to the store, because it asks for the same people again for every comment, reply and mention. Please change it so that each person is asked for only once while a page is made. What the page shows must stay the same.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["performance"]
+}

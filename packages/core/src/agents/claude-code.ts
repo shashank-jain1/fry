@@ -257,7 +257,7 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
   let lastResult: string | undefined;
   /** Partial text streamed by claude; whole assistant messages then repeat it, and are skipped. */
   let streamedText = false;
-  const tools = new Map<string, { name: string; title: string; kind: string; locations?: { path: string }[]; content?: ReturnType<typeof toolContent> }>();
+  const tools = new Map<string, { name: string; title: string; kind: string; command?: string; locations?: { path: string }[]; content?: ReturnType<typeof toolContent> }>();
   const controls = new Map<string, (ok: boolean) => void>();
   /** Messages added to the running turn that claude has not taken up yet: claude's uuid → Fry's id. */
   const steering = new Map<string, string>();
@@ -413,10 +413,10 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
           }
           const path = toolPath(input);
           const content = toolContent(name, input);
-          const state = { name, title: toolTitle(name, input, options.cwd), kind: claudeToolKind(name), ...(path ? { locations: [{ path }] } : {}), ...(content ? { content } : {}) };
+          const state = { name, title: toolTitle(name, input, options.cwd), kind: claudeToolKind(name), ...(name === "Bash" && str(input.command) ? { command: str(input.command)! } : {}), ...(path ? { locations: [{ path }] } : {}), ...(content ? { content } : {}) };
           const callId = str(block.id) ?? `tool-${tools.size + 1}`;
           tools.set(callId, state);
-          emit({ type: "tool", callId, status: "in_progress", title: state.title, kind: state.kind, ...(state.locations ? { locations: state.locations } : {}), ...(state.content ? { content: state.content } : {}) });
+          emit({ type: "tool", callId, status: "in_progress", title: state.title, kind: state.kind, ...(state.command ? { command: state.command } : {}), ...(state.locations ? { locations: state.locations } : {}), ...(state.content ? { content: state.content } : {}) });
         }
         return;
       }
@@ -442,7 +442,7 @@ export async function openClaudeCode(spec: AgentSpec, options: AgentOpenOptions,
           const text = resultText(block.content).slice(0, RESULT_CLIP);
           // A successful edit shows its diff; anything else shows what the tool returned.
           const shown = !failed && state.content ? state.content : text ? [{ type: "text" as const, text }] : undefined;
-          emit({ type: "tool", callId, status: failed ? "failed" : "completed", title: state.title, kind: state.kind, ...(state.locations ? { locations: state.locations } : {}), ...(shown ? { content: shown } : {}) });
+          emit({ type: "tool", callId, status: failed ? "failed" : "completed", title: state.title, kind: state.kind, ...(state.command ? { command: state.command } : {}), ...(state.locations ? { locations: state.locations } : {}), ...(shown ? { content: shown } : {}) });
         }
         return;
       }

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import type { NotifyConfig } from "./notify.js";
 import type { GatewayConfig } from "./gateway/core.js";
-import type { BudgetLimits, ContextSettings, Effort, ExecConfig, FallbackChains, PermissionMode, PermissionRules, RoleTable, SandboxConfig } from "@fry/core";
+import type { BudgetLimits, ContextSettings, Effort, ExecConfig, FallbackChains, PermissionMode, PermissionRules, QualitySettings, RoleTable, SandboxConfig } from "@fry/core";
 import type { CustomProviderConfig } from "@fry/providers";
 import type { LiveConfig } from "@fry/live";
 import type { AssistantConfig } from "./assistant/assistant.js";
@@ -18,6 +18,8 @@ export interface FryConfig {
   permissions?: PermissionRules;
   /** How freely the model may ask you things: "normal", "few" (one round in a turn), or "never". */
   questions?: "normal" | "few" | "never";
+  /** What Fry does so that work is right and proven, e.g. `{ "sendBack": true }` (Phase 12). */
+  quality?: QualitySettings | string;
   /** Model calls allowed in one turn. */
   maxSteps?: number;
   /** A cheap model for session titles (and summaries, with context.summaryModel "small"). */
@@ -43,9 +45,9 @@ export interface FryConfig {
   ollama?: boolean;
   /** Models to try when a model fails before answering; `"*"` applies to any model without its own chain. */
   fallback?: FallbackChains;
-  /** Role → model: planner, editor, reviewer, summariser, guardian, oracle. A project may set its own. */
   /** Commands manager mode runs to verify a task (from a trusted project's .fry/settings.json). */
   checks?: string[];
+  /** Role → model: planner, editor, reviewer, summariser, guardian, oracle. A project may set its own. */
   roles?: RoleTable;
   /** Your own short names for models, e.g. `"fast": "groq/openai/gpt-oss-120b"`. */
   aliases?: Record<string, string>;
@@ -87,6 +89,7 @@ export function withProjectSettings(config: FryConfig, cwd: string, trusted = fa
     if (project.mode) ignored.push(`mode "${project.mode}"`);
     if (Array.isArray(project.checks) && project.checks.length > 0) ignored.push(`${project.checks.length} check command(s)`);
   }
+  if (!trusted && project.quality !== undefined) ignored.push("quality");
   // An agent backend is a program run with the user's rights: only a trusted folder may pick one.
   const projectModel = typeof project.model === "string" && project.model.trim() && (trusted || !namesAgentBackend(project.model, config.aliases)) ? project.model.trim() : undefined;
   if (!projectModel && typeof project.model === "string") ignored.push(`model "${project.model}"`);
@@ -103,6 +106,7 @@ export function withProjectSettings(config: FryConfig, cwd: string, trusted = fa
       ...(trusted && Array.isArray(project.checks) ? { checks: project.checks.filter((c: unknown): c is string => typeof c === "string") } : {}),
       ...(trusted && project.mode && !config.mode ? { mode: project.mode } : {}),
       ...(roles ? { roles } : {}),
+      ...(trusted && project.quality !== undefined ? { quality: project.quality } : {}),
       permissions,
     },
     ignored,

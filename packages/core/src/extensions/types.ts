@@ -20,6 +20,8 @@ export interface SkillInfo {
   description: string;
   /** Absolute folder holding SKILL.md; relative references in the skill resolve against it. */
   dir: string;
+  /** The instructions of a skill that comes with Fry and has no folder. */
+  body?: string;
   /** Advisory; shown to the user, never used to widen permissions. */
   allowedTools?: string[];
   source: ExtensionSource;

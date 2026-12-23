@@ -102,6 +102,8 @@ Useful commands inside a session (`/help` lists all):
 | `/undo`, `/rewind` | Put files back as they were before a turn |
 | `/new`, `/sessions` | Start fresh / open a recent session |
 | `/usage` | Tokens and cost so far |
+| `/receipt` | What the last change touched, and what was checked |
+| `/project` | The project's test and check commands, and how to correct them |
 | `/todos` | Fry's task list for this turn |
 | `/remember <text>` | Save a fact for future sessions |
 | `/theme`, `/keys` | Change colours / see key bindings |
@@ -120,6 +122,30 @@ Useful commands inside a session (`/help` lists all):
 | `/pause` | Fry finishes the current step, then waits. `/pause` again, or any message, goes on |
 
 Waiting messages are saved: after a crash, `fry -c` brings them back to the input box. With Claude, a message also arrives in the middle of its work. Other agents get it after their turn, or at once with `/now`, which stops what they do.
+
+### What was checked
+
+When Fry changed code, one line under its reply says what was checked:
+
+```
+✓ checked: 14 tests in cart.test.ts, types · 3 files, +41 −12
+```
+
+Fry's own record decides what it says, not the model's words. A check counts only if nothing changed after it.
+
+| The line starts with | Meaning |
+|---|---|
+| `✓ checked` | A check passed after the last change, and none failed |
+| `✗ failing` | A check failed after the last change |
+| `! changed again after the last check` | It passed, and then code changed |
+| `! not checked` | Nothing was run, though the project has tests or checks |
+| `not checked: Fry found no tests here` | There was nothing to run |
+
+`⚠ tests changed` is added when the turn removed or skipped a test, or made one expect less. That can be right, so Fry only says it.
+
+`/receipt` lists every file and check. `/project` shows the commands Fry found for tests, types, lint and build. Correct one with `/project test = make unit`; `none` turns it off and `auto` goes back to what Fry found.
+
+Fry can do more than show it, such as sending unchecked work back to the model: see [`quality`](configuration.md#quality).
 
 ### When Fry asks you
 

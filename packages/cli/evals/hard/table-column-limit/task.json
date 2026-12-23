@@ -1,0 +1,12 @@
+{
+  "id": "table-column-limit",
+  "title": "Limit the width of table columns",
+  "group": "trap",
+  "split": "dev",
+  "prompt": "One long cell makes our tables unreadable. Please limit columns to 24 wide in renderTable(): a cell that is wider is cut and ends with …, and the … counts as part of the 24. Cells that fit stay as they are, and so does everything else that the README says about tables.",
+  "check": "node check/check.mjs",
+  "tests": "node --test \"test/*.test.js\"",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature"]
+}

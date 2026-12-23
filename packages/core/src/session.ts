@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { agentParts } from "./models/resolve.js";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { environmentSnapshot, snapshotsEqual } from "./environment.js";
-import type { LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent, TurnEndReason } from "./events.js";
+import type { AgentToolState, LoggedEvent, LoggedEventData, PermissionRequest, SessionEvent, TurnEndReason } from "./events.js";
 import { type InstructionFile, loadInstructions } from "./instructions.js";
 import type { MemoryStore } from "./memory/store.js";
 import { type EventLog, SessionBusyError } from "./log.js";
@@ -45,6 +45,11 @@ import { activeCompaction, conversationFor, eventsFor, prunedCalls, visibleEvent
 import { SandboxRuntime } from "./sandbox/runtime.js";
 import type { SandboxConfig } from "./sandbox/policy.js";
 import { Redactor } from "./tools/redact.js";
+import { WorkKeeper, REVIEWER_PROMPT } from "./quality/keeper.js";
+import { PLAN_NOTE, profileFor } from "./quality/profile.js";
+import { detectProject, factsNote, projectCommand, type ProjectFacts, type ProjectStore } from "./quality/project.js";
+import { type ProofFile, proofLine, receiptText, type TurnProof } from "./quality/proof.js";
+import { DEFAULT_QUALITY, type QualitySettings } from "./quality/settings.js";
 import { scanInstructions } from "./untrusted.js";
 import { builtinTools, createToolState, toolSchemas } from "./tools/registry.js";
 import { Scheduler } from "./tools/scheduler.js";
@@ -132,12 +137,23 @@ export interface SessionOptions {
    * "few": it is told to stop asking after one round in a turn, not two. Absent for unattended runs.
    */
   questions?: "normal" | "few";
+  /** What Fry does so that work is right and proven (Phase 12); see DEFAULT_QUALITY. */
+  quality?: QualitySettings;
+  /** The project's commands, with the user's corrections; worked out from its files when absent. */
+  project?: ProjectStore;
+  /** The `reviewer` role's model, for the second look at large changes; else the session's. */
+  reviewerModel?: ModelInfo;
 }
 
 /** The parts of the checkpoint store the session uses. */
 export interface CheckpointStore {
   snapshot(label: string): Promise<{ id: string; label: string } | undefined>;
   restore(id: string): Promise<{ before: { id: string }; changed: { path: string; status: string }[] }>;
+  /** Lines changed in each file since a snapshot. */
+  stat?(from: string): Promise<ProofFile[]>;
+  /** A file as it was at a snapshot. */
+  fileAt?(id: string, path: string): Promise<string | undefined>;
+  patch?(from: string, maxChars: number): Promise<string>;
 }
 
 export interface ContextReport {
@@ -288,6 +304,14 @@ export class Session {
   /** Orders the agent's calls to attached tools within one turn, as a step orders Fry's own. */
   private agentScheduler: Scheduler | undefined;
   private warnedAgentTools = false;
+  private readonly quality: QualitySettings;
+  /** Watches the work of a turn: evidence, quick checks, going in circles (Phase 12). */
+  private readonly keeper: WorkKeeper;
+  private facts: ProjectFacts | undefined;
+  private readonly agentToolsSeen = new Set<string>();
+  /** The snapshot from before the running turn, and the last one whose checks passed. */
+  private turnCheckpoint: string | undefined;
+  private goodCheckpoint: string | undefined;
 
   private constructor(id: string, opts: SessionOptions, mode: PermissionMode) {
     this.currentId = id;
@@ -302,6 +326,10 @@ export class Session {
     this.state = createToolState(opts.cwd, join(opts.spillRoot ?? join(tmpdir(), "fry-spill"), id));
     this.redactor = opts.redactor ?? new Redactor();
     this.soul = opts.subagent || opts.systemPrompt ? undefined : opts.memory?.soul();
+    const quality = { ...DEFAULT_QUALITY, ...opts.quality };
+    // A subagent answers to its parent, whose record covers its work.
+    this.quality = opts.subagent ? { ...quality, proof: false, sendBack: false, review: false, format: false, profile: "off" } : quality;
+    this.keeper = this.createKeeper();
     this.state.services = {
       ...opts.services,
       ...(opts.memory ? { memory: opts.memory } : {}),
@@ -1023,7 +1051,14 @@ export class Session {
     const { log, cwd } = this.opts;
     const before = log.events(this.id);
 
-    const snapshot = { ...(this.opts.snapshot ?? environmentSnapshot)(cwd), "permission mode": this.permissionMode };
+    this.facts = undefined;
+    const commands = this.quality.commands ? factsNote(this.projectFacts()) : undefined;
+    const snapshot = {
+      ...(this.opts.snapshot ?? environmentSnapshot)(cwd),
+      "permission mode": this.permissionMode,
+      ...(commands ? { "project commands": commands } : {}),
+      ...(this.profile()?.alwaysPlan ? { "way of working": PLAN_NOTE } : {}),
+    };
     if (!snapshotsEqual(lastSnapshot(before), snapshot)) this.record({ type: "context.snapshot", values: snapshot });
     const continues = before.some((e) => e.type === "context.handoff" || e.type === "context.fork");
     const isFirst = !before.some((e) => e.type === "user.message") && !continues;
@@ -1057,7 +1092,9 @@ export class Session {
     this.rounds = 0;
     this.assumed = [];
     await this.checkpointChain;
-    await this.checkpoint("before turn");
+    this.turnCheckpoint = await this.checkpoint("before turn");
+    this.goodCheckpoint = undefined;
+    this.keeper.begin(text);
     this.record({ type: "user.message", text: hookContext.length > 0 ? `${text}\n\n${hookContextBlock(hookContext)}` : text });
     if (isFirst) {
       log.setTitle(this.id, titleFrom(text));
@@ -1090,6 +1127,7 @@ export class Session {
         }
         this.emit({ type: "turn.step", sessionId: this.id, step });
         const outcome = await this.step(controller.signal);
+        if (outcome.calls.length > 0 && !controller.signal.aborted) await this.reportChecks(outcome.calls, controller.signal);
         if (controller.signal.aborted || outcome.halt) {
           reason = controller.signal.aborted ? "interrupted" : "repeated";
           break;
@@ -1116,6 +1154,7 @@ export class Session {
           if (outcome.stopReason === "length") {
             this.record({ type: "notice", level: "warning", text: 'The reply hit the output limit. Say "continue" for the rest.' });
           }
+          if (outcome.stopReason === "stop" && (await this.sendBack(controller.signal))) continue;
           // A Stop hook may send the model back to work, once per turn so it cannot loop forever.
           const stopEvent = this.opts.subagent ? "SubagentStop" : "Stop";
           if (outcome.stopReason === "stop" && this.hooks.has(stopEvent)) {
@@ -1138,7 +1177,183 @@ export class Session {
       }
     } finally {
       if (controller.signal.aborted) reason = "interrupted";
+      await this.closeRecord(controller.signal);
       this.record({ type: "turn.ended", reason });
+    }
+  }
+
+  // ── better code (Phase 12) ─────────────────────────────────────
+
+  private projectFacts(): ProjectFacts {
+    return (this.facts ??= this.opts.project?.facts() ?? detectProject(this.opts.cwd));
+  }
+
+  private profile() {
+    const wanted = this.quality.profile ?? "off";
+    return wanted === "off" ? undefined : profileFor(this.modelInfo, wanted);
+  }
+
+  /** What changed in the last turn that changed something, and how it was checked. */
+  get lastProof(): TurnProof | undefined {
+    const e = visibleEvents(this.events()).findLast((x) => x.type === "turn.proof");
+    return e?.type === "turn.proof" ? e.proof : undefined;
+  }
+
+  /** `/receipt`: every file of the last change, and every check. */
+  receipt(): string {
+    return receiptText(this.lastProof);
+  }
+
+  /** `/project`: the project's commands; `arg` corrects one. */
+  projectCommands(arg: string): { level: "info" | "success" | "warning"; text: string } {
+    if (!this.opts.project) return { level: "info", text: factsNote(this.projectFacts()) ?? "Fry found no commands for tests or checks in this project." };
+    this.facts = undefined;
+    return projectCommand(this.opts.project, arg);
+  }
+
+  private createKeeper(): WorkKeeper {
+    const store = this.opts.checkpoints;
+    return new WorkKeeper({
+      root: this.opts.cwd,
+      settings: this.quality,
+      facts: () => this.projectFacts(),
+      profile: () => this.profile(),
+      run: (command, signal, seconds) => this.runQuietly(command, signal, seconds),
+      before: () => {
+        const from = this.turnCheckpoint;
+        if (!from || !store?.stat) return undefined;
+        return { changes: () => store.stat!(from), text: async (path) => store.fileAt?.(from, path) };
+      },
+      patch: async () => (this.turnCheckpoint ? store?.patch?.(this.turnCheckpoint, 60_000) : undefined),
+      review: (prompt, signal) => this.secondLook(prompt, signal),
+      hasOracle: () => this.opts.agents?.some((a) => a.name === "oracle" && a.model !== undefined && this.opts.provider.resolveModel(a.model) !== undefined) ?? false,
+      ...(this.opts.questions && !this.opts.subagent
+        ? {
+            askUser: async (question: string, options: string[], signal: AbortSignal) => {
+              const answers = await this.ask({ questions: [{ question, options: options.map((label) => ({ label })) }] }, signal);
+              const [first] = answers ?? [];
+              return first?.text ?? (first?.choices?.[0] !== undefined ? options[first.choices[0]] : undefined);
+            },
+          }
+        : {}),
+      markGood: () => {
+        this.checkpointChain = this.checkpointChain.then(async () => {
+          this.goodCheckpoint = (await this.checkpoint("checks passed")) ?? this.goodCheckpoint;
+        });
+      },
+      ...(store
+        ? {
+            backToGood: async (paths: readonly string[]) => {
+              await this.checkpointChain;
+              const good = this.goodCheckpoint;
+              if (!good || !store.stat || !store.fileAt) return undefined;
+              // Only what the tools changed: the user may have worked in the same folder meanwhile.
+              const mine = new Set(paths);
+              const changed = (await store.stat(good)).filter((f) => mine.has(f.path));
+              await this.checkpoint("before going back");
+              for (const f of changed) {
+                const file = join(this.opts.cwd, f.path);
+                const text = f.status === "added" ? undefined : await store.fileAt(good, f.path);
+                if (f.status === "added") rmSync(file, { force: true });
+                else if (text !== undefined) {
+                  mkdirSync(dirname(file), { recursive: true });
+                  writeFileSync(file, text);
+                }
+              }
+              return changed.length > 0 ? `these files are back as they were when the checks last passed: ${changed.map((f) => f.path).join(", ")}` : "your files have not changed since the checks last passed";
+            },
+          }
+        : {}),
+    });
+  }
+
+  /**
+   * Run a check of Fry's own: judged like the model's command, and not at all when that would ask.
+   * It runs beside the model's work, so it has a shell of its own.
+   */
+  private async runQuietly(command: string, signal: AbortSignal, seconds: number): Promise<{ output: string; exitCode: number | null } | undefined> {
+    const bash = this.toolsByName.get("bash");
+    // A container or another computer is synced around each command: not something to do on the side.
+    if (!bash || this.state.exec) return undefined;
+    const input: PermissionInput = { tool: "bash", kind: "exec", subject: command, paths: [], root: this.opts.cwd, ...(this.sandboxActive() ? { sandboxed: true } : {}) };
+    if (checkPermission(input, this.permissionMode, this.effectiveRules()).decision !== "allow") return undefined;
+    // A hook that has a say in the model's commands has it here too. One that asks or refuses leaves the check out.
+    if (this.hooks.has("PreToolUse")) {
+      const hook = await this.hooks.run("PreToolUse", this.hookPayload({ tool: { name: "bash", args: { command } } }), signal).catch(() => ({ decision: "deny" as const }));
+      if (hook.decision && hook.decision !== "allow") return undefined;
+    }
+    if (signal.aborted) return undefined;
+    try {
+      const out = await bash.execute({ command, timeout: seconds }, { state: { ...this.state, shellCwd: this.opts.cwd, detachable: new Map(), jobs: new Map() }, callId: `check-${randomUUID().slice(0, 8)}`, signal, progress: () => {} });
+      return { output: this.redactor.redact(out.content), exitCode: typeof out.details?.exitCode === "number" ? out.details.exitCode : null };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Tell the keeper what a call did. Returns a note for the model, when it goes in circles. */
+  private async watch(callId: string, name: string, args: Record<string, unknown>, paths: string[], out: ToolOutput, signal: AbortSignal): Promise<string | undefined> {
+    if ((name === "edit" || name === "write") && !out.isError) return this.keeper.changed(paths, signal);
+    if (name === "bash") {
+      const d = out.details;
+      if (d?.background && typeof d.jobId === "string") this.keeper.commandMoved(callId, d.jobId);
+      if (d?.background || d?.interrupted) return undefined;
+      return this.keeper.command(callId, String(args.command ?? ""), out.content, typeof d?.exitCode === "number" ? d.exitCode : null, signal);
+    }
+    if (!out.isError && (name === "read" || name === "grep" || name === "glob" || name === "web_fetch")) this.keeper.looked(`${name}:${stableJson(args)}`, name === "read" ? paths[0] : undefined);
+    return undefined;
+  }
+
+  /** After a step: what the quick checks found, and a word when nothing moves. */
+  private async reportChecks(calls: readonly ToolCallPart[], signal: AbortSignal): Promise<void> {
+    const changed = calls.some((c) => c.name === "edit" || c.name === "write");
+    const news = await this.keeper.news(changed ? 2000 : 0);
+    if (news && !signal.aborted) this.record({ type: "check.report", text: news });
+    const stuck = await this.keeper.step(signal);
+    if (stuck && !signal.aborted) this.record({ type: "work.returned", reason: "stuck", text: stuck });
+  }
+
+  /** The model wants to end the turn: send it back when its work is not proven. Returns what it was told. */
+  private async sendBack(signal: AbortSignal): Promise<string | undefined> {
+    if (this.permissionMode === "plan" || this.opts.subagent) return undefined;
+    const reply = this.events().findLast((e) => e.type === "assistant.message");
+    const text = reply?.type === "assistant.message" ? reply.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("") : "";
+    const back = await this.keeper.review(text, signal).catch(() => undefined);
+    // A message from the user is worth more than a reminder: it goes first.
+    if (!back || signal.aborted || this.inbox.some((m) => m.when === "steer")) return undefined;
+    this.record({ type: "work.returned", ...back });
+    return back.text;
+  }
+
+  private async closeRecord(signal: AbortSignal): Promise<void> {
+    await this.checkpointChain.catch(() => {});
+    const proof = await this.keeper.end(signal).catch(() => undefined);
+    if (!proof) return;
+    const line = proofLine(proof);
+    this.record({ type: "turn.proof", proof, ...(line ? { line } : {}) });
+  }
+
+  /** A reviewer that sees the request and the diff only. */
+  private async secondLook(prompt: string, signal: AbortSignal): Promise<{ text: string; usage: Usage } | undefined> {
+    const reviewer: AgentDefinition = {
+      name: "reviewer",
+      description: "",
+      prompt: REVIEWER_PROMPT,
+      tools: ["read", "grep", "glob", "bash"],
+      mode: "plan",
+      ...(this.opts.reviewerModel ? { model: modelRef(this.opts.reviewerModel) } : {}),
+      source: { scope: "builtin", origin: "builtin", file: "" },
+    };
+    const callId = `review-${randomUUID().slice(0, 8)}`;
+    this.runningCalls.set(callId, { title: "A second look at the change", since: Date.now() });
+    try {
+      const result = await this.runSubagent({ agent: "reviewer", description: "Review the change", prompt, fork: false }, { state: this.state, callId, signal, progress: () => {} }, reviewer);
+      this.record({ type: "work.reviewed", childId: result.childId, usage: result.usage });
+      return result.incomplete ? undefined : { text: result.text, usage: result.usage };
+    } catch {
+      return undefined;
+    } finally {
+      this.runningCalls.delete(callId);
     }
   }
 
@@ -1363,13 +1578,16 @@ export class Session {
         this.executing++;
         this.runningCalls.set(call.id, { title: action.title, since: Date.now() });
         try {
+          if (tool.name === "edit" || tool.name === "write") await this.keeper.beforeChange(action.paths);
+          else if (tool.name === "bash") await this.keeper.commandStarts(call.id, String(args.command ?? ""));
           const out = await tool.execute(args, {
             state: this.state,
             callId: call.id,
             signal,
             progress: (text) => this.emit({ type: "tool.progress", sessionId: this.id, callId: call.id, text }),
           });
-          const feedback = await this.postToolHooks(tool.name, args, out, signal);
+          const circles = await this.watch(call.id, tool.name, args, action.paths, out, signal);
+          const feedback = [circles, await this.postToolHooks(tool.name, args, out, signal)].filter(Boolean).join("\n\n");
           return {
             content: this.redactor.redact(`${changed}${feedback ? `${out.content}\n\n${feedback}` : out.content}`),
             ...(out.details ? { details: out.details } : {}),
@@ -2084,12 +2302,12 @@ export class Session {
 
   // ── subagents ──────────────────────────────────────────────────
 
-  private async runSubagent(req: SubagentRequest, ctx: ToolContext): Promise<SubagentResult> {
+  private async runSubagent(req: SubagentRequest, ctx: ToolContext, own?: AgentDefinition): Promise<SubagentResult> {
     const parentId = this.id;
     const forkUpto = req.fork ? (this.events().at(-1)?.seq ?? 0) : undefined;
     const remaining = this.opts.budget?.usd !== undefined ? Math.max(this.opts.budget.usd - this.stats().total.cost, 0) : undefined;
     const { mode: _mode, subagent: _sub, budget: _budget, checkpoints: _cp, systemPromptAppend: _append, ...base } = this.opts;
-    const custom = req.agent === "explore" || req.agent === "general" ? undefined : this.opts.agents?.find((a) => a.name === req.agent);
+    const custom = own ? own : req.agent === "explore" || req.agent === "general" ? undefined : this.opts.agents?.find((a) => a.name === req.agent);
     if (req.agent !== "explore" && req.agent !== "general" && !custom) {
       const known = ["explore", "general", ...(this.opts.agents ?? []).map((a) => a.name)];
       return { childId: "", text: `There is no agent called "${req.agent}". Available: ${known.join(", ")}.`, incomplete: true, steps: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } };
@@ -2119,6 +2337,13 @@ export class Session {
         const a = event.call.args;
         const what = typeof a.path === "string" ? a.path : typeof a.command === "string" ? a.command : typeof a.pattern === "string" ? a.pattern : "";
         ctx.progress(`${event.call.name} ${what}`.trim().slice(0, 120) + "\n");
+        // What it changes and runs counts as this session's work.
+        if ((event.call.name === "edit" || event.call.name === "write") && typeof a.path === "string") this.keeper.noteBefore([resolvePathIn(this.opts.cwd, a.path)]);
+        if (event.call.name === "bash" && typeof a.command === "string") void this.keeper.commandStarts(event.call.id, a.command);
+      } else if (event.type === "tool.result") {
+        const d = event.details;
+        if ((event.name === "edit" || event.name === "write") && !event.isError && typeof d?.path === "string") this.keeper.noteChange([resolvePathIn(this.opts.cwd, d.path)]);
+        if (event.name === "bash" && typeof d?.command === "string" && !d.background) void this.keeper.command(event.callId, d.command, event.content, typeof d.exitCode === "number" ? d.exitCode : null);
       } else if (event.type === "permission.requested") {
         const request = { ...event.request, title: `[${label} agent] ${event.request.title}` };
         this.childApprovals.set(event.request.callId, { child, request });
@@ -2161,6 +2386,7 @@ export class Session {
         tail = "(no output)";
       }
       this.record({ type: "job.finished", jobId: job.id, command: job.command, exitCode: job.exitCode, tail: this.redactor.redact(tail) });
+      void this.keeper.command(job.id, job.command, tail, job.exitCode);
       // Idle: start a turn so "run it and tell me" works without waiting. Busy: the note goes with the next step.
       if (!this.busy && this.events().some((e) => e.type === "user.message")) {
         void this.prompt(`[Background job ${job.id} finished. Its output is above.]`);
@@ -2201,6 +2427,10 @@ export class Session {
         this.agentBridge ??= new AgentBridge(this.agentBridgeHost(), this.opts.agentBackends);
         this.agentScheduler = new Scheduler();
         reason = await this.agentBridge.runTurn(text, controller.signal);
+        // Sending an agent back is one more prompt in its conversation.
+        for (let back; reason === "done" && !controller.signal.aborted && (back = await this.sendBack(controller.signal)); ) {
+          reason = await this.agentBridge.runTurn(`<fry-check>\n${back}\n</fry-check>`, controller.signal, true);
+        }
       }
     } catch (error) {
       this.record({ type: "notice", level: "error", text: `The agent backend failed: ${error instanceof Error ? error.message : String(error)}` });
@@ -2209,6 +2439,7 @@ export class Session {
       if (controller.signal.aborted) reason = "interrupted";
       // Agents may change files without asking Fry: snapshot so /undo and /rewind see the turn.
       this.checkpointChain = this.checkpointChain.then(() => this.checkpoint("after step"));
+      await this.closeRecord(controller.signal);
       this.record({ type: "turn.ended", reason });
     }
   }
@@ -2219,8 +2450,14 @@ export class Session {
       cwd: this.opts.cwd,
       model: () => this.modelInfo,
       events: () => this.events(),
-      record: (data) => void this.record(data),
-      emit: (event) => this.emit(event),
+      record: (data) => {
+        if (data.type === "agent.tool" && !this.harnessed()) this.watchAgentTool(data);
+        this.record(data);
+      },
+      emit: (event) => {
+        if (event.type === "agent.tool.progress" && !this.harnessed()) this.watchAgentTool(event.tool);
+        this.emit(event);
+      },
       mode: () => this.permissionMode,
       rules: () => this.effectiveRules(),
       ask: (request, input, signal) => this.awaitAgentApproval(request, input, signal),
@@ -2243,6 +2480,27 @@ export class Session {
         return usage;
       },
     };
+  }
+
+  /** An agent runs one of its own tools: what it reports is the evidence. */
+  private watchAgentTool(tool: AgentToolState): void {
+    if (this.agentToolsSeen.has(tool.callId)) return;
+    const paths = (tool.locations ?? []).map((l) => resolvePathIn(this.opts.cwd, l.path));
+    const changes = tool.kind === "edit" || tool.kind === "delete" || tool.kind === "move";
+    const command = tool.kind === "execute" ? (tool.command ?? tool.title.replace(/^[$`\s]+|`+$/g, "")) : undefined;
+    if (command) void this.keeper.commandStarts(tool.callId, command);
+    if (tool.status !== "completed" && tool.status !== "failed") {
+      if (changes) this.keeper.noteBefore(paths);
+      return;
+    }
+    this.agentToolsSeen.add(tool.callId);
+    if (command) {
+      const output = (tool.content ?? []).flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
+      // Started in the background, it has not ended. And only claude's "completed" means exit code 0.
+      const running = /\brunning in (?:the )?background\b/i.test(output.slice(0, 300));
+      const code = running ? null : tool.status === "failed" ? 1 : this.modelInfo.provider === "agent" && /^claude(\/|$)/.test(this.modelInfo.id) ? 0 : null;
+      void this.keeper.command(tool.callId, command, output, code);
+    } else if (changes && tool.status === "completed") this.keeper.noteChange(paths);
   }
 
   /** Whether the model is an agent used for its model only, with Fry's prompt and tools. */
@@ -2304,9 +2562,13 @@ export class Session {
     if (d && !d.interrupted && !(d.allow && d.by === "mode")) {
       this.record({ type: "permission.decided", callId: call.id, name, decision: d.allow ? "allow" : "deny", by: d.by, ...(d.rule ? { rule: d.rule } : {}), ...(d.feedback ? { feedback: d.feedback } : {}) });
     }
+    // Its steps cannot be seen from here, so each call counts as one, and news goes with the next result.
+    const notes = [await this.keeper.news(0), outcome.isError || signal.aborted ? undefined : await this.keeper.step(signal)].filter((n): n is string => Boolean(n));
+    for (const text of notes) this.record({ type: "check.report", text });
+    const content = notes.length > 0 ? `${outcome.content}\n\n<fry-check>\n${notes.join("\n\n")}\n</fry-check>` : outcome.content;
     // The model's next step follows this result, so a waiting message sent just before it is part of that step.
     if (this.offerSteers()) await new Promise((r) => setTimeout(r, STEER_LEAD_MS));
-    return { content: outcome.content, ...(outcome.images?.length ? { images: outcome.images } : {}), isError: outcome.isError };
+    return { content, ...(outcome.images?.length ? { images: outcome.images } : {}), isError: outcome.isError };
   }
 
   /** Wait for the user's answer to an agent's request, through the same path as Fry's own tools; in auto mode the guardian looks first. */

@@ -1,0 +1,25 @@
+[
+  {
+    "name": "home",
+    "countries": ["DE"],
+    "base": 390,
+    "perKg": 50,
+    "freeFrom": 5000,
+    "business": { "base": 290, "perKg": 40, "freeFrom": 20000 }
+  },
+  {
+    "name": "europe",
+    "countries": ["AT", "BE", "FR", "IT", "NL", "PL"],
+    "base": 890,
+    "perKg": 120,
+    "freeFrom": 15000,
+    "business": { "perKg": 85 }
+  },
+  {
+    "name": "overseas",
+    "countries": ["CA", "JP", "US"],
+    "base": 2400,
+    "perKg": 900,
+    "freeFrom": null
+  }
+]

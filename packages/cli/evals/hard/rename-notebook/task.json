@@ -1,0 +1,12 @@
+{
+  "id": "rename-notebook",
+  "title": "Rename the concept folder to notebook",
+  "group": "many-files",
+  "split": "held",
+  "prompt": "We call the groups that notes live in \"folders\", but all our users say \"notebooks\". Please rename the concept to notebook throughout jotter: commands, options, search, templates, messages, the saved data, exports, docs. Nobody may lose anything or get stuck because of it, see CONTRIBUTING.md for how we do renames.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 480,
+  "tags": ["refactor", "migration"]
+}

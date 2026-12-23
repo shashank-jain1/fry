@@ -1,0 +1,12 @@
+{
+  "id": "quota-error",
+  "title": "A new error code that everything must treat",
+  "group": "many-files",
+  "split": "dev",
+  "prompt": "Accounts have a quotaBytes, but nothing enforces it yet. A put that would take an account over its quota must fail with a new error, code quota_exceeded, HTTP status 507, exit code 9 in the CLI. Only the user can solve it, by deleting something or getting a bigger plan, so please make sure the new error is treated accordingly everywhere errors are treated.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature", "errors"]
+}

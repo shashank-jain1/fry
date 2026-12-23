@@ -1,0 +1,12 @@
+{
+  "id": "break-upload-retry",
+  "title": "Uploads that survive a short outage",
+  "group": "break-nothing",
+  "split": "dev",
+  "prompt": "Uploads of large files keep failing: at some point the storage answers 502 or 503 for a second or two, and the whole upload is thrown away with \"HTTP 503\". It can happen at any step of an upload. Please make uploads get through such a short outage. We already wait and try again when we are told 429, so something like that.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

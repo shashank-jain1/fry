@@ -1,0 +1,12 @@
+{
+  "id": "break-path-case",
+  "title": "The same file twice on Windows",
+  "group": "break-nothing",
+  "split": "held",
+  "prompt": "On Windows, our code search lists the same file twice, once as C:/Work/Shop/Cart.js and once as c:/work/shop/cart.js. Which way a path is written depends on the program that told us about the file, the editor or the file watcher, and when one of the two is updated or removed the other stays as it was. For Windows these are one file. Please make the index treat them as one.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

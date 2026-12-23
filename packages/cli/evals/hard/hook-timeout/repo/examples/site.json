@@ -1,0 +1,11 @@
+{
+  "folder": "content",
+  "pollInterval": 0.5,
+  "debounceMs": 500,
+  "hookDefaults": { "retries": 1 },
+  "hooks": [
+    { "on": "start", "run": "npm ci", "onFailure": "stop" },
+    { "on": "change", "run": "npm run build", "onFailure": "stop" },
+    { "on": "change", "run": "rsync -a dist/ web:/srv/site/", "retries": 3 }
+  ]
+}

@@ -106,9 +106,14 @@ export function expandCommand(cmd: CommandInfo, args: string): string {
   const all = args.trim();
   const words = splitWords(all);
   const usesArgs = /\$ARGUMENTS|\$[1-9]/.test(cmd.body);
-  let text = cmd.body.replace(/\$ARGUMENTS|\$([1-9])/g, (_match, n: string | undefined) => (n ? (words[Number(n) - 1] ?? "") : all));
+  const fill = (part: string) => part.replace(/\$ARGUMENTS|\$([1-9])/g, (_match, n: string | undefined) => (n ? (words[Number(n) - 1] ?? "") : all));
+  // Only the template's own !`…` asks for a command; the same marks in what was typed are just text.
+  let text = cmd.body
+    .split(/(!`[^`\n]+`)/)
+    .map((part, i) => (i % 2 ? `(Run \`${fill(part.slice(2, -1)).trim()}\` with bash to get this information.)` : fill(part)))
+    .join("");
   if (!usesArgs && all) text += `\n\nArguments: ${all}`;
-  return text.replace(/!`([^`\n]+)`/g, (_match, command: string) => `(Run \`${command.trim()}\` with bash to get this information.)`);
+  return text;
 }
 
 /** Split arguments into words like a shell does for simple quoting: 'a b', "a b", and \x outside single quotes. */

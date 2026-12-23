@@ -13,6 +13,7 @@ import {
   type HooksConfig,
   loadAgents,
   loadCommands,
+  HABITS,
   loadSkills,
   McpManager,
   type McpServerConfig,
@@ -46,6 +47,8 @@ export interface LoadedExtensions {
 }
 
 export interface ExtensionOptions {
+  /** Add the four habits (Phase 12 §6) as skills. */
+  habits?: boolean;
   cwd: string;
   configDir: string;
   trusted: boolean;
@@ -60,6 +63,8 @@ export interface ExtensionOptions {
 export function loadExtensions(opts: ExtensionOptions): LoadedExtensions {
   const where = { cwd: opts.cwd, home: opts.home ?? homedir(), configDir: opts.configDir };
   const skills = loadSkills(where);
+  // The user's own skill of the same name wins.
+  if (opts.habits) skills.skills.push(...HABITS.filter((h) => !skills.skills.some((s) => s.name === h.name)));
   const commands = loadCommands(where);
   const agents = loadAgents(where);
   const warnings = [...skills.warnings, ...commands.warnings, ...agents.warnings];

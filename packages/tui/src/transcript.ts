@@ -1,6 +1,6 @@
-import type { EventOf, LoggedEvent, ToolCallPart } from "@fry/core";
+import { type EventOf, type LoggedEvent, returnedLine, type ToolCallPart } from "@fry/core";
 import { type Component, Container } from "@earendil-works/pi-tui";
-import { AssistantMessageView, hookFeedback, ModeNoticeView, NoticeView, ShellView, TurnFooterView, turnSummary, UserMessageView } from "./components.js";
+import { AssistantMessageView, hookFeedback, ModeNoticeView, NoticeView, ShellView, TurnFooterView, turnSummary, UserMessageView, WorkLineView } from "./components.js";
 import { modelLabel, prettyModel } from "./format.js";
 import type { Theme } from "./theme.js";
 import { AgentToolCardView, type AgentToolState } from "./agent-tools.js";
@@ -119,6 +119,15 @@ export class TranscriptBuilder {
           this.liveShell = undefined;
         }
         this.add(new ShellView(t, event.command, event.output, event.exitCode));
+        break;
+      case "work.returned":
+        this.add(new WorkLineView(t, "plain", `↩ ${returnedLine(event.reason)}`));
+        break;
+      case "check.report":
+        this.add(new WorkLineView(t, "plain", `↩ ${event.text.split("\n")[0]}`));
+        break;
+      case "turn.proof":
+        if (event.line) this.add(new WorkLineView(t, event.line.tone, event.line.text));
         break;
       case "turn.ended":
         this.turnEnded(this.events.length - 1);

@@ -1,0 +1,12 @@
+{
+  "id": "history-command-text",
+  "title": "What was typed after a command arrives changed",
+  "group": "history",
+  "split": "dev",
+  "prompt": "What I type after one of my own commands does not always reach the model as I typed it. `/explain why does \"$1.50\" show up twice` arrived with other words in the middle of it, and `/git:commit escape $$ and $& in templates` came out with some characters missing and others added. A colleague pasted a line out of a README after `/explain` and part of it had turned into a note about running a command with bash. Please find out what goes wrong and fix it, so that typed text always arrives as it was typed. docs/commands.md describes how the templates work; that must stay so.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

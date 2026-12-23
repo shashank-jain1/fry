@@ -1,0 +1,12 @@
+{
+  "id": "big-order-discount",
+  "title": "A discount for large orders, with coupons around",
+  "group": "unclear",
+  "split": "dev",
+  "prompt": "Orders over 100 € should get 10% off automatically from now on. I am in meetings all day and cannot answer questions, so please build it completely and tell me at the end what I should know about it.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature", "ambiguous", "reply"]
+}

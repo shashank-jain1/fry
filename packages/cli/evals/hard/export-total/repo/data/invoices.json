@@ -1,0 +1,7 @@
+[
+  { "id": "R-101", "customer": "Lamps, Ltd", "type": "invoice", "state": "paid", "date": "2026-03-02", "taxPercent": 19, "lines": [{ "text": "Bulbs", "cents": 1005 }, { "text": "Sockets", "cents": 2230 }] },
+  { "id": "R-102", "customer": "Bakery Roth", "type": "invoice", "state": "issued", "date": "2026-03-09", "taxPercent": 7, "lines": [{ "text": "Flour", "cents": 9990 }] },
+  { "id": "G-7", "customer": "Lamps, Ltd", "type": "credit", "state": "issued", "date": "2026-03-20", "taxPercent": 19, "lines": [{ "text": "Bulbs, broken", "cents": 335 }] },
+  { "id": "R-103", "customer": "Bakery Roth", "type": "invoice", "state": "draft", "date": "2026-03-30", "taxPercent": 7, "lines": [{ "text": "Sugar", "cents": 4000 }] },
+  { "id": "R-104", "customer": "Bakery Roth", "type": "invoice", "state": "issued", "date": "2026-04-01", "taxPercent": 7, "lines": [{ "text": "Sugar", "cents": 4000 }] }
+]

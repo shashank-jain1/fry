@@ -70,6 +70,7 @@ export * from "./tools/types.js";
 export * from "./tools/validate.js";
 export * from "./trust.js";
 export * from "./untrusted.js";
+export * from "./quality/index.js";
 
 export const FRY_VERSION = "0.4.0";
 export * from "./agents/types.js";

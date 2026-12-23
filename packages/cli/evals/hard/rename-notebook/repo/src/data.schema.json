@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "required": ["version", "folders", "notes", "searches", "settings"],
+  "properties": {
+    "version": { "const": 2 },
+    "folders": { "type": "array", "items": { "type": "object", "required": ["id", "name"] } },
+    "notes": { "type": "array", "items": { "type": "object", "required": ["id", "folderId", "title", "text", "tags"] } },
+    "searches": { "type": "object" },
+    "settings": { "type": "object", "required": ["template"] }
+  }
+}

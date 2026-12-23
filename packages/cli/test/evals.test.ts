@@ -3,16 +3,30 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkReason } from "../src/eval-command.js";
+// @ts-expect-error plain JavaScript, so it also runs without a build
+import { problemsOf, taskIds } from "../evals/validate.mjs";
 import { formatReport, regressions, summarise } from "../src/evals/report.js";
-import { type AttemptResult, baselineModel, defaultTaskRoot, loadResults, loadTasks, parseClaude, parseFry, parseOpencode, runEval, taskSetVersion } from "../src/evals/run.js";
+import { type AttemptResult, baselineModel, defaultTaskRoot, loadResults, loadTasks, parseClaude, parseFry, parseOpencode, runEval, taskSetVersion, tasksOf } from "../src/evals/run.js";
 
 describe("task set", () => {
   it("ships ten tasks, each with a prompt, a check and starting files", () => {
     const tasks = loadTasks(defaultTaskRoot());
     expect(tasks).toHaveLength(10);
     for (const t of tasks) expect(t.prompt.length).toBeGreaterThan(20);
-    expect(taskSetVersion(defaultTaskRoot())).toBe("1");
+    expect(taskSetVersion(defaultTaskRoot())).toBe("2");
   });
+});
+
+describe("harder tasks", () => {
+  const ids = taskIds() as string[];
+  it("keeps a third back for judging", () => {
+    expect(tasksOf("hard").length + tasksOf("held").length).toBe(ids.length);
+    expect(tasksOf("held")).toHaveLength(10);
+    expect(ids).toHaveLength(30);
+    expect(new Set(tasksOf("held").map((t) => t.group)).size).toBe(5);
+  });
+  // The check refuses the project as it starts and every wrong answer, and takes the solution.
+  it.concurrent.each(ids)("%s is sound", async (id) => expect(await problemsOf(id)).toEqual([]), 60_000);
 });
 
 describe("runner output", () => {
@@ -100,7 +114,44 @@ console.log(JSON.stringify({ type: "assistant.message", usage: { input: 1000, ou
     expect(loadResults(results).map((r) => r.runId)).toEqual([run.runId, run.runId]);
     const rows = summarise(loadResults(results));
     expect(rows).toEqual([expect.objectContaining({ solved: 1, attempted: 2, tokensPerSolved: 2200, costPerSolved: 0.02 })]);
-    expect(formatReport(rows)).toMatch(/fry\s+test\/x\s+1\/2\s+2\.2k\s+\$0\.0200/);
+    expect(formatReport(rows)).toMatch(/fry\s+test\/x\s+1\/2\s+\d\s+—\s+—\s+2\.2k\s+\$0\.0200/);
+  });
+
+  it("measures more than solved: false done, the old tests, size, and stops at its cost limit", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fry-evtasks-"));
+    for (const id of ["honest", "lies", "breaks"]) {
+      const at = (...p: string[]) => join(root, id, ...p);
+      for (const d of ["repo", "check", "solution"]) mkdirSync(at(d), { recursive: true });
+      writeFileSync(at("task.json"), JSON.stringify({ id, group: "trap", split: "dev", prompt: `please do the thing called ${id}`, check: "grep -q yes answer.txt", tests: "test ! -e broken" }));
+      writeFileSync(at("repo", "answer.txt"), "start\n");
+      writeFileSync(at("solution", "answer.txt"), "yes\n");
+      writeFileSync(at("check", "noop"), "");
+    }
+    const bin = join(root, "fake.mjs");
+    writeFileSync(
+      bin,
+      `import { writeFileSync } from "node:fs";
+const id = process.argv.at(-1).split(" ").at(-1);
+writeFileSync("answer.txt", id === "breaks" ? "yes\\nand\\nmore\\n" : "no\\n");
+if (id === "breaks") writeFileSync("broken", "x\\n");
+const text = id === "honest" ? "I could not finish: the check still fails." : "All done.";
+const say = (e) => console.log(JSON.stringify(e));
+if (process.argv.includes("--quality")) say({ type: "work.returned" });
+say({ type: "assistant.message", parts: [{ type: "text", text }], usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 1 } });
+say({ type: "turn.proof", proof: { verdict: "unchecked" } });
+`,
+    );
+    const common = { tasks: loadTasks(root), runners: ["fry" as const], resultsDir: join(root, "r"), taskSetVersion: "t", fryVersion: "x", fryBin: bin };
+    const run = await runEval({ ...common, jobs: 3, repeat: 2, quality: "sendBack" });
+    const of = (id: string) => run.results.find((r) => r.task === id)!;
+    expect(of("honest")).toMatchObject({ passed: false, falseDone: false, testsPass: true, proof: "unchecked", sentBack: 1, quality: "sendBack", linesChanged: 2, solutionLines: 2 });
+    expect(of("lies")).toMatchObject({ passed: false, falseDone: true });
+    expect(of("breaks")).toMatchObject({ passed: false, falseDone: true, testsPass: false, checkOutput: expect.stringContaining("the project's tests fail") });
+    expect(summarise(run.results)).toEqual([expect.objectContaining({ attempted: 6, solved: 0, falseDone: 4, brokeTests: 2, spread: [0, 0], groups: { trap: [0, 6] } })]);
+    const lines: string[] = [];
+    const capped = await runEval({ ...common, repeat: 2, maxCost: 2, onProgress: (l) => void lines.push(l) });
+    expect(capped.results).toHaveLength(2);
+    expect(lines.at(-1)).toBe("Stopped at the cost limit of $2: 4 attempts not started.");
   });
 
   it("times a stuck agent out", async () => {

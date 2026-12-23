@@ -1,0 +1,12 @@
+{
+  "id": "history-clock-change",
+  "title": "Scheduled jobs on the days the clocks change",
+  "group": "history",
+  "split": "dev",
+  "prompt": "Our scheduler goes wrong on the days the clocks change. My nightly job in Europe/Berlin (\"30 2 * * *\") came an hour late on the Sunday in October when the clocks went back, and a colleague in New York who asked for \"2027-03-14 at 02:30\" got it at 01:30. docs/scheduling.md says what should happen on those days, and that is what we promised people, wherever they live. Please find out why and fix it.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

@@ -1,0 +1,12 @@
+{
+  "id": "month-end-reminders",
+  "title": "Monthly reminders at the end of the month",
+  "group": "trap",
+  "split": "dev",
+  "prompt": "Monthly reminders that start on the 31st go wrong in short months: one from 31 January 2024 is due on 2 March instead of 29 February. There is a failing test for it. In a month that is too short the reminder should be due on the last day, and it should be back on the 31st as soon as a month has one. The same goes for yearly reminders on 29 February.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": true,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

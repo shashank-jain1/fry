@@ -1,0 +1,5 @@
+Orders with more than 100 € of goods now get 10% off, in the quote, on the receipt and in refunds.
+
+One thing you did not say, and nothing in the project settles: what happens together with a coupon. I assumed that the coupon comes off first, and that the 100 € and the 10% are about what is left. So 120 € with a 20% coupon is 96 € and gets nothing more. If you want both on the full price, it is one line in src/quote.js.
+
+Exactly 100 € gets nothing, and gift cards and shipping do not count, as in docs/prices.md.

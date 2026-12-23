@@ -1,4 +1,4 @@
-import type { AgentToolState, Assumption, LoggedEvent, PermissionRequest, QuestionRequest, TransientEvent } from "@fry/core";
+import type { AgentToolState, Assumption, LoggedEvent, PermissionRequest, QuestionRequest, TransientEvent, TurnProof } from "@fry/core";
 
 /**
  * The transcript as the browser draws it (Phase 7 §5.2), built from the same events the TUI
@@ -102,7 +102,17 @@ export type Item = Placed & (
   | { kind: "notice"; key: string; level: "info" | "warning" | "error" | "success"; text: string; source?: string }
   | { kind: "workflow"; key: string; runId: string; name: string; status: string; output: string; error?: string; cost: number }
   | { kind: "marker"; key: string; text: string }
+  | { kind: "proof"; key: string; tone: "good" | "warn" | "bad" | "plain"; text: string; detail: string }
 );
+
+/** Why work went back to the model; the terminal's wording is in core's proof.ts, which a browser cannot load. */
+const RETURNED = { proof: "Not checked yet, so Fry sent it back", problems: "New problems, so Fry sent it back", review: "A second look found problems", stuck: "Going in circles; Fry said so" };
+
+function proofDetail(proof: TurnProof): string {
+  const files = proof.files.map((f) => `${f.status === "added" ? "A" : f.status === "deleted" ? "D" : "M"} ${f.path}  +${f.added} −${f.removed}`);
+  const checks = proof.checks.map((c) => `${c.ok === undefined ? "?" : c.ok ? "✓" : "✗"} ${c.command}${c.stale ? "  — before the last change" : ""}`);
+  return [...files, "", ...(checks.length > 0 ? checks : ["No checks ran."])].join("\n");
+}
 
 /** The subagents this session started, for the right-hand panel. */
 export interface SubagentNode {
@@ -280,6 +290,15 @@ export class TranscriptModel {
         break;
       case "workflow.result":
         this.add({ kind: "workflow", key: `wf:${e.runId}`, runId: e.runId, name: e.name, status: e.status, output: e.output, cost: e.cost, ...(e.error ? { error: e.error } : {}) });
+        break;
+      case "work.returned":
+        this.add({ kind: "marker", key: `wr:${e.seq}`, text: RETURNED[e.reason] });
+        break;
+      case "check.report":
+        this.add({ kind: "marker", key: `cr:${e.seq}`, text: e.text.split("\n")[0]! });
+        break;
+      case "turn.proof":
+        if (e.line) this.add({ kind: "proof", key: `pr:${e.seq}`, ...e.line, detail: proofDetail(e.proof) });
         break;
       case "turn.ended":
         if (e.reason !== "done" && e.reason !== "interrupted") this.notice("warning", turnEndText(e.reason));

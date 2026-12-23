@@ -44,7 +44,7 @@ export interface DoctorContext {
 export const KNOWN_CONFIG_KEYS = [
   "model", "effort", "cacheRetention", "mode", "permissions", "maxSteps", "smallModel", "context", "budget", "checkpoints", "sandbox",
   "fullscreen", "notify", "providers", "ollama", "fallback", "checks", "roles", "aliases", "gateway", "theme", "statusLine", "keybindings",
-  "exec", "updates", "live", "claude", "agents", "$schema",
+  "exec", "quality", "questions", "updates", "live", "claude", "agents", "$schema",
 ];
 
 const MIN_NODE = [24, 11] as const;

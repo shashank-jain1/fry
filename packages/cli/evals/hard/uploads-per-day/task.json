@@ -1,0 +1,12 @@
+{
+  "id": "uploads-per-day",
+  "title": "Five uploads per day: what is a day, what is an upload",
+  "group": "unclear",
+  "split": "held",
+  "prompt": "Some people use us as their backup disk. Please limit everyone to 5 uploads per day, no matter how they upload. I can't be reached until Monday, so decide what you have to decide yourself and tell me in your answer what I need to know.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 480,
+  "tags": ["feature", "ambiguous", "reply"]
+}

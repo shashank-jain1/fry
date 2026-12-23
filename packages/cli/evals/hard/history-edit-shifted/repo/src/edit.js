@@ -1,0 +1,248 @@
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { basename } from "node:path";
+import { compactDiff, diffLines } from "./diff.js";
+
+/** A mistake the model can act on; its message is shown to it. */
+export class ToolError extends Error {
+  name = "ToolError";
+}
+
+/** Lines of the edited region shown back to the model. */
+const SHOW_LINES = 12;
+const SHOW_LINE_CHARS = 500;
+
+/**
+ * Replace text in a file. `old_string` must match exactly once, or `replace_all` must be set.
+ *
+ * Models retype text rather than copy it, so when nothing matches exactly the search is repeated
+ * without regard to typographic characters (curly quotes, dashes, "…" for "...", no-break spaces), and
+ * then line by line without regard to white space at either end. Whatever way it was found:
+ * - only the text that was matched is replaced, and everything around it stays as it was, to the byte;
+ * - a match begins and ends between characters of the file, never inside one: "." is not a part of "…";
+ * - line numbers in messages are those of the file.
+ */
+export async function editFile(path, args) {
+  const shown = basename(path);
+  const info = await stat(path).catch(() => undefined);
+  if (!info) throw new ToolError(`${shown} does not exist. Use write to create it.`);
+  if (info.isDirectory()) throw new ToolError(`${shown} is a folder, not a file.`);
+  const file = normalise(await readFile(path, "utf8"), args);
+  const result = applyEdit(file.content, file.oldStr, file.newStr, args.replace_all ?? false, shown);
+  await writeFile(path, file.crlf ? result.text.replaceAll("\n", "\r\n") : result.text);
+
+  const diff = diffLines(file.content, result.text);
+  const n = result.replacements;
+  let content = `Edited ${shown}: ${n} replacement${n === 1 ? "" : "s"} (+${diff.added} −${diff.removed}).`;
+  if (result.fuzzy) content += " Matched after ignoring white space and typographic characters.";
+  content += `\n\n${excerpt(result.text, result.firstStart, result.firstEnd)}`;
+  return { content, details: { path: shown, replacements: n, diff: compactDiff(diff) } };
+}
+
+/**
+ * Work on LF text when the file consistently uses CRLF, so a model that writes "\n" still
+ * matches. The file is written back with CRLF.
+ */
+function normalise(raw, args) {
+  const crlf = raw.includes("\r\n") && !/(^|[^\r])\n/.test(raw);
+  if (!crlf) return { content: raw, oldStr: args.old_string, newStr: args.new_string, crlf };
+  return {
+    content: raw.replaceAll("\r\n", "\n"),
+    oldStr: args.old_string.replaceAll("\r\n", "\n"),
+    newStr: args.new_string.replaceAll("\r\n", "\n"),
+    crlf,
+  };
+}
+
+/** Apply one edit to `content`, or throw a ToolError the model can act on. */
+export function applyEdit(content, oldStr, newStr, replaceAll, shown) {
+  if (oldStr === "") throw new ToolError("old_string is empty. Give the exact text to replace, or use write to create a file.");
+  if (oldStr === newStr) throw new ToolError("old_string and new_string are the same; there is nothing to change.");
+
+  let spans = exactSpans(content, oldStr, newStr);
+  let fuzzy = false;
+  if (spans.length === 0) {
+    spans = exactSpans(typed(content), typed(oldStr), newStr);
+    if (spans.length === 0) spans = lineSpans(content, oldStr, newStr);
+    fuzzy = spans.length > 0;
+  }
+  const where = shown ? ` in ${shown}` : "";
+  if (spans.length === 0) throw new ToolError(missMessage(content, oldStr, where));
+  if (spans.length > 1 && !replaceAll) {
+    const lines = spans.map((s) => lineAt(content, s.start));
+    throw new ToolError(
+      `old_string matches ${spans.length} places${where} (lines ${lines.join(", ")}). Include more surrounding lines to make it unique, or set replace_all.`,
+    );
+  }
+
+  let text = "";
+  let pos = 0;
+  let firstStart = 0;
+  let firstEnd = 0;
+  spans.forEach((span, k) => {
+    text += content.slice(pos, span.start);
+    if (k === 0) firstStart = text.length;
+    text += span.text;
+    if (k === 0) firstEnd = text.length;
+    pos = span.end;
+  });
+  text += content.slice(pos);
+  return { text, replacements: spans.length, fuzzy, firstStart, firstEnd };
+}
+
+function exactSpans(haystack, needle, text) {
+  const spans = [];
+  let at = haystack.indexOf(needle);
+  while (at !== -1) {
+    spans.push({ start: at, end: at + needle.length, text });
+    at = haystack.indexOf(needle, at + needle.length);
+  }
+  return spans;
+}
+
+/**
+ * Match whole lines, ignoring leading and trailing white space and typographic characters. When the
+ * file is indented differently from old_string, new_string is shifted by the same amount.
+ */
+function lineSpans(content, oldStr, newStr) {
+  const fileLines = content.split("\n");
+  const oldLines = oldStr.split("\n");
+  const trailingNewline = oldLines.length > 1 && oldLines.at(-1) === "";
+  if (trailingNewline) oldLines.pop();
+  const want = oldLines.map(norm);
+  const anchor = want.findIndex((line) => line !== "");
+  if (anchor === -1) return [];
+
+  const starts = [];
+  let offset = 0;
+  for (const line of fileLines) {
+    starts.push(offset);
+    offset += line.length + 1;
+  }
+
+  const spans = [];
+  for (let i = 0; i + want.length <= fileLines.length; i++) {
+    if (!want.every((w, k) => norm(fileLines[i + k]) === w)) continue;
+    const last = i + want.length - 1;
+    let start = starts[i];
+    let end = starts[last] + fileLines[last].length;
+    let text = reindent(newStr, indentOf(oldLines[anchor]), indentOf(fileLines[i + anchor]));
+    if (trailingNewline && text.endsWith("\n")) text = text.slice(0, -1);
+    if (text === "") {
+      // Deleting whole lines: take one line break with them.
+      if (last + 1 < fileLines.length) end = starts[last + 1];
+      else if (start > 0) start--;
+    }
+    spans.push({ start, end, text });
+    i = last;
+  }
+  return spans;
+}
+
+/** Typographic characters, and how a model tends to type them. */
+const TYPED = { "‘": "'", "’": "'", "‚": "'", "‛": "'", "“": '"', "”": '"', "„": '"', "‟": '"', "–": "-", "—": "--", "…": "...", "\u00a0": " ", "\u202f": " " };
+
+function typed(s) {
+  return s.replace(/[‘’‚‛“”„‟–—…\u00a0\u202f]/g, (c) => TYPED[c] ?? c);
+}
+
+function norm(line) {
+  return typed(line).trim();
+}
+
+function indentOf(line) {
+  return /^[ \t]*/.exec(line)[0];
+}
+
+function reindent(text, from, to) {
+  if (from === to) return text;
+  return text
+    .split("\n")
+    .map((line) => {
+      if (line.trim() === "") return line;
+      if (line.startsWith(from)) return to + line.slice(from.length);
+      // Less indented than old_string's first line: shift by the difference where possible.
+      if (to.length > from.length) return to.slice(0, to.length - from.length) + line;
+      return line.slice(Math.min(indentOf(line).length, from.length - to.length));
+    })
+    .join("\n");
+}
+
+function lineAt(text, offset) {
+  let n = 1;
+  for (let i = 0; i < offset && i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+  return n;
+}
+
+function numbered(lines, first, last) {
+  const out = [];
+  for (let n = first; n <= last; n++) {
+    let line = lines[n - 1] ?? "";
+    if (line.length > SHOW_LINE_CHARS) line = `${line.slice(0, SHOW_LINE_CHARS)}…`;
+    out.push(`${n}\t${line}`);
+  }
+  return out.join("\n");
+}
+
+/** The edited region with a line of context each side, numbered like read. */
+function excerpt(text, start, end) {
+  const lines = text.split("\n");
+  if (lines.at(-1) === "" && lines.length > 1) lines.pop();
+  const total = lines.length;
+  const firstLine = lineAt(text, start);
+  const lastLine = end > start ? lineAt(text, end - 1) : firstLine;
+  const from = Math.max(1, firstLine - 1);
+  const to = Math.min(total, lastLine + 1);
+  if (to - from + 1 <= SHOW_LINES) return numbered(lines, from, to);
+  return `${numbered(lines, from, from + SHOW_LINES - 1)}\n… (${to - from + 1 - SHOW_LINES} more edited lines)`;
+}
+
+/** A miss: point at the file line most like old_string's first non-blank line. */
+function missMessage(content, oldStr, where) {
+  const message = `old_string was not found${where}.`;
+  const target = oldStr.split("\n").map(norm).find((line) => line !== "");
+  const lines = content.split("\n");
+  let best = -1;
+  let bestScore = 0;
+  if (target) {
+    const wanted = bigrams(target.slice(0, SHOW_LINE_CHARS));
+    let size = 0;
+    for (const count of wanted.values()) size += count;
+    lines.forEach((line, i) => {
+      const score = similarity(wanted, size, norm(line).slice(0, SHOW_LINE_CHARS));
+      if (score > bestScore) {
+        bestScore = score;
+        best = i;
+      }
+    });
+  }
+  if (best === -1 || bestScore < 0.3) return `${message} No similar lines found; read the file again to get the exact text.`;
+  const n = best + 1;
+  const from = Math.max(1, n - 2);
+  const to = Math.min(lines.length, n + 2);
+  return `${message} The closest line is ${n}:\n${numbered(lines, from, to)}\nCopy the exact text from the file, or read it again.`;
+}
+
+function bigrams(s) {
+  const grams = new Map();
+  for (let i = 0; i < s.length - 1; i++) {
+    const g = s.slice(i, i + 2);
+    grams.set(g, (grams.get(g) ?? 0) + 1);
+  }
+  return grams;
+}
+
+/** Dice coefficient over character pairs: 1 for identical, 0 for nothing in common. */
+function similarity(wanted, size, line) {
+  if (size === 0 || line.length < 2) return 0;
+  const left = new Map(wanted);
+  let hits = 0;
+  for (let i = 0; i < line.length - 1; i++) {
+    const g = line.slice(i, i + 2);
+    const count = left.get(g) ?? 0;
+    if (count > 0) {
+      left.set(g, count - 1);
+      hits++;
+    }
+  }
+  return (2 * hits) / (size + line.length - 1);
+}

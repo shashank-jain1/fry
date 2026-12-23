@@ -1,0 +1,7 @@
+{
+  "name": "addressbook",
+  "version": "2.7.0",
+  "type": "module",
+  "exports": "./src/index.js",
+  "scripts": { "test": "node --test" }
+}

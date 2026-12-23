@@ -24,7 +24,9 @@ import {
   type BudgetLimits,
   type ToolServices,
   TrustStore,
+  DEFAULT_QUALITY,
 } from "@fry/core";
+import { qualityFrom, qualityOptions } from "./quality.js";
 import type { AuthStore } from "./auth.js";
 import { loadConfig, withProjectSettings } from "./config.js";
 import { extensionsReport, loadExtensions, projectRoot } from "./extensions.js";
@@ -92,6 +94,8 @@ export interface WorkerHostOptions {
   summariserModel?: ModelInfo;
   /** The guardian role's model, for auto mode. */
   guardianModel?: ModelInfo;
+  /** The `reviewer` role's model. */
+  reviewerModel?: ModelInfo;
   /** The model sessions use when a request names none. */
   model: ModelInfo;
   effort?: Effort;
@@ -119,7 +123,13 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
     const trusted = trust.isTrusted(cwd);
     const { config, ignored } = withProjectSettings(loadConfig(opts.paths.config), cwd, trusted);
     if (ignored.length > 0) notice(`${cwd}: ignored from .fry/settings.json because the folder is not trusted: ${ignored.join(", ")}.`);
-    const ext = loadExtensions({ cwd, configDir: opts.paths.config, trusted, version: opts.version, onNotice: notice, ...(mcpServers ? { extraMcpServers: mcpServers } : {}) });
+    let quality = DEFAULT_QUALITY;
+    try {
+      quality = qualityFrom(config);
+    } catch (error) {
+      notice(error instanceof Error ? error.message : String(error));
+    }
+    const ext = loadExtensions({ ...(quality.habits ? { habits: true } : {}), cwd, configDir: opts.paths.config, trusted, version: opts.version, onNotice: notice, ...(mcpServers ? { extraMcpServers: mcpServers } : {}) });
     for (const w of ext.warnings) notice(w);
     const smallModel = config.smallModel ? opts.provider.resolveModel(config.smallModel) : undefined;
     let checkpoints: Checkpoints | undefined;
@@ -154,6 +164,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       ...(smallModel ? { smallModel } : {}),
       ...(opts.summariserModel ? { summariserModel: opts.summariserModel } : {}),
       ...(opts.guardianModel ? { guardianModel: opts.guardianModel } : {}),
+      ...(opts.reviewerModel ? { reviewerModel: opts.reviewerModel } : {}),
       ...(opts.agentBackends ? { agentBackends: opts.agentBackends } : {}),
       ...(checkpoints ? { checkpoints } : {}),
       ...(sandbox ? { sandbox, secretFiles: [opts.auth.path, join(opts.paths.config, "config.json"), join(opts.paths.config, "trusted.json")] } : {}),
@@ -161,6 +172,7 @@ export function createWorkerHost(opts: WorkerHostOptions): WorkerHost {
       memory: new MemoryStore({ configDir: opts.paths.config, dataDir: opts.paths.data, cwd }),
       ...(ext.agents.length > 0 ? { agents: ext.agents } : {}),
       ...(ext.hooks ? { hooks: ext.hooks } : {}),
+      ...qualityOptions(quality, { dataDir: opts.paths.data, cwd }),
     };
     ext.mcp?.start();
     return { base, ext, trusted, config };

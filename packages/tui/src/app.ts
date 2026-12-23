@@ -1166,6 +1166,12 @@ export class ChatApp {
         return this.notice("info", this.keysText());
       case "usage":
         return this.notice("info", this.usageText());
+      case "receipt":
+        return this.notice("info", this.session.receipt());
+      case "project": {
+        const { level, text } = this.session.projectCommands(arg);
+        return this.notice(level, text);
+      }
       case "effort":
         return this.setEffort(arg);
       case "model":

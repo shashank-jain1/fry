@@ -1,0 +1,5 @@
+Everyone can now upload 5 files a day: with the form, the API and imports from a URL together. The sixth gets the error too_many (429 in the API).
+
+You did not say what a day is, and nothing in the project settles it, so I decided: any 24 hours, not the calendar day. We do not know the time zones of our users, and with a day that starts at midnight UTC someone could upload 10 files within minutes. If you prefer the calendar day, it is the line with `since` in src/upload-limit.js.
+
+As docs/limits.md says, failed attempts, profile pictures and our welcome file do not count, and deleting a file gives nothing back.

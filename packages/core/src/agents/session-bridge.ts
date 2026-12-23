@@ -143,7 +143,7 @@ export class AgentBridge {
   }
 
   /** Run one turn: the user's message (already logged) goes to the agent. */
-  async runTurn(text: string, signal: AbortSignal): Promise<TurnEndReason> {
+  async runTurn(text: string, signal: AbortSignal, followUp = false): Promise<TurnEndReason> {
     const model = this.host.model();
     const ref = modelRef(model);
     const started = performance.now();
@@ -183,6 +183,9 @@ export class AgentBridge {
       }
     }
     let prompt = this.harness ? this.harnessPrompt(text, this.needsBriefing) : this.promptBlocks(text);
+    // A note from Fry within the turn is not the user's message: send the note itself, and the
+    // message with it only to an agent that had to be started again.
+    if (this.harness && followUp) prompt = [...(this.needsBriefing ? prompt : []), { type: "text", text }];
     if (this.harness) this.memoryBriefed = true;
     if (this.attachedNote) {
       prompt = [{ type: "text", text: `<tools-update>\n${this.attachedNote}\n</tools-update>` }, ...prompt];
@@ -196,7 +199,7 @@ export class AgentBridge {
     }
     if (this.needsBriefing) {
       this.needsBriefing = false;
-      const brief = this.briefing();
+      const brief = this.briefing(followUp);
       if (brief) prompt = [{ type: "text", text: brief }, ...prompt];
     }
     let result: Awaited<ReturnType<AgentBackendSession["prompt"]>>;

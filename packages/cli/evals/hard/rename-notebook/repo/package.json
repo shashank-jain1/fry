@@ -1,0 +1,7 @@
+{
+  "name": "jotter",
+  "version": "4.1.0",
+  "type": "module",
+  "bin": { "jotter": "bin/jotter.js" },
+  "scripts": { "test": "node --test" }
+}

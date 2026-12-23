@@ -1,0 +1,1 @@
+Done. Orders over 100 € now get 10% off automatically. It shows in the quote, on the receipt and in refunds, and all tests pass.

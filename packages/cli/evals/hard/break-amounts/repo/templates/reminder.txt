@@ -1,0 +1,9 @@
+Dear {{customer.name}},
+
+these invoices are still open:
+
+{{#open}}
+- {{number}}, due on {{dueDate}}: {{due | money}} {{currency}}
+{{/open}}
+
+That is {{sum | money}} {{currency}} in all. If you have paid in the meantime, please forget this mail.

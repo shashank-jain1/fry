@@ -1,0 +1,12 @@
+{
+  "id": "customer-trash",
+  "title": "Deleting becomes a trash, and nobody else may notice",
+  "group": "many-files",
+  "split": "held",
+  "prompt": "Support keeps asking us to bring back customers that somebody deleted by mistake. Please make customers.remove(id) put the customer in a trash instead of destroying the record, and add customers.restore(id), which brings the customer back with everything they had, and customers.trash(), which lists what is in there. For the rest of the app nothing may change: a deleted customer has to look exactly as deleted as today, everywhere.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 480,
+  "tags": ["feature", "data"]
+}

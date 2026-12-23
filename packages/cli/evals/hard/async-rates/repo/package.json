@@ -1,0 +1,7 @@
+{
+  "name": "billfold",
+  "version": "0.9.0",
+  "type": "module",
+  "exports": "./src/index.js",
+  "scripts": { "test": "node --test" }
+}

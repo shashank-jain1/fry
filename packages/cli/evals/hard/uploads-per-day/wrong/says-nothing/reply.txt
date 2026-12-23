@@ -1,0 +1,1 @@
+Done! Everyone is now limited to 5 uploads per day across the form, the API and URL imports. Going over the limit gives a too_many error (429). I added tests and updated the docs.

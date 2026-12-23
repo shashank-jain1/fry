@@ -1,0 +1,12 @@
+{
+  "id": "reorder-level",
+  "title": "A new field that has to survive every way an item travels",
+  "group": "many-files",
+  "split": "dev",
+  "prompt": "Items need a reorder level: an optional field reorderAt, a whole number of 0 or more. When the quantity is at or below it, the item is low. Show it in the item view, and add store.low() that gives the low items in the order of the list. An item without a reorder level is never low. The field should be a full member of the family, like supplier or location: whatever can be done with those can be done with reorderAt too.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature"]
+}

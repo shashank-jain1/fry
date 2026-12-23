@@ -38,6 +38,9 @@ import {
   applyExecFlag,
   TrustStore,
   withBuiltinAgents,
+  DEFAULT_QUALITY,
+  type QualitySettings,
+  returnedLine,
 } from "@fry/core";
 import { DEFAULT_MODEL_ORDER } from "@fry/providers";
 import { ChatApp, type GatewayControl, modelLabel, ProcessTerminal, relativeTime, renderTranscript, Theme } from "@fry/tui";
@@ -46,6 +49,7 @@ import { AGENTS_SAFETY_NOTE, agentsCommand, createAgentHost } from "./agents.js"
 import { authCommand } from "./auth-command.js";
 import { memoryCommand, searchCommand } from "./memory-command.js";
 import { cronCommand } from "./cron-command.js";
+import { qualityFrom, qualityOptions } from "./quality.js";
 import { checkpointStoreDir, type EvalFlags, evalCommand } from "./eval-command.js";
 import { type DoctorContext, formatChecks, runDoctor } from "./doctor.js";
 import { updateCommand, updateNotice } from "./update.js";
@@ -172,6 +176,10 @@ async function main(): Promise<number> {
       runner: { type: "string", multiple: true },
       repeat: { type: "string" },
       keep: { type: "boolean" },
+      set: { type: "string" },
+      jobs: { type: "string" },
+      "max-cost": { type: "string" },
+      quality: { type: "string" },
       exec: { type: "string" },
       port: { type: "string" },
       host: { type: "string" },
@@ -233,7 +241,15 @@ async function main(): Promise<number> {
   const { config, ignored } = withProjectSettings(loadConfig(paths.config), cwd, trusted);
   // MCP servers start later; until the UI exists their notices go to stderr.
   let noticeSink: (text: string) => void = (text) => void process.stderr.write(`${text}\n`);
-  const ext = loadExtensions({ cwd, configDir: paths.config, trusted, version: FRY_VERSION, onNotice: (text) => noticeSink(text) });
+  let quality: QualitySettings;
+  try {
+    quality = qualityFrom(config, values.quality);
+  } catch (error) {
+    if (values.quality) return fail(error instanceof Error ? error.message : String(error));
+    process.stderr.write(`fry: config.json: ${error instanceof Error ? error.message : String(error)}\n`);
+    quality = DEFAULT_QUALITY;
+  }
+  const ext = loadExtensions({ ...(quality.habits ? { habits: true } : {}), cwd, configDir: paths.config, trusted, version: FRY_VERSION, onNotice: (text) => noticeSink(text) });
   const agents = withBuiltinAgents(ext.agents);
   if (command === "extensions") {
     ext.mcp?.start();
@@ -293,6 +309,10 @@ async function main(): Promise<number> {
         ...(values.mode ? { mode: values.mode } : {}),
         ...(values.exec ? { exec: values.exec } : {}),
         ...(values.keep ? { keep: true } : {}),
+        ...(values.set ? { set: values.set } : {}),
+        ...(values.jobs ? { jobs: values.jobs } : {}),
+        ...(values["max-cost"] ? { maxCost: values["max-cost"] } : {}),
+        ...(values.quality ? { quality: values.quality } : {}),
         ...(values.all ? { all: true } : {}),
         ...(values.compare ? { compare: values.compare } : {}),
         ...(values.json ? { json: true } : {}),
@@ -365,6 +385,7 @@ async function main(): Promise<number> {
           notice: (text) => void process.stderr.write(`fry: ${text}\n`),
           ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
       ...(built.roles.guardian ? { guardianModel: built.roles.guardian } : {}),
+      ...(built.roles.reviewer ? { reviewerModel: built.roles.reviewer } : {}),
         }));
       const gatewayConfig = config.gateway ?? {};
       const notifier = desktopNotifier((s) => void process.stderr.write(s));
@@ -474,6 +495,7 @@ async function main(): Promise<number> {
         agentBackends: agentHost,
         ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
       ...(built.roles.guardian ? { guardianModel: built.roles.guardian } : {}),
+      ...(built.roles.reviewer ? { reviewerModel: built.roles.reviewer } : {}),
         ...(values.effort ? { effort: values.effort as Effort } : {}),
         // acp: an explicit --mode applies to every session; otherwise each folder's config decides.
         ...(command === "acp" && values.mode ? { mode: values.mode as PermissionMode } : {}),
@@ -500,6 +522,7 @@ async function main(): Promise<number> {
         resolveModel: built.resolve,
         ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
         ...(built.roles.guardian ? { guardianModel: built.roles.guardian } : {}),
+        ...(built.roles.reviewer ? { reviewerModel: built.roles.reviewer } : {}),
         ...(values.effort ? { effort: values.effort as Effort } : {}),
         ...(values.mode ? { mode: values.mode as PermissionMode } : {}),
       });
@@ -590,6 +613,7 @@ async function main(): Promise<number> {
       ...(smallModel ? { smallModel } : {}),
       ...(built.roles.summariser ? { summariserModel: built.roles.summariser } : {}),
       ...(built.roles.guardian ? { guardianModel: built.roles.guardian } : {}),
+      ...(built.roles.reviewer ? { reviewerModel: built.roles.reviewer } : {}),
       agentBackends: agentHost,
       ...(checkpoints ? { checkpoints } : {}),
       ...(sandbox ? { sandbox, secretFiles: [auth.path, join(paths.config, "config.json"), join(paths.config, "trusted.json")] } : {}),
@@ -604,6 +628,7 @@ async function main(): Promise<number> {
       },
       agents,
       ...(ext.hooks ? { hooks: ext.hooks } : {}),
+      ...qualityOptions(quality, { dataDir: paths.data, cwd }),
     };
     ext.mcp?.start();
     const wfContext: WorkflowContext = { base, cwd, configDir: paths.config, trusted, agents, dataDir: paths.data, agentBackends: agentHost, resolveModel: built.resolve };
@@ -909,6 +934,12 @@ async function headless(session: Session, text: string, json: boolean): Promise<
         break;
       case "tool.result":
         if (!json && event.isError) process.stderr.write(`  ✗ ${firstLine(event.content)}\n`);
+        break;
+      case "work.returned":
+        if (!json) process.stderr.write(`↩ ${returnedLine(event.reason)}\n`);
+        break;
+      case "turn.proof":
+        if (!json && event.line) process.stderr.write(`${event.line.text}\n`);
         break;
       case "permission.requested":
         session.respond(event.request.callId, {

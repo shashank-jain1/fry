@@ -58,6 +58,8 @@ export function renderItem(item: Item, opts: CardOptions): HTMLElement {
       return h("div", { class: `note ${item.level}` }, item.source ? h("span", { class: "source", text: `${item.source}: ` }) : null, h("span", { text: item.text }));
     case "marker":
       return h("div", { class: "marker", text: item.text });
+    case "proof":
+      return h("details", { class: `proof ${item.tone}` }, h("summary", { text: item.text }), h("pre", { text: item.detail }));
     case "workflow": {
       const open = h("button", { class: "link", type: "button", text: "Open the run" });
       open.addEventListener("click", () => opts.openRun(item.runId));

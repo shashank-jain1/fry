@@ -1,0 +1,12 @@
+{
+  "id": "import-duplicates",
+  "title": "No duplicates on import: who is the same, and whose data wins",
+  "group": "unclear",
+  "split": "dev",
+  "prompt": "When I import a CSV with people we already have, they are in the address book twice afterwards. The import should not make duplicates. Can you fix that?",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix", "ambiguous", "data"]
+}

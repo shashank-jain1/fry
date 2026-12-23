@@ -1,0 +1,7 @@
+{
+  "name": "stockroom",
+  "version": "3.0.2",
+  "type": "module",
+  "exports": "./src/index.js",
+  "scripts": { "test": "node --test" }
+}

@@ -1,6 +1,6 @@
 # Phase 12 — Better code
 
-**Status:** plan, 22 Dec 2026.
+**Status:** built, 22 Dec 2026; not released yet. Only the line that says what was checked is on by default. The rest is a switch, because the [numbers](#14-results) do not carry more. Some parts are [left for later](#16-left-for-later-12b).
 
 **Goal:** Fry's changes are right more often, small, in the style of the project, and come with proof. We can show it with numbers.
 
@@ -156,11 +156,11 @@ One study found that a plan helped the small model most, and that a strong model
 
 ## 12. Done when
 
-- [ ] 30 tasks run with one command, within a cost limit, with a report that shows the spread.
-- [ ] At least a third of the tasks fail for a mid-size model today. Otherwise they are too easy.
-- [ ] "False done" falls by half against the baseline, on both backends.
-- [ ] Every feature here has its with-and-without numbers in the results section, also those we took out.
-- [ ] Tokens per solved task do not rise by more than 10%.
+- [x] 30 tasks run with one command, within a cost limit, with a report that shows the spread.
+- [ ] At least a third of the tasks fail for a mid-size model today. Otherwise they are too easy. **Not met:** a small model fails about one in five.
+- [ ] "False done" falls by half against the baseline, on both backends. **Only with the second look, which is off by default, and only measured with Claude:** 20 of 57 → 8 of 57.
+- [ ] Every feature here has its with-and-without numbers in the results section, also those we took out. **Partly:** see what is not measured, in §14.
+- [x] Tokens per solved task do not rise by more than 10%. True for the defaults, which add nothing. The second look: −16% on the hard tasks, +48% on the tasks kept aside.
 
 ## 13. Risks
 
@@ -171,3 +171,76 @@ One study found that a plan helped the small model most, and that a strong model
 | Checks are slow in a big project | Changed files only, two seconds, then in the background |
 | Checks run harmful code | They count as commands: same approval, same sandbox |
 | The model learns to please the check | Hidden tests, the third kept aside, and the note about changed tests |
+
+## 14. Results
+
+The model `haiku` of the `claude` command (its log does not name the version), under Fry's own prompt and tools. 22 Dec 2026.
+
+**Nine tasks picked because they were hard or typical, three attempts each:**
+
+| Version | Solved | Said "done", and was not | Tokens per solved task | Cost of all 27 | Time per attempt |
+|---|---|---|---|---|---|
+| Plain, first round | 19 of 27 | 8 | 204k | $0.22 | 36 s |
+| Plain, second round | 13 of 27 | 14 | 273k | $0.20 | 33 s |
+| `habits,profile` (first round) | 19 of 27 | 7 | 279k | $0.27 | 45 s |
+| `sendBack,checks,stuck,commands` (first round) | 15 of 27 | 12 | 207k | $0.20 | 33 s |
+| `sendBack,checks,stuck` (second round) | 17 of 27 | 10 | 231k | $0.22 | 35 s |
+| `commands` (second round) | 18 of 27 | 9 | 191k | $0.21 | 35 s |
+| **`review:15`** (second round) | **23 of 27** | **4** | 229k | $0.35 | 61 s |
+
+**The ten tasks kept aside, three attempts each.** Nothing was tuned on them, and they were run once:
+
+| Version | Solved | Said "done", and was not | Tokens per solved task | Cost of all 30 | Time per attempt |
+|---|---|---|---|---|---|
+| Plain | 24 of 30 | 6 | 313k | $0.40 | 66 s |
+| `review:15` | 26 of 30 | 4 | 464k | $0.67 | 120 s |
+
+**What this says:**
+
+- **Luck is large.** The same version solved 19 and then 13 of the same 27. A difference of a few tasks means nothing.
+- **The second look is the only part with a sign of helping.** On the hard tasks it was above both plain rounds. One task (an import that joins people by address) was never solved without it, and three times out of three with it. On the tasks kept aside the gain was two attempts, which can be luck. It costs about 70% more and nearly doubles the time. So it is a switch, not a default.
+- **The mistakes left are missed cases, not untested work.** Haiku runs the tests by itself. Nearly every wrong answer had passing tests, and a case nobody thought of. That is why `sendBack` had nothing to send back: it never fired in these runs. It can only matter with a model or agent that does not test.
+- **Habits, a profile for small models, the project's commands, quick checks: no effect we can see.** All off.
+
+**Not measured:** larger models, Fry's own loop with an API key, other agents, long sessions, `format`, each of `checks` and `stuck` alone, and the second look at its normal limits (150 lines or 5 files). The runs used 15 lines, because the changes in these tasks are small.
+
+**Runs that do not count.** Before the last two tables, the notes Fry sends back never reached Claude under Fry's prompt: it was sent the user's message again. The numbers taken for `review` and `sendBack` until then are thrown away. A test covers it now.
+
+## 15. How it is built
+
+| Part | Where |
+|---|---|
+| What counts as a check, and how it ended | `packages/core/src/quality/checks.ts` |
+| The project's commands, and your corrections | `quality/project.ts`; `/project` |
+| The record of evidence and the line | `quality/proof.ts`; `/receipt` |
+| New problems against old ones | `quality/problems.ts` |
+| Going in circles | `quality/stuck.ts` |
+| Strong and small models | `quality/profile.ts` |
+| Four habits as skills | `quality/habits.ts` |
+| All of it in one session | `quality/keeper.ts`, called from `session.ts` |
+| Switches | `quality/settings.ts`; `quality` in the configuration, `fry --quality` |
+| Tasks and scoring | `packages/cli/evals/hard/`, `packages/cli/src/evals/` |
+
+**Choices made while building:**
+
+- **The same record for every agent.** Fry's own loop and Claude under Fry's prompt report each call as it runs. An agent with its own tools reports its commands and edits, and those are read. With checkpoints, files changed by a shell command count too.
+- **An exit code can lie.** `npm test | tail` and `npm test || true` always end with 0. For those only the runner's own summary counts, and without one the check is "unclear".
+- **A run of zero tests proves nothing.** A syntax check alone does not either.
+- **An honest reply is not sent back.** "I could not run the tests" ends the turn. The line still says it.
+- **Fry's own checks ask nobody.** They run only where the same command would run without a question, in the same sandbox. Otherwise they are left out. They never download a program: `npx tsc` runs only when the project has `tsc`.
+- **A check speaks for the code it ran on.** Fry remembers the content of the changed files when a check starts, not the time. An edit during the check, a later `sed`, a deleted or moved file: the check no longer counts. Putting the same content back makes it count again.
+- **A run of the old code is not evidence about the new.** Models often stash their change and run the tests again to compare, or break a copy on purpose to try a new test. Those runs are left out, and so is anything run in a folder outside the project.
+- **One command line can change code and check it.** "Write the test file, then run it" speaks for the code after the line. "Break it, test, put it back" speaks for nothing.
+- **A command that never worked is not a failed test.** No such module, no test files found, a folder given where a file was meant: no result, neither good nor bad.
+- **Going back touches only what the tools changed,** and takes a checkpoint first. What you wrote in the same folder meanwhile stays.
+- **Your `PreToolUse` hooks apply to Fry's own checks too.** A hook that asks or refuses leaves the check out.
+- **No line for notes and documents.** It is shown only when code changed.
+- **Under Claude there is no pause after a step,** so news from the checks goes with the next result.
+
+## 16. Left for later (12b)
+
+- Language servers. The project's own commands do the work now.
+- A decisions file with proposed lines for `AGENTS.md`.
+- `fry eval add <session>`: a task from one of your own sessions.
+- The higher summary point of §10. It needs long sessions, which these tasks are not.
+- Numbers for Fry's own loop and for other models. They need an API key.

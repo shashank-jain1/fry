@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Checkpoints, type EventLog, exportTrajectory, replayTrajectory, type Trajectory } from "@fry/core";
 import { formatReport, regressions, summarise } from "./evals/report.js";
-import { defaultTaskRoot, loadResults, loadTasks, RUNNERS, type RunnerName, runEval, taskSetVersion } from "./evals/run.js";
+import { defaultTaskRoot, loadResults, RUNNERS, type RunnerName, runEval, TASK_SETS, type TaskSet, tasksOf, taskSetVersion } from "./evals/run.js";
 
 function gitSnapshot(dir: string): void {
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=fry", "-c", "user.email=fry@localhost", "-c", "commit.gpgsign=false", ...args], { cwd: dir, stdio: "ignore" });
@@ -28,6 +28,10 @@ export const EVAL_USAGE = `fry eval — run the task set, compare agents, replay
 
   fry eval tasks                          List the tasks
   fry eval run [options]                  Run the tasks and record the results
+      --set <name>         basic (default, ten short tasks), hard, held (kept back for judging), all
+      --quality <list>     Fry's quality settings: sendBack,checks,stuck,review,format,commands,habits,profile, or all, none
+      --jobs <n>           attempts at the same time (default 1)
+      --max-cost <dollars> start nothing more once this much is spent
       --tasks a,b          only these tasks
       -m, --model <m>      the model (default: your default model)
       --runner <name>      fry (default), claude, opencode; repeat for several
@@ -58,6 +62,10 @@ export interface EvalFlags {
   mode?: string;
   exec?: string;
   keep?: boolean;
+  set?: string;
+  jobs?: string;
+  maxCost?: string;
+  quality?: string;
   all?: boolean;
   compare?: string[];
   json?: boolean;
@@ -83,15 +91,17 @@ export async function evalCommand(args: string[], flags: EvalFlags, ctx: EvalCon
   const [sub, ...rest] = args;
   const resultsDir = join(ctx.dataDir, "evals");
   const root = defaultTaskRoot();
+  const set = (flags.set ?? (flags.tasks ? "all" : "basic")) as TaskSet;
+  if (!TASK_SETS.includes(set)) return ctx.fail(`--set must be one of ${TASK_SETS.join(", ")}.`);
   switch (sub) {
     case "tasks": {
-      const tasks = loadTasks(root);
-      for (const t of tasks) ctx.print(`${t.id.padEnd(20)} ${t.title}  [${t.tags.join(", ")}]`);
+      const tasks = tasksOf(flags.set ? set : "all", root);
+      for (const t of tasks) ctx.print(`${t.id.padEnd(24)} ${t.title}  [${[t.group, t.split === "held" ? "held" : "", ...t.tags].filter(Boolean).join(", ")}]`);
       ctx.print(`\n${tasks.length} tasks · task set version ${taskSetVersion(root)} · ${root}`);
       return 0;
     }
     case "run": {
-      let tasks = loadTasks(root);
+      let tasks = tasksOf(set, root);
       if (flags.tasks) {
         const wanted = new Set(flags.tasks.split(",").map((s) => s.trim()));
         const unknown = [...wanted].filter((w) => !tasks.some((t) => t.id === w));
@@ -103,6 +113,10 @@ export async function evalCommand(args: string[], flags: EvalFlags, ctx: EvalCon
       if (bad.length) return ctx.fail(`--runner must be one of ${RUNNERS.join(", ")}.`);
       const repeat = flags.repeat ? Number(flags.repeat) : 1;
       if (!Number.isInteger(repeat) || repeat < 1) return ctx.fail("--repeat must be a whole number of at least 1.");
+      const jobs = flags.jobs ? Number(flags.jobs) : 1;
+      if (!Number.isInteger(jobs) || jobs < 1) return ctx.fail("--jobs must be a whole number of at least 1.");
+      const maxCost = flags.maxCost ? Number(flags.maxCost) : undefined;
+      if (maxCost !== undefined && !(maxCost > 0)) return ctx.fail("--max-cost must be a number of dollars.");
       ctx.print(`Running ${tasks.length} task${tasks.length === 1 ? "" : "s"} with ${runners.join(", ")}${flags.model ? ` on ${flags.model}` : ""}.`);
       const sha = gitSha();
       const { runId, results, file } = await runEval({
@@ -110,6 +124,9 @@ export async function evalCommand(args: string[], flags: EvalFlags, ctx: EvalCon
         runners,
         ...(flags.model ? { model: flags.model } : {}),
         repeat,
+        jobs,
+        ...(maxCost !== undefined ? { maxCost } : {}),
+        ...(flags.quality ? { quality: flags.quality } : {}),
         ...(flags.label ? { label: flags.label } : {}),
         mode: flags.mode ?? "auto-edit",
         ...(flags.exec ? { exec: flags.exec } : {}),
@@ -123,7 +140,7 @@ export async function evalCommand(args: string[], flags: EvalFlags, ctx: EvalCon
         onResult: (r) => {
           const tokens = r.tokens.input + r.tokens.output + r.tokens.cacheRead + r.tokens.cacheWrite;
           const why = r.passed ? "" : r.timedOut ? " (timed out)" : r.error ? ` (${r.error})` : r.checkOutput ? ` (${checkReason(r.checkOutput)})` : "";
-          ctx.print(`  ${r.passed ? "✓" : "✗"} ${Math.round(r.durationMs / 1000)}s · ${tokens} tokens · $${r.cost.toFixed(4)} · ${r.steps} steps · ${r.toolCalls} tools${why}`);
+          ctx.print(`  ${r.passed ? "✓" : "✗"} ${Math.round(r.durationMs / 1000)}s · ${tokens} tokens · $${r.cost.toFixed(4)} · ${r.steps} steps · ${r.toolCalls} tools${r.falseDone ? " · said done" : ""}${why}`);
         },
       });
       ctx.print(`\n${formatReport(summarise(results))}\n\nRun ${runId} saved to ${file}.`);

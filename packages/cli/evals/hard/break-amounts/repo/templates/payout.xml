@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pain.001.001.09">
+  <CstmrCdtTrfInitn>
+    <GrpHdr><MsgId>{{id | xml}}</MsgId><NbOfTxs>{{count}}</NbOfTxs><CtrlSum>{{sum | money}}</CtrlSum></GrpHdr>
+{{#payments}}
+    <CdtTrfTxInf><InstdAmt Ccy="{{currency}}">{{cents | money}}</InstdAmt><Cdtr><Nm>{{name | xml}}</Nm></Cdtr><IBAN>{{iban}}</IBAN></CdtTrfTxInf>
+{{/payments}}
+  </CstmrCdtTrfInitn>
+</Document>

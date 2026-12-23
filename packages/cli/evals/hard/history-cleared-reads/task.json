@@ -1,0 +1,12 @@
+{
+  "id": "history-cleared-reads",
+  "title": "Tool output cleared that was still needed",
+  "group": "history",
+  "split": "dev",
+  "prompt": "Two things are wrong with clearing old tool output since prune.js was tidied up. Fry reads a big file, a bit later looks at ten lines of it again, and after the next clearing the full text is gone, although it was only just read, so it reads the whole file once more. And in long sessions that have been summarised before, it reports that it freed 50,000 tokens while the conversation hardly gets any smaller, so it clears again at every step. How it is meant to work is written in docs/context.md. Please make it work like that again.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

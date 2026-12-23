@@ -1,0 +1,12 @@
+{
+  "id": "option-everywhere",
+  "title": "Add a maxFileSize option wherever options live",
+  "group": "many-files",
+  "split": "dev",
+  "prompt": "Add an option maxFileSize to linecheck: a file larger than that is not checked, it is listed as skipped, the way binary files are. It takes the same kind of value as cacheLimit (500kb, 2mb, or plain bytes), and by default there is no limit. People should be able to set it in every way they can set our other options.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature", "config"]
+}

@@ -1,0 +1,12 @@
+{
+  "id": "async-rates",
+  "title": "A lookup becomes async, with callers that reach it indirectly",
+  "group": "many-files",
+  "split": "dev",
+  "prompt": "Our exchange rates will soon come from a service instead of a table. So rates.get(currency) has to return a promise, in src/rates.js and in every other object that is passed as `rates`. Please change that and everything that depends on it, so that the whole library works with rates that arrive later, or that fail to arrive. What the functions do and give must otherwise stay as the README says, only that they are now async where they have to be.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 480,
+  "tags": ["refactor", "async"]
+}

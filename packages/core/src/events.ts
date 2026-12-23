@@ -1,5 +1,7 @@
 import type { ContextEventData } from "./context/events.js";
 import type { PermissionMode } from "./permissions.js";
+import type { ReturnReason } from "./quality/keeper.js";
+import type { ProofLine, TurnProof } from "./quality/proof.js";
 import type { NativeMessage, Part, StopReason, ToolCallPart, Usage } from "./provider.js";
 
 /**
@@ -54,6 +56,8 @@ export type LoggedEventData =
       kind: string;
       status: "pending" | "in_progress" | "completed" | "failed";
       locations?: { path: string; line?: number }[];
+      /** The shell command, when the agent says it. */
+      command?: string;
       /** Text output, or a diff as { path, oldText, newText }. */
       content?: ({ type: "text"; text: string } | { type: "diff"; path: string; oldText?: string; newText: string })[];
       /** What a subagent started by this call used. */
@@ -111,6 +115,15 @@ export type LoggedEventData =
   | { type: "mode.changed"; mode: PermissionMode }
   /** A command the user ran with "!"; the model sees it with the next message. */
   | { type: "user.shell"; command: string; output: string; exitCode: number | null }
+  // ── Phase 12: better code ──
+  /** New problems the quick checks found after a change; the model reads them before its next step. */
+  | { type: "check.report"; text: string }
+  /** Fry sent the work back to the model instead of ending the turn. */
+  | { type: "work.returned"; reason: ReturnReason; text: string }
+  /** A reviewer with an empty context looked at a large change. */
+  | { type: "work.reviewed"; childId: string; usage: Usage }
+  /** What changed in the turn and what was checked, from Fry's own record. Just before turn.ended. */
+  | { type: "turn.proof"; proof: TurnProof; line?: ProofLine }
   /** A turn finished, for whatever reason. Lets every turn get a summary, even one that stopped early. */
   | { type: "turn.ended"; reason: TurnEndReason }
   /** A workflow the user ran from this session finished; the model sees it with the next message. */

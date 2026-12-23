@@ -22,6 +22,7 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `mode` | `plan` `ask` `auto-edit` `auto` `full` | `ask` | The starting permission mode |
 | `permissions` | `{ allow, ask, deny }` lists of rules | none | See [permissions-and-safety.md](permissions-and-safety.md#rules) |
 | `questions` | `normal` `few` `never` | `normal` | How freely Fry may ask you things while it works. `never` takes the question and plan tools away |
+| `quality` | object, or names in one string | `{ "proof": true }` | What Fry does so that work is right and proven; see [below](#quality) |
 | `maxSteps` | number | 100 | Model calls allowed in one turn |
 | `cacheRetention` | `short` `long` `none` | `short` | Prompt cache lifetime: about 5 minutes, or about an hour where the provider supports it |
 | `budget` | `{ usd, tokens, steps }` | none | Per-session limits; Fry stops and says so when one is reached |
@@ -48,6 +49,24 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 | `live` | `{ apps, blackout, maxActions, previewMs, voice }` | none | Fry Live: default apps, apps and window titles never read, the action limit, the overlay's preview time, and voice (mode, wake word, spoken replies, speech to text). User config only; see [live.md](live.md#settings) |
 | `mcpServers`, `hooks` | objects | none | See [extending.md](extending.md) |
 
+### `quality`
+
+Each can be switched on alone. As a string: `"sendBack,checks"`, `"review:15"` (changes over 15 lines), `"all"` or `"none"`. For one session: `fry --quality sendBack,checks`. A project's `.fry/settings.json` may set it once you ran `fry trust` there.
+
+| Field | Meaning |
+|---|---|
+| `proof` | The line under a reply that says [what was checked](getting-started.md#what-was-checked) |
+| `sendBack` | When code changed and nothing shows that it works, or a check failed and the reply does not say so, the work goes back to the model. Once a turn |
+| `checks` | After a change, run the project's type checker or a syntax check, and tell the model what is **new**. Runs only where the command would run without asking |
+| `stuck` | Notice the same error three times, edits that undo each other, or ten steps without progress. First a note to the model, then the `oracle` role if you set one, then a question to you |
+| `review` | Changes over 150 lines or 5 files are looked at by a second model that sees only your request and the change. `{ "lines": 80, "files": 3 }` sets the limits. Uses the `reviewer` role's model if set. In our measurements the only one that seemed to help on hard tasks, for about 70% more cost and nearly twice the time, with `{ "lines": 15 }` |
+| `format` | Run the project's formatter on the changed files at the end of a turn |
+| `commands` | Tell the model the project's commands at the start |
+| `habits` | Four short skills: fixing a bug, adding a feature, renaming, upgrading |
+| `profile` | `auto` works differently with small models (always a plan, sent back up to twice). `small` or `strong` sets it yourself, `off` |
+
+What is on by default was decided by [measuring](../phases/phase-12-better-code.md#14-results).
+
 ### `context`
 
 | Field | Default | Meaning |
@@ -72,7 +91,7 @@ Fry's settings live in `~/.config/fry/config.json` (with `--profile <name>`, in 
 
 ## Project settings
 
-A project's `.fry/settings.json` uses the same format for `model`, `mode`, `roles`, `checks` and `permissions`. Until you run `fry trust` in that folder, only the settings that make Fry stricter apply: `deny` and `ask` rules, and `roles`. `exec`, `statusLine`, `theme` and `keybindings` are never read from a project.
+A project's `.fry/settings.json` uses the same format for `model`, `mode`, `roles`, `checks` and `permissions`. Until you run `fry trust` in that folder, only `deny` and `ask` rules, `roles` and `model` apply, and neither of the last two may name an agent (`agent/…`). `exec`, `statusLine`, `theme` and `keybindings` are never read from a project.
 
 ## Environment variables
 

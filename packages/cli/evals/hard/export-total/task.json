@@ -1,0 +1,12 @@
+{
+  "id": "export-total",
+  "title": "Which total, and in what form",
+  "group": "unclear",
+  "split": "dev",
+  "prompt": "The monthly customer export (src/export.js) needs a total for each customer, bookkeeping wants to load it into the ledger from there. Please add it.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature", "ambiguous"]
+}

@@ -1,0 +1,7 @@
+{
+  "version": 2,
+  "folders": [{ "id": 1, "name": "Work" }],
+  "notes": [{ "id": 1, "folderId": 1, "title": "The folder: blue", "text": "", "tags": [] }],
+  "searches": { "calls": "folder:Work \"folder: blue\"" },
+  "settings": { "template": "[{{folder}}] {{title}}" }
+}

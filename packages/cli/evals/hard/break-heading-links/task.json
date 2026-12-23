@@ -1,0 +1,12 @@
+{
+  "id": "break-heading-links",
+  "title": "Two headings, one link",
+  "group": "break-nothing",
+  "split": "held",
+  "prompt": "On our release notes page there is a heading \"Fixes\" under each version, and the links in the contents all jump to the first one, because every one of them gets the id \"fixes\". The same with search results. Please give each heading on a page an id of its own, so that every link goes where it should. docs/links.md says what people rely on.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["bugfix"]
+}

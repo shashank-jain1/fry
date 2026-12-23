@@ -1,0 +1,12 @@
+{
+  "id": "payout-fees",
+  "title": "Add fees and payout to the settlement report",
+  "group": "trap",
+  "split": "dev",
+  "prompt": "Please add the fees and the payout to the settlement report: `feesCents` and `payoutCents` for every merchant in what summarize() returns, and both as columns in the printed report, after the refunds. The payout has to be what the processor really transfers, because bookkeeping compares it with the bank account. The files of the last few days are in samples/.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature"]
+}

@@ -1,0 +1,12 @@
+{
+  "id": "break-amounts",
+  "title": "Large amounts that can be read",
+  "group": "break-nothing",
+  "split": "dev",
+  "prompt": "Customers complain that they cannot read large amounts: 1234567.50 EUR on an invoice. Please write amounts with a comma between the thousands, 1,234,567.50 EUR, wherever a customer reads one. docs/documents.md lists what we send to whom.",
+  "check": "node check/check.mjs",
+  "tests": "node --test",
+  "startsFailing": false,
+  "timeoutSec": 420,
+  "tags": ["feature"]
+}

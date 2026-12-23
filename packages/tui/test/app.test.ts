@@ -147,6 +147,27 @@ describe("ChatApp", () => {
     app.stop();
   });
 
+  it("draws what was checked under the reply, in colour, the same when replayed", () => {
+    const theme = new Theme(PALETTE, "truecolor");
+    const at = { sessionId: "s", ts: 1 };
+    const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0 };
+    const reply = (seq: number, text: string) => ({ ...at, seq, type: "assistant.message" as const, model: "m", parts: [{ type: "text" as const, text }], usage, stopReason: "stop" as const, durationMs: 1 });
+    const proof = { verdict: "unchecked" as const, files: [], added: 1, removed: 0, checks: [] };
+    const lines = renderTranscript(theme, [
+      { ...at, seq: 1, type: "user.message", text: "go" },
+      reply(2, "Done."),
+      { ...at, seq: 3, type: "work.returned", reason: "proof", text: "Run them, please." },
+      reply(4, "Really done."),
+      { ...at, seq: 5, type: "turn.proof", proof, line: { tone: "warn", text: "! not checked · 1 file, +1 −0" } },
+      { ...at, seq: 6, type: "turn.ended", reason: "done" },
+    ], 60, { showThinking: () => false });
+    const plain = lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, "").trimEnd());
+    expect(plain).toContain("  ↩ Not checked yet, so Fry sent it back");
+    expect(plain.at(-1)).toBe("  ! not checked · 1 file, +1 −0");
+    // What Fry told the model is not for the user.
+    expect(plain.join("\n")).not.toContain("Run them, please.");
+  });
+
   it("fills the whole terminal in full-screen mode, with the input pinned at the bottom", async () => {
     const { app, session, terminal } = setup(100, 30, true);
     const running = app.run();
