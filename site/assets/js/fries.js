@@ -1,5 +1,5 @@
 // About sixty fries that fly from one form to the next. One canvas, no library.
-import { isLive, rnd, targets } from "./forms.js";
+import { isLive, rnd, targets, view } from "./forms.js";
 
 const N = 60;
 const INK = "#1a2391", FRONT = [255, 200, 69], SIDE = [240, 160, 34], END = [255, 228, 150];
@@ -12,6 +12,11 @@ export class Fries {
     this.canvas = canvas;
     this.c = canvas.getContext("2d");
     this.still = still;
+    // Under a finger the page moves before any script runs, so the canvas has to move with it.
+    this.glued = matchMedia("(pointer: coarse)").matches;
+    this.pad = this.glued ? 120 : 0;   // drawn beyond the window, for a fast flick
+    canvas.classList.toggle("glued", this.glued);
+    this.scroll = scrollY;
     this.stage = null;      // the element the form is drawn in
     this.name = "";
     this.over = null;       // a form for the whole window, above any stage
@@ -31,7 +36,17 @@ export class Fries {
       this.pointer.v = Math.min(60, Math.hypot(e.clientX - this.pointer.x, e.clientY - this.pointer.y));
       this.pointer.x = e.clientX; this.pointer.y = e.clientY;
     }, { passive: true });
-    addEventListener("pointerdown", (e) => this.poke(e.clientX, e.clientY), { passive: true });
+    // A mouse button pokes at once. A finger may be about to scroll: only a tap pokes.
+    let tap = null;
+    addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "touch") this.poke(e.clientX, e.clientY);
+      else tap = e.isPrimary ? { x: e.clientX, y: e.clientY, at: e.timeStamp } : null;
+    }, { passive: true });
+    addEventListener("pointercancel", () => { tap = null; });
+    addEventListener("pointerup", (e) => {
+      if (tap && e.timeStamp - tap.at < 400 && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 12) this.poke(e.clientX, e.clientY);
+      tap = null;
+    }, { passive: true });
     let last = 0;
     const loop = (now) => {
       requestAnimationFrame(loop);
@@ -43,15 +58,19 @@ export class Fries {
   }
 
   resize() {
-    const d = Math.min(2, devicePixelRatio || 1);
-    this.canvas.width = innerWidth * d; this.canvas.height = innerHeight * d;
-    this.c.setTransform(d, 0, 0, d, 0, 0);
+    const d = Math.min(2, devicePixelRatio || 1), w = this.canvas.clientWidth, h = this.canvas.clientHeight;
+    // The address bar came or went: the canvas is as tall as before, so leave the drawing alone.
+    if (w === view.w && h === view.h + this.pad * 2 && d === this.dots) return;
+    view.w = w; view.h = h - this.pad * 2; this.dots = d;
+    this.canvas.width = Math.round(w * d); this.canvas.height = Math.round(h * d);
+    this.c.setTransform(d, 0, 0, d, 0, this.pad * d);
     this.dirty = true;
   }
 
   /** Which form, and in which element. */
   show(stage, name) {
     if (stage === this.stage && name === this.name) return;
+    if (stage !== this.stage) this.box = null;
     this.stage = stage; this.name = name;
     this.pair = true; this.dirty = true;
   }
@@ -75,7 +94,8 @@ export class Fries {
     const from = this.fries.map((f) => ({ ...f }));
     const order = [...this.fries.keys()].sort((a, b) => from[a].x - from[b].x);
     order.forEach((i, at) => { this.fries[i].to = Math.min(n - 1, Math.floor((at / N) * n)); });
-    this.canvas.classList.add("on-top");
+    this.glue(null);
+    this.canvas.parentElement.classList.add("on-top");
     const start = performance.now();
     await new Promise((done) => {
       this.tween = (now) => {
@@ -94,13 +114,32 @@ export class Fries {
     });
     await swap();
     this.tween = null; this.pair = true;
-    setTimeout(() => this.canvas.classList.remove("on-top"), 420);
+    setTimeout(() => this.canvas.parentElement.classList.remove("on-top"), 420);
+  }
+
+  /** With a finger: fries keep their place on the page while it scrolls, and only fly to change form. */
+  glue(box) {
+    const by = scrollY - this.scroll, was = this.box;
+    this.scroll = scrollY;
+    this.box = box;
+    if (!this.glued) return;
+    let flows = this.flows;
+    if (!box) flows = false;
+    else if (was) {
+      const dx = box.left - was.left, dy = box.top - was.top;
+      if (dx || dy) for (const f of this.fries) { f.x += dx; f.y += dy; }
+      if (Math.abs(by) > 0.5) flows = Math.abs(dy) > 0.5;   // a pinned stage stays while the page moves
+    } else { flows ??= true; if (flows && by) for (const f of this.fries) f.y -= by; }
+    if (flows !== this.flows) { this.flows = flows; this.canvas.classList.toggle("flows", flows); this.dirty = true; }
+    const top = flows ? scrollY : 0;
+    if (top !== this.top) { this.top = top; this.canvas.style.transform = top ? `translateY(${top}px)` : ""; this.dirty = true; }
   }
 
   aim(t) {
     const name = this.over ?? this.name;
     if (!name || (!this.over && !this.stage?.isConnected)) return null;
     const box = this.over ? null : this.stage.getBoundingClientRect();
+    this.glue(box);
     const goal = targets(name, box, t, this.params, this.stage?.dataset.align);
     if (this.pair) {
       this.pair = false;
@@ -125,7 +164,7 @@ export class Fries {
     this.boil = tick;
     if (this.tween) { this.tween(performance.now()); this.draw(); return; }
     const goal = this.aim(now);
-    if (!goal) { this.c.clearRect(0, 0, innerWidth, innerHeight); return; }
+    if (!goal) { this.c.clearRect(0, -this.pad, view.w, view.h + this.pad * 2); return; }
     let moving = this.dirty || (isLive(this.over ?? this.name) && !this.still);
     this.dirty = false;
     const p = this.pointer;
@@ -161,12 +200,12 @@ export class Fries {
   }
 
   draw() {
-    const c = this.c;
-    c.clearRect(0, 0, innerWidth, innerHeight);
+    const c = this.c, pad = this.pad;
+    c.clearRect(0, -pad, view.w, view.h + pad * 2);
     c.lineJoin = "round";
     for (let i = 0; i < N; i++) {
       const f = this.fries[i], reach = f.l / 2 + f.w;
-      if (f.x < -reach || f.y < -reach || f.x > innerWidth + reach || f.y > innerHeight + reach) continue;
+      if (f.x < -reach || f.y < -reach - pad || f.x > view.w + reach || f.y > view.h + reach + pad) continue;
       this.fry(c, f, f.pen[this.still ? 0 : (this.boil + i) % 3]);
     }
   }

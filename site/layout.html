@@ -17,15 +17,15 @@
 <meta property="og:image:alt" content="The word FRY spelled in hand-drawn fries">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="robots" content="{{robots}}">
-<meta name="theme-color" content="#f1f4fc">
+<meta name="theme-color" content="{{theme}}">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon-180.png">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@400..700&family=Shantell+Sans:wght@400..700&display=swap">
-<link rel="stylesheet" href="/assets/site.css">
+<link rel="stylesheet" href="/assets/site.css?v={{v}}">
 <script type="application/ld+json">{{data}}</script>
 <script>document.documentElement.classList.add("js")</script>
-<script type="module" src="/assets/js/main.js"></script>
+<script type="module" src="/assets/js/main.js?v={{v}}"></script>
 </head>
 <body data-ground="{{ground}}" data-page="{{page}}">
 <a class="skip" href="#main">Skip to the text</a>
@@ -49,7 +49,7 @@
   </defs>
 </svg>
 
-<canvas id="fries" aria-hidden="true"></canvas>
+<div id="air" aria-hidden="true"><canvas id="fries"></canvas></div>
 <div id="salt" aria-hidden="true"></div>
 <div id="glow" aria-hidden="true"></div>
 <div id="trail" aria-hidden="true"></div>

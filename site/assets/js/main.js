@@ -5,6 +5,7 @@ import { toys } from "./toys.js";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const narrow = matchMedia("(max-width: 760px)");
 const fries = new Fries($("#fries"), { still: calm });
 const guy = $(".guy"), says = $(".says");
 let main = $("#main"), leave = [];
@@ -17,11 +18,11 @@ export const fry = {
     if (text === line) return;
     line = text;
     clearTimeout(quiet);
-    says.classList.remove("in");
+    says.classList.remove("in"); guy.classList.remove("up");
     if (!text) return;
     quiet = setTimeout(() => {
-      says.textContent = text; says.classList.add("in");
-      quiet = setTimeout(() => says.classList.remove("in"), ms);
+      says.textContent = text; says.classList.add("in"); guy.classList.add("up");
+      quiet = setTimeout(() => { says.classList.remove("in"); guy.classList.remove("up"); line = ""; }, ms);
     }, 180);
   },
   hop() { guy.classList.remove("hop"); void guy.offsetWidth; guy.classList.add("hop"); },
@@ -57,6 +58,10 @@ function sprinkle() {
 
 /* ── which form is on, as the page scrolls ─────────────── */
 const middle = (el) => { const b = el.getBoundingClientRect(); return b.top + b.height / 2; };
+/* A story's step begins where the last one ends. On a narrow window its words stand
+   still under the picture, so a step is on from the moment it comes up from below. */
+const reach = (step) => (narrow.matches ? step.getBoundingClientRect().top : middle(step));
+const sill = () => innerHeight * (narrow.matches ? 0.8 : 0.5);
 const nearest = (list, at = innerHeight / 2) => {
   let best = null, least = Infinity;
   for (const el of list) { const d = Math.abs(middle(el) - at); if (d < least) { least = d; best = el; } }
@@ -65,13 +70,16 @@ const nearest = (list, at = innerHeight / 2) => {
 let doodles = [], stages = [], stories = [], speakers = [], ground = "";
 function look() {
   for (const { stage, steps } of stories) {
-    const step = nearest(steps, innerHeight * (innerWidth < 761 ? 0.72 : 0.5));
+    const at = sill(), step = narrow.matches ? steps.findLast((s) => reach(s) <= at) ?? steps[0] : nearest(steps, at);
     if (step && stage.dataset.form !== step.dataset.form) stage.dataset.form = step.dataset.form;
+    for (const s of steps) s.classList.toggle("now", s === step);
   }
   const stage = nearest(stages);
   if (stage) fries.show(stage, stage.dataset.form);
   const who = nearest(speakers);
-  if (who && who !== look.who) { look.who = who; fry.say(who.dataset.say); guy.classList.toggle("away", !who.matches(".hero, .next") && !who.closest(".hero")); if (who.dataset.mood) fry.mood(who.dataset.mood); }
+  if (who && who !== look.who) { look.who = who; if (!narrow.matches) fry.say(who.dataset.say); if (!narrow.matches) guy.classList.toggle("away", !who.matches(".hero, .next") && !who.closest(".hero")); if (who.dataset.mood) fry.mood(who.dataset.mood); }
+  // Narrow: only at the very top and the very end, where he covers nothing.
+  if (narrow.matches) guy.classList.toggle("away", scrollY > 50 && scrollY + innerHeight < document.documentElement.scrollHeight - 50);
   sprinkle();
   if (!calm) for (const { d, depth } of doodles) {
     const b = d.parentElement.getBoundingClientRect();
@@ -111,7 +119,7 @@ let far = 0, px = 0, py = 0, print = 0;
 function trail(e) {
   if (calm || !e.target.closest?.("[data-trail]")) { px = e.clientX; py = e.clientY; return; }
   far += Math.hypot(e.clientX - px, e.clientY - py); px = e.clientX; py = e.clientY;
-  if (far < 130) return;
+  if (far < (e.touch ? 150 : 130)) return;
   far = 0;
   const f = document.createElement("figure");
   f.style.cssText = `left:${px}px;top:${py}px;--r:${Math.round(Math.random() * 28 - 14)}deg;--on:${ON[print % ON.length]}`;
@@ -119,9 +127,17 @@ function trail(e) {
   f.addEventListener("animationend", () => f.remove());
   $("#trail").append(f);
 }
-addEventListener("pointermove", trail, { passive: true });
+addEventListener("pointermove", (e) => { if (e.pointerType !== "touch") trail(e); }, { passive: true });
+// A finger that scrolls sends no more pointer moves, but it does send touches.
+for (const type of ["touchstart", "touchmove"]) addEventListener(type, (e) => {
+  const { clientX, clientY } = e.touches[0];
+  if (type === "touchstart") { px = clientX; py = clientY; far = 0; } else trail({ target: e.target, clientX, clientY, touch: true });
+}, { passive: true });
 
 /* ── a page arrives ────────────────────────────────────── */
+const bar = $('meta[name="theme-color"]');
+/** The browser's own bars take the colour of the page. */
+function tint(color) { if (bar.content !== color) bar.content = color; }
 function arrive() {
   main = $("#main");
   stages = $$(".stage", main);
@@ -134,7 +150,7 @@ function arrive() {
   fry.mood(document.body.dataset.page === "night" ? "sleep" : "idle");
   fries.params = {};
   fries.whole(null);
-  const tools = { $, $$, main, fries, fry, go, calm, nearest, look, scrolled: (f) => { onScroll.add(f); f(); }, leaving: (f) => leave.push(f), tell: (t) => { $("#live").textContent = t; } };
+  const tools = { $, $$, main, fries, fry, go, calm, narrow, reach, sill, nearest, look, tint, scrolled: (f) => { onScroll.add(f); f(); }, leaving: (f) => leave.push(f), tell: (t) => { $("#live").textContent = t; } };
   for (const [selector, start] of Object.entries(toys)) for (const el of $$(selector, main)) start(el, tools);
   look();
 }
@@ -156,6 +172,7 @@ async function go(url, { back = false } = {}) {
       if (!back) history.pushState(null, "", to);
       shown = to.pathname;
       document.title = doc.title;
+      tint($('meta[name="theme-color"]', doc).content);
       document.body.style.cssText = "";
       document.body.dataset.ground = doc.body.dataset.ground;
       document.body.dataset.page = doc.body.dataset.page;

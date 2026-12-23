@@ -3,8 +3,8 @@
 
 export const toys = {
   /* home: pointing at a sentence turns the fries into it */
-  ".asks ul"(ul, { $$, main, calm, scrolled, nearest, look }) {
-    const stage = ul.closest("section").querySelector(".stage"), links = $$("a", ul);
+  ".asks ul"(ul, { $$, narrow, scrolled, nearest, look }) {
+    const section = ul.closest("section"), stage = section.querySelector(".stage"), links = $$("a", ul), fading = [section.querySelector("h2"), ...ul.children];
     const on = (a) => {
       ul.classList.add("on");
       links.forEach((l) => l.classList.toggle("now", l === a));
@@ -16,10 +16,16 @@ export const toys = {
       a.addEventListener("focus", () => on(a));
     }
     let y = -1;
+    // Narrow: the picture is pinned above the list, and a sentence fades before it gets there.
+    const fade = () => {
+      const edge = narrow.matches ? stage.getBoundingClientRect().bottom : -1e4;
+      for (const el of fading) { const o = Math.min(1, Math.max(0, (el.getBoundingClientRect().top - edge) / 44)); el.style.opacity = o === 1 ? "" : o; }
+    };
     scrolled(() => {
+      fade();
       if (scrollY === y || performance.now() - pointed < 600) return;
       y = scrollY;
-      const a = nearest(links, innerHeight * (innerWidth < 761 ? 0.6 : 0.5));
+      const a = nearest(links, innerHeight * (narrow.matches ? 0.58 : 0.5));
       if (!a.classList.contains("now")) queueMicrotask(() => on(a));
     });
   },
@@ -60,13 +66,16 @@ export const toys = {
     const root = document.documentElement;
     let timer, sleepy, awake = false;
     const say = (t) => { answer.textContent = t; tell(t); };
+    const hero = el.closest("section"), touch = matchMedia("(pointer: coarse)").matches;
     const wakeUp = () => {
-      awake = true; el.classList.replace("asleep", "awake");
+      awake = true; el.classList.replace("asleep", "awake"); hero.classList.add("talking");
+      if (touch) scrollTo({ top: 0, behavior: "smooth" });
       glow.classList.add("on"); fries.whole("frame"); fry.mood("listen"); fry.say("I'm listening.", 2500);
-      say(""); input.focus({ preventScroll: true });
+      say("");
+      if (!touch) input.focus({ preventScroll: true });   // on a phone the keyboard would cover it all
     };
     const sleep = (last = "") => {
-      awake = false; clearInterval(timer); clearTimeout(sleepy); el.classList.replace("awake", "asleep");
+      awake = false; clearInterval(timer); clearTimeout(sleepy); el.classList.replace("awake", "asleep"); hero.classList.remove("talking");
       glow.classList.remove("on"); fries.whole(null); fries.params = {}; stage.dataset.form = "HEY"; fries.show(stage, "HEY"); fry.mood("idle"); if (last) fry.say(last, 2500);
     };
     const show = (form, params = {}) => { fries.whole(null); fries.params = params; stage.dataset.form = form; fries.show(stage, form); };
@@ -101,7 +110,7 @@ export const toys = {
     ];
     const hear = (text) => {
       const t = text.toLowerCase().replace(/^hey,? fry[,.! ]*/, "").trim();
-      input.value = "";
+      input.value = ""; if (touch) input.blur();
       if (!t) return;
       const order = orders.find(([r]) => r.test(t));
       if (order) order[1](t); else say("On your computer, that would go to the model you chose. This page only knows a few tricks.");
@@ -124,8 +133,13 @@ export const toys = {
     const tick = setInterval(() => { if (Math.abs(level - to) > 0.01) { level += (to - level) * 0.3; if (el.contains(fries.stage)) fries.params = { level }; } }, 40);
     leaving(() => clearInterval(tick));
     const set = (hush) => { to = hush ? 0.02 : 1; text.textContent = hush ? text.dataset.hushed : was; if (hush) fry.say("Sorry. Go on.", 1800); };
-    el.addEventListener("pointerenter", () => set(true));
-    el.addEventListener("pointerleave", () => set(false));
+    el.addEventListener("pointerenter", (e) => { if (e.pointerType !== "touch") set(true); });
+    el.addEventListener("pointerleave", (e) => { if (e.pointerType !== "touch") set(false); });
+    // A finger: a tap, not a scroll that happens to pass.
+    let last = "", quiet;
+    el.addEventListener("pointerdown", (e) => { last = e.pointerType; });
+    el.addEventListener("click", () => { if (last !== "touch") return; set(true); clearTimeout(quiet); quiet = setTimeout(() => set(false), 2600); });
+    leaving(() => clearTimeout(quiet));
   },
 
   /* hey: how much it asks */
@@ -168,12 +182,12 @@ export const toys = {
   },
 
   /* night: from dusk to morning, with the clock */
-  "[data-night]"(el, { $$, fries, fry, scrolled }) {
+  "[data-night]"(el, { $$, fries, fry, reach, sill, tint, scrolled }) {
     const steps = $$("[data-hour]", el), body = document.body;
     const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
     const SKY = [[21, [56, 64, 159]], [24, [16, 21, 74]], [28.6, [12, 16, 60]], [30, [120, 104, 176]], [30.4, [255, 200, 160]], [31, [255, 233, 173]]];
     scrolled(() => {
-      const at = innerHeight * (innerWidth < 761 ? 0.72 : 0.5), mids = steps.map((s) => { const b = s.getBoundingClientRect(); return b.top + b.height / 2; });
+      const at = sill(), mids = steps.map(reach);
       let hour = Number(steps[0].dataset.hour);
       if (mids[0] > at) hour = Math.max(21, hour - (mids[0] - at) / innerHeight);
       else for (let i = 0; i < steps.length; i++) {
@@ -182,7 +196,8 @@ export const toys = {
       }
       let k = SKY.findIndex(([h]) => h > hour); if (k < 1) k = SKY.length - 1;
       const [h0, a] = SKY[k - 1], [h1, b] = SKY[k], day = hour > 30.2;
-      body.style.setProperty("--ground", `rgb(${mix(a, b, Math.min(1, (hour - h0) / (h1 - h0)))})`);
+      const sky = `rgb(${mix(a, b, Math.min(1, (hour - h0) / (h1 - h0)))})`;
+      body.style.setProperty("--ground", sky); tint(sky);
       body.style.setProperty("--ink", day && !("dark" in document.documentElement.dataset) ? "#1a2391" : day ? "#1a2391" : "#eef1ff");
       if (fries.name === "clock") fries.params = { hours: hour };
       fry.mood(day ? "happy" : "sleep");

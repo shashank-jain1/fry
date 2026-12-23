@@ -1,6 +1,7 @@
 // Puts each page into the layout and writes the finished site to site/dist.
 //   node site/build.mjs            build once
 //   node site/build.mjs --serve    build, serve on http://localhost:4310 and build again at each page load
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, extname, join, normalize } from "node:path";
@@ -50,13 +51,18 @@ function build() {
   mkdirSync(out);
   cpSync(join(here, "assets"), join(out, "assets"), { recursive: true });
   cpSync(join(here, "public"), out, { recursive: true });
+  // Each version of the scripts and styles has its own address, so a browser never mixes old and new.
+  const scripts = readdirSync(join(out, "assets/js")).map((f) => join(out, "assets/js", f)), sum = createHash("sha256");
+  for (const f of [...scripts, join(out, "assets/site.css")]) sum.update(readFileSync(f));
+  const v = sum.digest("hex").slice(0, 8);
+  for (const f of scripts) writeFileSync(f, readFileSync(f, "utf8").replace(/(from "\.\/\w+\.js)"/g, `$1?v=${v}"`));
   const paths = [];
   for (const file of readdirSync(join(here, "pages"))) {
     const text = readFileSync(join(here, "pages", file), "utf8");
     const head = /^<!--(\{[\s\S]*?\})-->/.exec(text);
     if (!head) throw new Error(`${file}: the first line must be <!--{"title": …}-->`);
     const page = JSON.parse(head[1]), body = text.slice(head[0].length).trim();
-    const values = { ...page, body: body.replace("{{faq}}", faq), url: ORIGIN + page.path, data: structured(page, questions, version), robots: page.path.endsWith("/") ? "index, follow, max-image-preview:large, max-snippet:-1" : "noindex" };
+    const values = { ...page, v, theme: { sky: "#cbdcff", butter: "#ffe9ad", dusk: "#38409f" }[page.ground] ?? "#f1f4fc", body: body.replace("{{faq}}", faq), url: ORIGIN + page.path, data: structured(page, questions, version), robots: page.path.endsWith("/") ? "index, follow, max-image-preview:large, max-snippet:-1" : "noindex" };
     let html = layout.replace(/\{\{(\w+)\}\}/g, (_, key) => {
       if (!(key in values)) throw new Error(`${file}: no "${key}"`);
       return values[key];

@@ -1,3 +1,7 @@
+// The part of the window the fries are drawn in. On a phone it stays the same
+// while the address bar slides away, unlike innerHeight.
+export const view = { w: 0, h: 0 };
+
 // What the fries can be. A form is a list of strokes in its own units; each
 // stroke becomes a small bundle of fries lying side by side.
 
@@ -168,11 +172,11 @@ const LIVE = {
   },
   // Round the edge of the window, as the light does round your screen.
   frame(box, t, p) {
-    const inset = 15, W = innerWidth - inset * 2, H = innerHeight - inset * 2, n = 60, round = 2 * (W + H);
+    const slim = view.w < 700, inset = slim ? 7 : 15, W = innerWidth - inset * 2, H = innerHeight - inset * 2, n = 60, round = 2 * (W + H);
     return Array.from({ length: n }, (_, i) => {
       let s = (((i / n + t * (p.speed ?? 0.035)) % 1) * round), x, y, a;
       if (s < W) { x = s; y = 0; a = 0; } else if ((s -= W) < H) { x = W; y = s; a = Math.PI / 2; } else if ((s -= H) < W) { x = W - s; y = H; a = 0; } else { x = 0; y = H - (s - W); a = Math.PI / 2; }
-      return { x: x + inset, y: y + inset, a: a + (rnd(i, 6) - 0.5) * 0.1, l: (round / n) * (0.72 + rnd(i, 7) * 0.25), w: 12, red: 0 };
+      return { x: x + inset, y: y + inset, a: a + (rnd(i, 6) - 0.5) * 0.1, l: (round / n) * (0.72 + rnd(i, 7) * 0.25), w: slim ? 7 : 12, red: 0 };
     });
   },
   // One fry for each try: those that worked stand, the others have fallen over.
@@ -197,8 +201,8 @@ const LIVE = {
   },
   // Giant fries over the whole window, while the page behind them changes.
   cover() {
-    const n = innerWidth < 700 ? 8 : 15, cw = innerWidth / n;
-    return Array.from({ length: n }, (_, i) => ({ x: (i + 0.5) * cw, y: innerHeight / 2, a: -Math.PI / 2 + (rnd(i, 14) - 0.5) * 0.02, l: innerHeight * 1.25, w: cw * 1.34, red: 0 }));
+    const n = view.w < 700 ? 8 : 15, cw = view.w / n;
+    return Array.from({ length: n }, (_, i) => ({ x: (i + 0.5) * cw, y: view.h / 2, a: -Math.PI / 2 + (rnd(i, 14) - 0.5) * 0.02, l: view.h * 1.25, w: cw * 1.34, red: 0 }));
   },
 };
 
